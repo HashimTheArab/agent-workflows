@@ -15,9 +15,9 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 ## Workflows (Claude Code)
 
 - `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
-  and Opus reviewers, a separate fixer, closure checks and arbiters). It keeps the round count in the worktree's git
-  directory, so a rerun in the same worktree continues it, and stops at three rounds. Another checkout starts at
-  zero: carry the round count in the PR body when you hand off. Needs the `codex` CLI.
+  and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. The round count belongs
+  to the PR: pass `roundsUsed` and `reviewedHead` from the PR body on a rerun and record the values it returns. A
+  run that fails has used the rounds its log reports. Needs the `codex` CLI.
 
 ## Principles
 
