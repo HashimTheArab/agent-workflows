@@ -11,6 +11,7 @@ export const meta = {
 const A = args || {}
 const { wt: WT, base: BASE, pr: PR, gate: GATE, done: DONE, budget: BUDGET } = A
 const RULES = A.rules || 'AGENTS.md'
+const WTQ = `'${String(WT).replace(/'/g, `'\\''`)}'` // shell-quoted worktree path
 if (!WT || !BASE || !PR || !GATE || !DONE || !BUDGET?.lines) throw new Error('args.wt, base, pr, gate, done and budget.lines are required')
 const DECISIONS = A.notes ? `\nThe owner's fixed decisions (not findings unless one breaks correctness or security; then say which): ${A.notes}` : ''
 const MAX_ROUNDS = 3
@@ -44,13 +45,13 @@ ${cmd}
 Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
 }
 const gate = async (label, phase) => {
-  const r = await sh(label, `cd ${WT} && ${GATE}`, phase)
+  const r = await sh(label, `cd ${WTQ} && ${GATE}`, phase)
   if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode}): ${r.output.slice(-1500)}`)
-  const c = await sh(`${label} pushed`, `cd ${WT} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})"`, phase)
+  const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})"`, phase)
   if (c.exitCode !== 0) throw new Error(`${label}: the worktree is dirty or HEAD is not pushed`)
 }
-const headSha = async (phase) => (await sh('head', `git -C ${WT} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
-const nonTestLines = async (label, phase) => must(await agent(`Count the added plus removed lines in \`git -C ${WT} diff ${BASE}...HEAD\`, leaving out test files, fixtures, snapshots, lockfiles and generated files. Return only the number.`, { label, model: 'sonnet', effort: 'low', schema: COUNT, phase }), label).lines
+const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
+const nonTestLines = async (label, phase) => must(await agent(`Count the added plus removed lines in \`git -C ${WTQ} diff ${BASE}...HEAD\`, leaving out test files, fixtures, snapshots, lockfiles and generated files. Return only the number.`, { label, model: 'sonnet', effort: 'low', schema: COUNT, phase }), label).lines
 
 let roundsUsed = 0, reviewedHead = null, carried = []
 const fixed = [], rejected = [], followUps = [], history = []
@@ -65,7 +66,7 @@ if (!A.skipSizeCheck) {
   const before = await nonTestLines('count lines', 'Size check')
   const est = must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}\nBudget: ${JSON.stringify(BUDGET)}
-The change is \`git -C ${WT} diff ${BASE}...HEAD\` (${before} non-test lines). If the simplify-diff skill (engineering-workflows) is available, apply it.
+The change is \`git -C ${WTQ} diff ${BASE}...HEAD\` (${before} non-test lines). If the simplify-diff skill (engineering-workflows) is available, apply it.
 smallestLines: your estimate for the smallest correct version that meets every done line, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
   history.push(`Size check: ${before} lines, smallest ${est.smallestLines}`)
   log(`size check: ${before} lines now, smallest correct about ${est.smallestLines}`)
@@ -85,10 +86,10 @@ Keep the tests that check a done line; delete code and tests for behavior no don
 // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
 phase('Review')
 const codexReview = async (r, base) => {
-  const run = await sh(`codex review r${r}`, `cd ${WT} && f="$(git rev-parse --absolute-git-dir)/codex-review-r${r}.md" && git fetch -q origin && codex review --base ${base} -c model="gpt-6.2-sol" -c model_reasoning_effort="high" < /dev/null > "$f" 2>&1; echo "EXIT=$? FILE=$f"`, 'Review')
-  const m = run.output.match(/EXIT=(\d+) FILE=(\S+)/)
+  const run = await sh(`codex review r${r}`, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/codex-review-r${r}.md" && git fetch -q origin && codex review --base ${base} -c model="gpt-6.2-sol" -c model_reasoning_effort="high" < /dev/null > "$f" 2>&1; echo "EXIT=$?"; echo "FILE=$f"`, 'Review')
+  const m = run.output.match(/EXIT=(\d+)\s+FILE=(.+)/)
   if (!m || m[1] !== '0') throw new Error(`codex review r${r} failed: ${run.output.slice(-800)}`)
-  const out = must(await agent(`Read ${m[2]}. It is a Codex code review; its final answer starts after the last line that is exactly "codex". complete=false if there is no such final answer or the run ended in an error. Otherwise convert each finding in the final answer verbatim: severity from its [P0]-[P3] tag, file path relative to ${WT}, line, title, and the full explanation as scenario. A final answer with no findings is complete with an empty list. Do not add, drop or judge findings.`, { label: `convert codex r${r}`, model: 'sonnet', effort: 'low', schema: CODEX, phase: 'Review' }), `convert codex r${r}`)
+  const out = must(await agent(`Read the file ${m[2].trim()}. It is a Codex code review; its final answer starts after the last line that is exactly "codex". complete=false if there is no such final answer or the run ended in an error. Otherwise convert each finding in the final answer verbatim: severity from its [P0]-[P3] tag, file path relative to ${WT}, line, title, and the full explanation as scenario. A final answer with no findings is complete with an empty list. Do not add, drop or judge findings.`, { label: `convert codex r${r}`, model: 'sonnet', effort: 'low', schema: CODEX, phase: 'Review' }), `convert codex r${r}`)
   if (!out.complete) throw new Error(`codex review r${r} produced no final answer; an empty run is not a clean review`)
   return out.findings
 }
@@ -109,7 +110,7 @@ async function verify(r, open, by) {
     () => claims.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
 Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...HEAD\`.
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
-For each id decide from the code at HEAD whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WT} worktree add --detach <tmp> HEAD\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at HEAD, or a test was possible but none fails that way on the old code. One result per id.`, `closure r${r}`, CLOSURE, 'Review') : Promise.resolve({ results: [] }),
+For each id decide from the code at HEAD whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> HEAD\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at HEAD, or a test was possible but none fails that way on the old code. One result per id.`, `closure r${r}`, CLOSURE, 'Review') : Promise.resolve({ results: [] }),
     ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason)),
   ])
   const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
@@ -147,7 +148,10 @@ while (roundsUsed < MAX_ROUNDS - 1) {
   followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
   history.push(`Round ${r}: ${found.map(brief).join('; ') || 'no findings'}`)
   log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
-  if (!open.length) break
+  if (!open.length) {
+    if (r === 1) await gate('gate on the clean head', 'Review') // later clean heads were gated after their fixes
+    break
+  }
 
   const fx = must(await opus(`${rules}
 Review round ${r} left these findings:
