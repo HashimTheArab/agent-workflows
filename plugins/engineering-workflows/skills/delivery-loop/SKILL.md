@@ -71,6 +71,7 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 - At most 3 rounds, counted across sessions, agents and pushes: round 1 the whole head, round 2 the fixes and their
   effects, round 3 verify only (an open P0/P1 or a reverted fix). Round 3 starts no new fix cycle.
 - Carry the state with the PR: round number, reviewed head SHA, open findings and their dispositions.
+- In Claude Code, the `converge-pr` workflow runs the size check and these rounds and keeps that state.
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A
   missing test has the effect of the bug it would miss.
 - P0 and P1 are fixed in scope or handed back. A P2 fix may only change, narrow or delete code. If it needs new

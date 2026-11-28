@@ -106,6 +106,19 @@ def validate_skills() -> None:
     print(f"Validated {count} skills")
 
 
+def validate_workflows() -> None:
+    count = 0
+    for script in sorted((PLUGIN / "workflows").glob("*.js")):
+        text = script.read_text(encoding="utf-8")
+        match = re.match(r"export const meta = \{\n\s*name: '([^']+)',", text)
+        if not match:
+            fail(f"{script.relative_to(ROOT)} must start with a literal meta block naming the workflow")
+        if match.group(1) != script.stem:
+            fail(f"workflow name {match.group(1)!r} does not match file {script.name!r}")
+        count += 1
+    print(f"Validated {count} workflows")
+
+
 def validate_agents_block() -> None:
     try:
         body = agents_block.source_body()
@@ -127,6 +140,7 @@ def validate_no_injection() -> None:
 def main() -> None:
     validate_manifests()
     validate_skills()
+    validate_workflows()
     validate_agents_block()
     validate_no_injection()
     print("Validation passed")

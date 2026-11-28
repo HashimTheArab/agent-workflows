@@ -12,6 +12,12 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 - `design-product-identity`: design and ship a product logo or app-icon family.
 - `macos-resource-triage`: find what is making a Mac hot or slow.
 
+## Workflows (Claude Code)
+
+- `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
+  and Opus reviewers, a separate fixer, closure checks and arbiters). It keeps the round count in the worktree's git
+  directory, so a rerun or handoff continues it, and stops at three rounds. Needs the `codex` CLI.
+
 ## Principles
 
 - Cut before code: at most five done lines and a size budget. Only the owner settles product decisions.
