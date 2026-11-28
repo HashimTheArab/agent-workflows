@@ -57,12 +57,16 @@ const nonTestLines = async (label, phase) => must(await agent(`Count the added p
 
 let roundsUsed = 0, reviewedHead = null, carried = []
 const fixed = [], rejected = [], followUps = [], history = []
-const result = (extra) => ({ ready: false, roundsUsed, reviewedHead, open: carried.map(brief), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, ...extra })
+const result = (extra) => ({ ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, ...extra })
 if (USED > 0) return { ready: false, roundsUsed: USED, handBack: `this PR already used ${USED} review round(s); the owner decides what runs next` }
 
 const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${DECISIONS}`
 
 // ---- Size check: blind to the design and the author's case. Runs once, before round 1.
+// Fetch once so the size check and both reviewers compare against the same base.
+const fetched = await sh('fetch base', `git -C ${WTQ} fetch -q origin`, 'Review')
+if (fetched.exitCode !== 0) throw new Error(`git fetch failed: ${fetched.output.slice(-800)}`)
+
 if (!A.skipSizeCheck) {
   phase('Size check')
   const before = await nonTestLines('count lines', 'Size check')
@@ -88,7 +92,7 @@ Keep the tests that check a done line; delete code and tests for behavior no don
 // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
 phase('Review')
 const codexReview = async (r, base) => {
-  const run = await sh(`codex review r${r}`, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/codex-review-r${r}.md" && git fetch -q origin && codex review --base ${base} -c model="gpt-6.2-sol" -c model_reasoning_effort="high" < /dev/null > "$f" 2>&1; echo "EXIT=$?"; echo "FILE=$f"`, 'Review')
+  const run = await sh(`codex review r${r}`, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/codex-review-r${r}.md" && codex review --base ${base} -c model="gpt-6.2-sol" -c review_model="gpt-6.2-sol" -c model_reasoning_effort="high" < /dev/null > "$f" 2>&1; echo "EXIT=$?"; echo "FILE=$f"`, 'Review')
   const m = run.output.match(/EXIT=(\d+)\s+FILE=(.+)/)
   if (!m || m[1] !== '0') throw new Error(`codex review r${r} failed: ${run.output.slice(-800)}`)
   const out = must(await agent(`Read the file ${m[2].trim()}. It is a Codex code review; its final answer starts after the last line that is exactly "codex". complete=false if there is no such final answer or the run ended in an error. Otherwise convert each finding in the final answer verbatim: severity from its [P0]-[P3] tag, file path relative to ${WT}, line, title, and the full explanation as scenario. A final answer with no findings is complete with an empty list. Do not add, drop or judge findings.`, { label: `convert codex r${r}`, model: 'sonnet', effort: 'low', schema: CODEX, phase: 'Review' }), `convert codex r${r}`)
