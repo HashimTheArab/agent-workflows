@@ -44,11 +44,13 @@ Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
 Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
 }
+let gatedHead = null // readiness holds only for the commit the last gate passed on
 const gate = async (label, phase) => {
   const r = await sh(label, `cd ${WTQ} && ${GATE}`, phase)
   if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode}): ${r.output.slice(-1500)}`)
-  const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})"`, phase)
+  const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" && git rev-parse HEAD`, phase)
   if (c.exitCode !== 0) throw new Error(`${label}: the worktree is dirty or HEAD is not pushed`)
+  gatedHead = c.output.trim().split('\n').pop()
 }
 const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
 const nonTestLines = async (label, phase) => must(await agent(`Count the added plus removed lines in \`git -C ${WTQ} diff ${BASE}...HEAD\`, leaving out test files, fixtures, snapshots, lockfiles and generated files. Return only the number.`, { label, model: 'sonnet', effort: 'low', schema: COUNT, phase }), label).lines
@@ -198,4 +200,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
   }
 }
 
-return result({ ready: carried.length === 0, ...(carried.length ? { handBack: 'findings still open after the last round' } : {}) })
+if (carried.length) return result({ handBack: 'findings still open after the last round' })
+const finalHead = await headSha('Review')
+if (finalHead !== gatedHead) return result({ handBack: `HEAD moved to ${finalHead} after the last gate passed on ${gatedHead}` })
+return result({ ready: true })
