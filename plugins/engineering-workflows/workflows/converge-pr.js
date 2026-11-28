@@ -35,11 +35,11 @@ const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : '
 const opus = (prompt, label, schema, phase) => agent(prompt, { label, model: 'opus', effort: 'high', schema, phase })
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
 
-async function sh(label, cmd, phase) {
+async function sh(label, cmd, phase, full = false) {
   return must(await agent(`You run one step of a scripted workflow. Do exactly this and nothing else; never retry, fix or interpret anything.
 Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
-Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
+Return its exit code and ${full ? 'its complete output, unchanged' : 'the last 6000 characters of its output'}.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
 }
 const gate = async (label, phase) => {
   const r = await sh(label, `cd ${WT} && ${GATE}`, phase)
@@ -52,17 +52,24 @@ const nonTestLines = async (label, phase) => must(await agent(`Count the added p
 
 // Review state survives reruns and handoffs in the same worktree.
 const STATE = `"$(git -C ${WT} rev-parse --absolute-git-dir)/converge-pr.json"`
-const loaded = (await sh('load state', `cat ${STATE} 2>/dev/null || echo '{}'`, 'Review')).output.trim()
-let state = {}
-try { state = JSON.parse(loaded.slice(loaded.indexOf('{'))) } catch { state = {} }
-if (state.pr !== PR) state = { pr: PR, roundsUsed: 0, reviewedHead: null, sizeChecked: false, carried: [], fixed: [], rejected: [], followUps: [], history: [] }
-const save = () => sh('save state', `cat > ${STATE} <<'CONVERGE_PR_STATE'\n${JSON.stringify(state)}\nCONVERGE_PR_STATE`, 'Review')
+const loaded = (await sh('load state', `cat ${STATE} 2>/dev/null || echo '{}'`, 'Review', true)).output.trim()
+let state
+try { state = JSON.parse(loaded.slice(loaded.indexOf('{'))) } catch { throw new Error(`unreadable review state in the worktree git dir; fix or delete converge-pr.json: ${loaded.slice(0, 300)}`) }
+if (state.pr !== PR) state = { pr: PR, roundsUsed: 0, reviewedHead: null, verifiedHead: null, sizeChecked: false, sizeHandBack: null, carried: [], fixed: [], rejected: [], followUps: [], history: [] }
+// Saved state stays small, so the copy through the shell step is exact.
+const cut = (t, n = 300) => (t && t.length > n ? `${t.slice(0, n)}…` : t)
+const slim = (f) => ({ id: f.id, severity: f.severity, file: f.file, line: f.line, title: cut(f.title, 160), scenario: cut(f.scenario), causedBy: f.causedBy, mustFix: f.mustFix, before: f.before, test: f.test })
+const save = () => {
+  const keep = { ...state, carried: state.carried.map(slim), fixed: state.fixed.map(slim), history: state.history.slice(-30).map((h) => cut(h, 400)) }
+  return sh('save state', `cat > ${STATE} <<'CONVERGE_PR_STATE'\n${JSON.stringify(keep)}\nCONVERGE_PR_STATE`, 'Review')
+}
 const finish = async (extra) => {
   await save()
   const { carried, fixed, rejected, followUps, history, roundsUsed, reviewedHead } = state
   return { ready: false, roundsUsed, reviewedHead, open: carried.map(brief), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, ...extra }
 }
 if (state.roundsUsed >= MAX_ROUNDS) return finish({ handBack: `all ${MAX_ROUNDS} rounds are used; the owner decides what happens next` })
+if (state.sizeHandBack && !A.skipSizeCheck) return finish({ handBack: state.sizeHandBack })
 
 const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}. Return the pushed head SHA.${DECISIONS}`
 
@@ -81,12 +88,16 @@ currentLines: added plus removed non-test lines in the diff. smallestLines: your
 A blind size check puts a correct version at about ${est.smallestLines} non-test lines against ${est.currentLines} now. Rewrite the change once to that design, keeping every done line:\n${DONE}\nDesign:\n${est.design}
 Keep the tests that check a done line; delete code and tests for behavior no done line needs. Return one disposition with id "size": fixed, or rejected with evidence that the design misses a done line.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
     if (rw.outcome !== 'done') throw new Error(`size rewrite blocked: ${rw.reason}`)
+    state.sizeChecked = true // one rewrite only, even if a later step fails
+    await save()
     await gate('gate after size rewrite', 'Size check')
     lines = await nonTestLines('count after rewrite', 'Size check')
     state.history.push(`Size rewrite: ${rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ')}; now ${lines} lines`)
   }
   state.sizeChecked = true
-  if (lines > BUDGET.lines * 1.5) return finish({ handBack: `${lines} non-test lines against a budget of ${BUDGET.lines} (over 1.5x)` })
+  if (lines > BUDGET.lines * 1.5) state.sizeHandBack = `${lines} non-test lines against a budget of ${BUDGET.lines} (over 1.5x); rerun with skipSizeCheck once the owner accepts the size`
+  await save()
+  if (state.sizeHandBack) return finish({ handBack: state.sizeHandBack })
 }
 
 // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
@@ -136,15 +147,18 @@ For each id decide from the code at HEAD whether the finding is resolved, and ru
 
 while (state.roundsUsed < MAX_ROUNDS) {
   const r = ++state.roundsUsed
+  await save()
+  const head = await headSha('Review')
   if (r === MAX_ROUNDS) {
     // Round 3 starts no fix cycle: whatever round 2 left open goes back to the owner.
     state.history.push(`Round 3 (verify only): ${state.carried.map(brief).join('; ') || 'nothing open'}`)
+    if (head !== state.verifiedHead) return finish({ handBack: `HEAD ${head} is not the head verified after round 2 (${state.verifiedHead}); the owner decides` })
     break
   }
-  const head = await headSha('Review')
   const base = r === 1 ? BASE : state.reviewedHead
   const fixedIds = state.fixed.map((f) => f.id)
-  const [cx, dp] = await parallel([() => codexReview(r, base), () => deepReview(r, base, fixedIds)])
+  const [cx, dp] = await parallel([() => codexReview(r, base).catch((e) => ({ error: String(e.message || e) })), () => deepReview(r, base, fixedIds)])
+  if (cx && cx.error) throw new Error(cx.error)
   const found = [
     ...state.carried,
     ...must(cx, `codex r${r}`).map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head })),
@@ -155,8 +169,8 @@ while (state.roundsUsed < MAX_ROUNDS) {
   state.followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
   state.history.push(`Round ${r}: ${found.map(brief).join('; ') || 'no findings'}`)
   log(`round ${r}: ${open.length} to settle of ${found.length}`)
-  state.carried = []
-  if (!open.length) break
+  state.carried = open
+  if (!open.length) { state.verifiedHead = head; break }
 
   const fx = must(await opus(`${rules}
 Review round ${r} left these findings:
@@ -170,23 +184,29 @@ ${open.some((f) => f.mustFix) ? `${open.filter((f) => f.mustFix).map((f) => f.id
   if (fx.outcome !== 'done') return finish({ handBack: `fixer r${r} blocked: ${fx.reason}` })
   const by = new Map(fx.dispositions.map((d) => [d.id, d]))
   const missed = open.filter((f) => !by.has(f.id))
-  if (missed.length) throw new Error(`fixer skipped ${missed.map((f) => f.id).join(', ')}`)
+  if (missed.length) return finish({ handBack: `fixer r${r} skipped ${missed.map((f) => f.id).join(', ')}` })
   await gate(`gate r${r}`, 'Review')
 
   const reopened = []
   for (const f of open) {
     const d = by.get(f.id)
+    const orig = d.action === 'reverted' && state.fixed.find((x) => x.id === f.causedBy)
+    // A P0/P1 is fixed or handed back, never parked; a revert must name a fix this run made.
+    if ((d.action === 'follow-up' && f.severity <= 'P1') || (d.action === 'reverted' && !orig)) {
+      reopened.push({ ...f, mustFix: true, scenario: `${f.scenario} [fixer said ${d.action}: ${d.reason}]` })
+      continue
+    }
     if (d.action === 'follow-up') state.followUps.push(`${brief(f)}: ${d.reason}`)
     if (d.action === 'rejected' && f.severity > 'P1') state.rejected.push(`${brief(f)}: ${d.reason}`)
     if (d.action !== 'reverted') continue
     // A fix that caused a new finding is reverted; its original finding is open again.
-    const orig = state.fixed.find((x) => x.id === f.causedBy)
     state.fixed = state.fixed.filter((x) => x !== orig)
     state.history.push(`${f.id} reverted ${f.causedBy}: ${d.reason}`)
-    if (orig && orig.severity <= 'P1') reopened.push({ ...orig, mustFix: true, closure: `fix reverted: ${d.reason}` })
-    else if (orig) state.followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
+    if (orig.severity <= 'P1') reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
+    else state.followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
   }
   state.carried = [...(await verify(r, open, by)), ...reopened]
+  state.verifiedHead = await headSha('Review')
   state.history.push(`Round ${r} settled: carried ${state.carried.map((f) => f.id).join(', ') || 'none'}`)
   await save()
 }
