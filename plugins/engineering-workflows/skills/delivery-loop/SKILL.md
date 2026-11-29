@@ -45,7 +45,8 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 - Set a budget before code: added plus removed lines (leaving out tests, fixtures, snapshots, lockfiles and generated
   files), files, and new concepts (types, state, locks, layers, options).
 - Only the owner's own words in the issue, a comment or an answered question settle a product decision. Agent notes,
-  earlier run output and defaults you picked are placeholders; mark them so.
+  earlier run output and defaults you picked are placeholders; mark them so. Reviewers get them as context they may
+  challenge, never as decisions.
 - Decide everything else yourself. When you would recommend one option, take it and list it with the reason in the
   PR body under "Decided without the owner", so the owner can reverse it later. Ask the owner only when the options
   give players or the owner different results, or for a merge, deploy or spend.
@@ -77,13 +78,15 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
   `simplify-diff` method and estimates the smallest correct version in the same units as the budget, anywhere in the
   workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
-- At 2/3 of the diff or less, giving up no done line, rewrite once. If the change is still over budget after that,
-  the budget was low: put the budget, the size and the estimate in the PR body and go on to review.
+- At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, rewrite once. If the
+  change is still over budget after that, the budget was low: put the budget, the size and the estimate in the PR body
+  and go on to review.
 
 ## Review
 
 - At most 3 rounds, counted across sessions, agents and pushes: round 1 the whole head, round 2 the fixes and their
-  effects, round 3 verify only (an open P0/P1 or a reverted fix). Round 3 starts no new fix cycle.
+  effects, round 3 verify only: each finding still open closes, with evidence, if the code it targets is gone or no
+  longer behaves that way at the current head. Round 3 starts no new fix cycle.
 - Carry the state with the PR: round number, reviewed head SHA, open findings and their dispositions.
 - In Claude Code, the `converge-pr` workflow runs the size check and these rounds and keeps that state.
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A
