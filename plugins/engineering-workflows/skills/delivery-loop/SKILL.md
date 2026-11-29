@@ -36,8 +36,8 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 
 - Ask first what the cheapest change is that removes the harm. If a different change does it, that one goes first.
 - Write at most 5 done lines, each one behavior someone can check. Two behaviors or more than 5 lines means two PRs.
-- Set a budget before code: added plus removed non-test lines, files, and new concepts (types, state, locks, layers,
-  options).
+- Set a budget before code: added plus removed lines (leaving out tests, fixtures, snapshots, lockfiles and generated
+  files), files, and new concepts (types, state, locks, layers, options).
 - Only the owner's own words in the issue, a comment or an answered question settle a product decision. Agent notes,
   earlier run output and defaults you picked are placeholders; mark them so.
 - Decide everything else yourself. When you would recommend one option, take it and list it with the reason in the
