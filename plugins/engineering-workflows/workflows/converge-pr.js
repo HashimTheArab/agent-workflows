@@ -11,7 +11,8 @@ export const meta = {
 const A = args || {}
 const { wt: WT, base: BASE, pr: PR, gate: GATE, done: DONE, budget: BUDGET } = A
 const RULES = A.rules || 'AGENTS.md'
-const WTQ = `'${String(WT).replace(/'/g, `'\\''`)}'` // shell-quoted worktree path
+const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'` // shell-quote
+const WTQ = q(WT)
 if (!WT || !BASE || !PR || !GATE || !DONE || !BUDGET?.lines) throw new Error('args.wt, base, pr, gate, done and budget.lines are required')
 const DECISIONS = A.notes ? `\nThe owner's fixed decisions (not findings unless one breaks correctness or security; then say which): ${A.notes}` : ''
 const MAX_ROUNDS = 3
@@ -25,7 +26,7 @@ const FINDING = obj({ severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3']
 const FINDINGS = obj({ findings: arr(FINDING) })
 const CODEX = obj({ complete: bool, findings: arr(FINDING) })
 const SH = obj({ exitCode: num, output: str })
-const COUNT = obj({ lines: num })
+const PATHS = obj({ paths: arr(str) })
 const SIZE = obj({ smallestLines: num, design: str })
 const FIXED = obj({
   outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str,
@@ -53,7 +54,14 @@ const gate = async (label, phase) => {
   gatedHead = c.output.trim().split('\n').pop()
 }
 const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
-const nonTestLines = async (label, phase) => must(await agent(`Count the added plus removed lines in \`git -C ${WTQ} diff ${BASE}...HEAD\`, leaving out test files, fixtures, snapshots, lockfiles and generated files. Return only the number.`, { label, model: 'sonnet', effort: 'low', schema: COUNT, phase }), label).lines
+// An agent only names the excluded paths; git and awk do the count.
+const nonTestLines = async (label, phase) => {
+  const skip = must(await agent(`Run \`git -C ${WTQ} diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
+  const run = await sh(label, `cd ${WTQ} && { printf '%s\\n' ${skip.map(q).join(' ')}; echo '--counted--'; git diff --no-renames --numstat ${BASE}...HEAD; } | awk -F'\\t' 'm==0 { if ($0 == "--counted--") m = 1; else x[$0] = 1; next } $1 != "-" && !($3 in x) { s += $1 + $2 } END { print s + 0 }'`, phase)
+  const lines = Number(run.output.trim().split('\n').pop())
+  if (run.exitCode !== 0 || !Number.isFinite(lines)) throw new Error(`${label} failed: ${run.output.slice(-800)}`)
+  return lines
+}
 
 let roundsUsed = 0, reviewedHead = null, carried = []
 const fixed = [], rejected = [], followUps = [], history = []
@@ -103,7 +111,7 @@ const codexReview = async (r, base) => {
 const deepReview = async (r, base) => must(await opus(`You are a deep reviewer in fresh context, read-only: never edit, commit or push. You did not build this; read the code, not anyone's account of it.
 PR ${PR} in ${WT}. Review \`git diff ${base}...HEAD\`${r > 1 ? ` (the fixes since the last round and their effects), reading \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixed.map((f) => f.id).join(', ') || 'none'}` : ''}. Rules: ${RULES}.${DECISIONS}
 ${history.length ? `Earlier rounds:\n${history.join('\n')}\nRaise a rejected finding again only with new evidence.` : ''}
-A finding needs a realistic trigger (who or what hits it) and a material effect. Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
+A finding needs a realistic trigger (who or what hits it) and a material effect. Trace each one to its end (callers, the other side of a contract) before reporting it. A problem the base already has is not a finding unless this diff copies it or newly reaches it. Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
 const arbiter = (f, reason) => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
 The implementer rejected it: ${reason}${DECISIONS}
