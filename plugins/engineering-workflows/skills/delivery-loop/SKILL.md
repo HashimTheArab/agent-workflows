@@ -55,6 +55,8 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 
 - Reproduce a bug before editing and find the cause. Test one idea at a time; after a few failed tries, stop
   stacking fixes and recheck the model of the problem.
+- In a fix, a null guard, a swallowed error, a retry, sleep or longer timeout, a skipped or weakened test, a snapshot update or
+  a special case for the failing input is a symptom patch unless the PR names the cause it removes.
 - A fix comes with a test that fails on the old code and passes on the new. Say how you saw it fail.
 - Use the smallest design that meets the done lines: no state, type, layer, option or parameter none of them needs.
   Fix at the layer that owns the problem. Delete the code the change replaces in the same PR.
@@ -78,6 +80,8 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 - In Claude Code, the `converge-pr` workflow runs the size check and these rounds and keeps that state.
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A
   missing test has the effect of the bug it would miss.
+- Trace a finding to its end (callers, the other side of a contract) before reporting it. A problem the base already
+  has counts only if the change copies it or newly reaches it; otherwise list it as a follow-up.
 - P0 and P1 are fixed in scope or handed back. A P2 fix may only change, narrow or delete code. If it needs new
   state, a timer, a flag, a lock or a layer, list it as a follow-up. P3 is only listed.
 - A fix that causes a new finding is reverted, not patched; reassess the original finding.
@@ -98,5 +102,7 @@ even when the owner raises it mid-review, unless the owner explicitly re-scopes 
 
 - End at a ready PR. Its body holds the done lines, budget against actual size, checks that were weakened or
   skipped, and open findings. Merge and force-push only on the owner's word.
+- The body also states the strongest check the change reached: on a device, by test, by type-check or build only, or
+  blocked. Anything short of a device check on something players see means a device check is owed.
 - An owed device or visual check blocks the release or tag until it is done.
 - After release, watch the signal that would show the fix failed (errors, crashes, metrics) and report it.
