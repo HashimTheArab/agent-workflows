@@ -40,8 +40,9 @@ round. A diagnose-only request stays read-only. A plan, question or research req
   options).
 - Only the owner's own words in the issue, a comment or an answered question settle a product decision. Agent notes,
   earlier run output and defaults you picked are placeholders; mark them so.
-- Decide everything else yourself. When you would recommend one option, take it and say why in your report. Ask
-  the owner only when the options give players or the owner different results, or for a merge, deploy or spend.
+- Decide everything else yourself. When you would recommend one option, take it and list it with the reason in the
+  PR body under "Decided without the owner", so the owner can reverse it later. Ask the owner only when the options
+  give players or the owner different results, or for a merge, deploy or spend.
 - Put the done lines and budget in the issue and the PR body. Keep the plan inline unless a file is asked for.
 
 ## Design note (risky changes only)
