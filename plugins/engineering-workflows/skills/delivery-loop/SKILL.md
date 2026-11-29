@@ -85,8 +85,8 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 ## Review
 
 - At most 3 rounds, counted across sessions, agents and pushes: round 1 the whole head, round 2 the fixes and their
-  effects, round 3 verify only: each finding still open closes, with evidence, if the code it targets is gone or no
-  longer behaves that way at the current head. Round 3 starts no new fix cycle.
+  effects, round 3 verify only: fixes are checked, and an open finding with no fix claimed closes, with evidence, if
+  the code it targets is gone or no longer behaves that way at the current head. Round 3 starts no new fix cycle.
 - Carry the state with the PR: round number, reviewed head SHA, open findings and their dispositions.
 - In Claude Code, the `converge-pr` workflow runs the size check and these rounds and keeps that state.
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A

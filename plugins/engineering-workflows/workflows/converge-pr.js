@@ -49,7 +49,8 @@ Return its exit code and the last 6000 characters of its output.`, { label, mode
 let gatedHead = null // readiness holds only for the commit the last gate passed on
 const gate = async (label, phase) => {
   // The full log goes to the git dir; only its tail and the exit code come back, so long output cannot hide the result.
-  const r = await sh(label, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/converge-${label.replace(/\W+/g, '-')}.log" && ( ${GATE} ) > "$f" 2>&1; c=$?; tail -c 3000 "$f"; echo; echo "LOG=$f"; echo "EXIT=$c"`, phase)
+  const r = await sh(label, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/converge-${label.replace(/\W+/g, '-')}.log" && ( ${GATE}
+) > "$f" 2>&1; c=$?; tail -c 3000 "$f"; echo; echo "LOG=$f"; echo "EXIT=$c"`, phase)
   const m = r.output.match(/EXIT=(\d+)\s*$/)
   if (!m) throw new Error(`${label}: exit code not seen: ${r.output.slice(-800)}`)
   if (m[1] !== '0') throw new Error(`${label} failed (exit ${m[1]}): ${r.output.slice(-1500)}`)
@@ -95,7 +96,7 @@ smallestLines: your estimate for the smallest correct version that meets every d
   if (est.smallestLines <= (before * 2) / 3) {
     const rw = must(await opus(`${rules}
 A blind size check puts a correct version at about ${est.smallestLines} non-test lines against ${before} now. Rewrite the change once to that design, keeping every done line:\n${DONE}\nDesign:\n${est.design}
-The size reviewer saw only these done lines. Read the PR body (\`gh pr view ${PR}\`) and also keep everything its done lines or any list of required items name.
+The size reviewer saw only these done lines. Read the PR body (\`cd ${WTQ} && gh pr view ${PR}\`) and also keep everything its done lines or any list of required items name.
 Keep the tests that check what you keep; delete code and tests for behavior nothing above needs. Return one disposition with id "size": fixed, or rejected with evidence naming the done line or required item the design drops.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
     if (rw.outcome !== 'done') return result({ handBack: `size rewrite blocked: ${rw.reason}` })
     await gate('gate after size rewrite', 'Size check')
@@ -138,7 +139,7 @@ Each claim's "before" is the commit the finding was raised on; its change is \`g
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
 For each id decide from the code at HEAD whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> HEAD\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at HEAD, or a test was possible but none fails that way on the old code.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
-For each, closed=true only when the code it targets no longer exists at HEAD or no longer behaves as described; the reason must cite the evidence (file:line at HEAD, or the commit that removed the code). Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, 'Review') : Promise.resolve({ results: [] }),
+For each, closed=true only when the code it targets no longer exists at HEAD or no longer behaves as described; the reason must cite the evidence (file:line at HEAD, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, 'Review') : Promise.resolve({ results: [] }),
     ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason)),
   ])
   const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
