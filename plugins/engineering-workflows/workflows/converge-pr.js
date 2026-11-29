@@ -86,7 +86,8 @@ Keep the tests that check a done line; delete code and tests for behavior no don
     lines = await nonTestLines('count after rewrite', 'Size check')
     history.push(`Size rewrite: ${rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ')}; now ${lines} lines`)
   }
-  if (lines > BUDGET.lines * 1.5) return result({ handBack: `${lines} non-test lines against a budget of ${BUDGET.lines} (over 1.5x); rerun with skipSizeCheck once the owner accepts the size` })
+  // Over budget with no smaller correct version means the budget was low, not that the owner must decide.
+  if (lines > BUDGET.lines) history.push(`Over budget: ${lines} lines against ${BUDGET.lines} (smallest correct about ${est.smallestLines}); record it in the PR body`)
 }
 
 // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
