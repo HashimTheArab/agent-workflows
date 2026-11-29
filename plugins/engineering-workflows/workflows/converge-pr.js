@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes?, roundsUsed?, skipSizeCheck?}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed in the PR body.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes?, roundsUsed?, skipSizeCheck?}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, and any "Over budget" line from history, in the PR body.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -86,7 +86,8 @@ Keep the tests that check a done line; delete code and tests for behavior no don
     lines = await nonTestLines('count after rewrite', 'Size check')
     history.push(`Size rewrite: ${rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ')}; now ${lines} lines`)
   }
-  if (lines > BUDGET.lines * 1.5) return result({ handBack: `${lines} non-test lines against a budget of ${BUDGET.lines} (over 1.5x); rerun with skipSizeCheck once the owner accepts the size` })
+  // Over budget with no smaller correct version means the budget was low, not that the owner must decide.
+  if (lines > BUDGET.lines) history.push(`Over budget before review: ${lines} lines against ${BUDGET.lines} (smallest correct about ${est.smallestLines})`)
 }
 
 // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.

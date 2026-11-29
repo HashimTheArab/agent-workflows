@@ -14,11 +14,11 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 
 <!-- agents-block:start -->
 - Delivery follows the `delivery-loop` skill (engineering-workflows). This repo's own rules add gates, device checks and rollout.
-- Before code: at most 5 checkable done lines and a size budget (lines, files, new concepts). Only the owner's own words settle a product decision.
+- Before code: at most 5 checkable done lines and a size budget (lines, files, new concepts). Only the owner's own words settle a product decision; decide the rest yourself and report it.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
 - Risky change: two blind design sketches; build the smaller one that meets the done lines.
 - A fix's test fails on the old code. The change deletes what it replaces.
-- Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: rewrite once. Over 1.5x budget: hand back to the owner.
+- Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: rewrite once. Still over budget: the budget was low; note it and go on.
 - At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options.
 - A finding needs a realistic trigger and a material effect. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Whoever wrote a step never judges it.
@@ -36,9 +36,13 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 
 - Ask first what the cheapest change is that removes the harm. If a different change does it, that one goes first.
 - Write at most 5 done lines, each one behavior someone can check. Two behaviors or more than 5 lines means two PRs.
-- Set a budget before code: non-test lines, files, and new concepts (types, state, locks, layers, options).
+- Set a budget before code: added plus removed lines (leaving out tests, fixtures, snapshots, lockfiles and generated
+  files), files, and new concepts (types, state, locks, layers, options).
 - Only the owner's own words in the issue, a comment or an answered question settle a product decision. Agent notes,
   earlier run output and defaults you picked are placeholders; mark them so.
+- Decide everything else yourself. When you would recommend one option, take it and list it with the reason in the
+  PR body under "Decided without the owner", so the owner can reverse it later. Ask the owner only when the options
+  give players or the owner different results, or for a merge, deploy or spend.
 - Put the done lines and budget in the issue and the PR body. Keep the plan inline unless a file is asked for.
 
 ## Design note (risky changes only)
@@ -63,8 +67,8 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
   `simplify-diff` method and estimates the smallest correct version in the same units as the budget.
-- At 2/3 of the diff or less, giving up no done line, rewrite once. Over 1.5x the budget after that, hand back both
-  numbers to the owner.
+- At 2/3 of the diff or less, giving up no done line, rewrite once. If the change is still over budget after that,
+  the budget was low: put the budget, the size and the estimate in the PR body and go on to review.
 
 ## Review
 
