@@ -14,9 +14,9 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 
 <!-- agents-block:start -->
 - Delivery follows the `delivery-loop` skill (engineering-workflows). This repo's own rules add gates, device checks and rollout.
-- Before code: at most 5 checkable done lines and a size budget (lines, files, new concepts). Only the owner's own words settle a product decision; decide the rest yourself and report it.
+- Before code: decide where the change belongs: the component that already owns the data it needs, in any repo. Then at most 5 done lines that state outcomes, never mechanisms, and a size budget (lines, files, new concepts). Only the owner's own words settle a product decision; decide the rest yourself and report it.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
-- Risky change: two blind design sketches; build the smaller one that meets the done lines.
+- Risky change, including one that re-derives data another component already serves or adds a heavy runtime dependency: two blind design sketches across the workspace; build the smaller one that meets the done lines.
 - A fix's test fails on the old code. The change deletes what it replaces.
 - Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: rewrite once. Still over budget: the budget was low; note it and go on.
 - At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options.
@@ -35,7 +35,13 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 ## Cut
 
 - Ask first what the cheapest change is that removes the harm. If a different change does it, that one goes first.
+- Decide where it belongs before writing done lines: find the component, in any repo, that already owns or serves the data
+  the change needs, and put the change there. Copying, re-deriving or re-rendering data another component already serves,
+  or adding a heavy runtime dependency to do so, makes it a risky change (Design note).
 - Write at most 5 done lines, each one behavior someone can check. Two behaviors or more than 5 lines means two PRs.
+  A done line states the outcome a player, buyer or operator sees, never the mechanism: no file, script, library,
+  route or repo names. A mechanism in a done line locks the design in before anyone has judged it.
+- A brief to another agent carries the done lines and where the change belongs, not a chosen mechanism.
 - Set a budget before code: added plus removed lines (leaving out tests, fixtures, snapshots, lockfiles and generated
   files), files, and new concepts (types, state, locks, layers, options).
 - Only the owner's own words in the issue, a comment or an answered question settle a product decision. Agent notes,
@@ -49,6 +55,7 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 
 - Write the state model: what is stored, who owns it, how long it lives, how it fails and how it rolls out.
 - Get two sketches from authors who cannot see each other's work, each a short list of what changes and what it adds.
+  Each author may place the change in any repo or service the workspace has, not only the one where the symptom showed.
 - Build the smaller one that meets the done lines. No revision round. A real product trade-off goes to the owner.
 
 ## Build
@@ -68,7 +75,8 @@ round. A diagnose-only request stays read-only. A plan, question or research req
 ## Size check (before bug review)
 
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
-  `simplify-diff` method and estimates the smallest correct version in the same units as the budget.
+  `simplify-diff` method and estimates the smallest correct version in the same units as the budget, anywhere in the
+  workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
 - At 2/3 of the diff or less, giving up no done line, rewrite once. If the change is still over budget after that,
   the budget was low: put the budget, the size and the estimate in the PR body and go on to review.
 
