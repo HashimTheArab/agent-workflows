@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Copy the delivery-loop rules block into repo AGENTS.md files and check copies for drift.
 
-usage: agents_block.py sync <AGENTS.md>... | check <AGENTS.md>... | status [<AGENTS.md>...] | guard <base> <AGENTS.md>...
+usage: agents_block.py sync <AGENTS.md>... | check <AGENTS.md>... | status [<AGENTS.md>...]
 """
 
 from __future__ import annotations
 
 import hashlib
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -92,46 +91,10 @@ def sync(path: Path, body: list[str], sha: str) -> None:
         real.write_text(new, encoding="utf-8")
 
 
-def outside(text: str, where: str) -> list[str] | None:
-    """Returns the lines outside the block region, or None when the markers are missing."""
-    lines = text.splitlines(keepends=True)
-    region = find_region(lines, where)
-    return None if region is None else lines[: region[0]] + lines[region[1] + 1 :]
-
-
-def guard(base: str, paths: list[str]) -> None:
-    """Raises unless HEAD differs from base only inside the block regions of paths, relative to the repo root."""
-
-    def git(*args: str) -> str:
-        return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
-
-    allowed = {os.path.normpath(p) for p in paths}
-    extra = set(git("diff", "--name-only", base, "HEAD").splitlines()) - allowed
-    if extra:
-        raise BlockError(f"HEAD changes files other than the AGENTS files: {', '.join(sorted(extra))}")
-    for path in sorted(allowed):
-        before = outside(git("show", f"{base}:{path}"), f"{base}:{path}")
-        if before is None:
-            raise BlockError(f"{base}:{path}: markers missing; add them by hand first")
-        if outside(git("show", f"HEAD:{path}"), f"HEAD:{path}") != before:
-            raise BlockError(f"{path}: HEAD changes text outside the block")
-
-
 def main(argv: list[str]) -> int:
-    need = {"sync": 2, "check": 2, "status": 1, "guard": 3}
-    if not argv or len(argv) < need.get(argv[0], len(argv) + 1):
+    if not argv or argv[0] not in {"sync", "check", "status"} or (argv[0] != "status" and len(argv) < 2):
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
-    if argv[0] == "guard":
-        try:
-            guard(argv[1], argv[2:])
-        except subprocess.CalledProcessError as exc:
-            print(f"ERROR: {' '.join(exc.cmd)}: {exc.stderr.strip()}", file=sys.stderr)
-            return 1
-        except BlockError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-        return 0
     command, paths = argv[0], [Path(p) for p in argv[1:]]
     try:
         body = source_body()
