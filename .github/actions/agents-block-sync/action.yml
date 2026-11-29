@@ -1,0 +1,54 @@
+name: AGENTS block sync
+description: Copies the delivery-loop rules block from agent-workflows main into AGENTS files and squash-merges the change as a PR.
+
+# Run after actions/checkout, with contents and pull-requests write.
+# Pushes nothing unless the change stays inside the block regions and `check` passes.
+inputs:
+  files:
+    description: Space-separated AGENTS files, relative to the repo root. Each must already have the markers and not be a symlink.
+    default: AGENTS.md
+  check:
+    description: Shell command that must pass on the synced files, such as a context budget check.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+        CHECK: ${{ inputs.check }}
+        BASE: ${{ github.ref_name }}
+        PINNED: ${{ github.action_path }}/../../../scripts/agents_block.py
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        source="$RUNNER_TEMP/agent-workflows"
+        git clone --quiet --depth 1 https://github.com/HashimTheArab/agent-workflows.git "$source"
+        # Rules come from main; the code that writes them stays at this action's pinned commit.
+        cp "$PINNED" "$source/scripts/agents_block.py"
+        read -ra files <<<"$FILES"
+        for f in "${files[@]}"; do
+          [ ! -L "$f" ] || { echo "$f: symlink; list the file it points to"; exit 1; }
+        done
+        # -I stops modules in the clone from shadowing the standard library.
+        python3 -I "$source/scripts/agents_block.py" sync "${files[@]}"
+        if git diff --quiet -- "${files[@]}"; then
+          echo "Rules block already matches agent-workflows main."
+          exit 0
+        fi
+        if [ -n "$CHECK" ]; then bash -c "$CHECK"; fi
+        # After the check, so its edits are guarded too.
+        strip='/^<!-- agents-block:start -->$/,/^<!-- agents-block:end -->$/d'
+        for f in "${files[@]}"; do
+          diff <(git show HEAD:"$f" | sed "$strip") <(sed "$strip" "$f") >/dev/null || { echo "$f: change outside the block"; exit 1; }
+        done
+        sha=$(git -C "$source" rev-parse --short HEAD)
+        branch="agents-block-sync/$sha"
+        title="Sync delivery rules from agent-workflows $sha"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git switch --quiet -c "$branch"
+        git commit --quiet -m "$title" -- "${files[@]}"
+        git push --quiet origin "HEAD:refs/heads/$branch"
+        url=$(gh pr create --base "$BASE" --head "$branch" --title "$title" --body "Automated by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.")
+        gh pr merge "$url" --squash --delete-branch
