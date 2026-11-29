@@ -18,6 +18,7 @@ runs:
       env:
         FILES: ${{ inputs.files }}
         CHECK: ${{ inputs.check }}
+        BASE: ${{ github.ref_name }}
         PINNED: ${{ github.action_path }}/../../../scripts/agents_block.py
         GH_TOKEN: ${{ github.token }}
       run: |
@@ -41,7 +42,6 @@ runs:
         for f in "${files[@]}"; do
           diff <(git show HEAD:"$f" | sed "$strip") <(sed "$strip" "$f") >/dev/null || { echo "$f: change outside the block"; exit 1; }
         done
-        base=$(git symbolic-ref --short HEAD)  # the PR merges into the branch the commit is built on
         sha=$(git -C "$source" rev-parse --short HEAD)
         branch="agents-block-sync/$sha"
         title="Sync delivery rules from agent-workflows $sha"
@@ -50,5 +50,5 @@ runs:
         git switch --quiet -c "$branch"
         git commit --quiet -m "$title" -- "${files[@]}"
         git push --quiet origin "HEAD:refs/heads/$branch"
-        url=$(gh pr create --base "$base" --head "$branch" --title "$title" --body "Automated by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.")
+        url=$(gh pr create --base "$BASE" --head "$branch" --title "$title" --body "Automated by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.")
         gh pr merge "$url" --squash --delete-branch

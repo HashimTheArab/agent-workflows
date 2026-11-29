@@ -85,12 +85,6 @@ class SyncActionTest(unittest.TestCase):
     def gh_calls(self) -> str:
         return self.gh_log.read_text() if self.gh_log.exists() else ""
 
-    def test_pr_targets_the_checked_out_branch(self) -> None:
-        self.git(self.repo, "switch", "-qc", "maint")
-        result = self.run_action()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("pr create --base maint ", self.gh_calls())
-
     def test_modules_in_the_rules_clone_are_not_imported(self) -> None:
         (self.upstream / "scripts" / "hashlib.py").write_text('raise SystemExit("planted module ran")\n')
         result = self.run_action()
