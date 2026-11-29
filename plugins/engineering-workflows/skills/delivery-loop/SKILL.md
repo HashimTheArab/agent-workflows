@@ -89,6 +89,7 @@ round. A diagnose-only request stays read-only. A plan, question or research req
   the code it targets is gone or no longer behaves that way at the current head. Round 3 starts no new fix cycle.
 - Carry the state with the PR: round number, reviewed head SHA, open findings and their dispositions.
 - In Claude Code, the `converge-pr` workflow runs the size check and these rounds and keeps that state.
+- A missing, crashed, timed-out or empty review is not clean: run it again or hand back; never count it as no findings.
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A
   missing test has the effect of the bug it would miss.
 - Trace a finding to its end (callers, the other side of a contract) before reporting it. A problem the base already
