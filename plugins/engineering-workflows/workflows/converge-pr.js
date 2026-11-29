@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes?, roundsUsed?, skipSizeCheck?}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, and any "Over budget" line from history, in the PR body.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, and any "Over budget" line from history, in the PR body.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -14,7 +14,8 @@ const RULES = A.rules || 'AGENTS.md'
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'` // shell-quote
 const WTQ = q(WT)
 if (!WT || !BASE || !PR || !GATE || !DONE || !BUDGET?.lines) throw new Error('args.wt, base, pr, gate, done and budget.lines are required')
-const DECISIONS = A.notes ? `\nThe owner's fixed decisions (not findings unless one breaks correctness or security; then say which): ${A.notes}` : ''
+// Only the owner's quoted words settle a decision; builder notes stay open to challenge.
+const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them like any other claim, and treat one as the owner's decision only where it quotes the owner): ${A.notes}` : ''
 const MAX_ROUNDS = 3
 // The round count belongs to the PR. Rounds never resume: a PR that already used any goes back to the owner.
 const USED = A.roundsUsed || 0
@@ -47,8 +48,12 @@ Return its exit code and the last 6000 characters of its output.`, { label, mode
 }
 let gatedHead = null // readiness holds only for the commit the last gate passed on
 const gate = async (label, phase) => {
-  const r = await sh(label, `cd ${WTQ} && ${GATE}`, phase)
-  if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode}): ${r.output.slice(-1500)}`)
+  // The full log goes to the git dir; only its tail and the exit code come back, so long output cannot hide the result.
+  const r = await sh(label, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/converge-${label.replace(/\W+/g, '-')}.log" && ( ${GATE}
+) > "$f" 2>&1; c=$?; tail -c 3000 "$f"; echo; echo "LOG=$f"; echo "EXIT=$c"`, phase)
+  const m = r.output.match(/EXIT=(\d+)\s*$/)
+  if (!m) throw new Error(`${label}: exit code not seen: ${r.output.slice(-800)}`)
+  if (m[1] !== '0') throw new Error(`${label} failed (exit ${m[1]}): ${r.output.slice(-1500)}`)
   const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" && git rev-parse HEAD`, phase)
   if (c.exitCode !== 0) throw new Error(`${label}: the worktree is dirty or HEAD is not pushed`)
   gatedHead = c.output.trim().split('\n').pop()
@@ -68,7 +73,7 @@ const fixed = [], rejected = [], followUps = [], history = []
 const result = (extra) => ({ ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, ...extra })
 if (USED > 0) return { ready: false, roundsUsed: USED, handBack: `this PR already used ${USED} review round(s); the owner decides what runs next` }
 
-const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${DECISIONS}`
+const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${NOTES}`
 
 // ---- Size check: blind to the design and the author's case. Runs once, before round 1.
 // Fetch once so the size check and both reviewers compare against the same base.
@@ -91,7 +96,8 @@ smallestLines: your estimate for the smallest correct version that meets every d
   if (est.smallestLines <= (before * 2) / 3) {
     const rw = must(await opus(`${rules}
 A blind size check puts a correct version at about ${est.smallestLines} non-test lines against ${before} now. Rewrite the change once to that design, keeping every done line:\n${DONE}\nDesign:\n${est.design}
-Keep the tests that check a done line; delete code and tests for behavior no done line needs. Return one disposition with id "size": fixed, or rejected with evidence that the design misses a done line.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
+The size reviewer saw only these done lines. Read the PR body (\`cd ${WTQ} && gh pr view ${PR}\`) and also keep everything its done lines or any list of required items name.
+Keep the tests that check what you keep; delete code and tests for behavior nothing above needs. Return one disposition with id "size": fixed, or rejected with evidence naming the done line or required item the design drops.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
     if (rw.outcome !== 'done') return result({ handBack: `size rewrite blocked: ${rw.reason}` })
     await gate('gate after size rewrite', 'Size check')
     lines = await nonTestLines('count after rewrite', 'Size check')
@@ -103,6 +109,7 @@ Keep the tests that check a done line; delete code and tests for behavior no don
 
 // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
 phase('Review')
+const reviewFrom = history.length // the deep reviewer sees review rounds only, not the size check
 const codexReview = async (r, base) => {
   const run = await sh(`codex review r${r}`, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/codex-review-r${r}.md" && codex review --base ${base} -c model="gpt-6.2-sol" -c review_model="gpt-6.2-sol" -c model_reasoning_effort="high" < /dev/null > "$f" 2>&1; echo "EXIT=$?"; echo "FILE=$f"`, 'Review')
   const m = run.output.match(/EXIT=(\d+)\s+FILE=(.+)/)
@@ -111,24 +118,28 @@ const codexReview = async (r, base) => {
   if (!out.complete) throw new Error(`codex review r${r} produced no final answer; an empty run is not a clean review`)
   return out.findings
 }
-const deepReview = async (r, base) => must(await opus(`You are a deep reviewer in fresh context, read-only: never edit, commit or push. You did not build this; read the code, not anyone's account of it.
-PR ${PR} in ${WT}. Review \`git diff ${base}...HEAD\`${r > 1 ? ` (the fixes since the last round and their effects), reading \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixed.map((f) => f.id).join(', ') || 'none'}` : ''}. Rules: ${RULES}.${DECISIONS}
-${history.length ? `Earlier rounds:\n${history.join('\n')}\nRaise a rejected finding again only with new evidence.` : ''}
-A finding needs a realistic trigger (who or what hits it) and a material effect. Trace each one to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
+// Bare on purpose: no rules, focus list or builder narrative. Round 2+ adds only the review history and fix ids.
+const deepReview = async (r, base) => must(await opus(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
+That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixed.map((f) => f.id).join(', ') || 'none'}
+Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRaise a rejected finding again only with new evidence.` : ''}
+A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
 const arbiter = (f, reason) => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
-The implementer rejected it: ${reason}${DECISIONS}
+The implementer rejected it: ${reason}${NOTES}
 Check the code yourself. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}`, VERDICT, 'Review')
 
 // Verify fixes and reverts, and arbitrate disputed P0/P1s and must-fix findings; the rest carries over.
-async function verify(r, open, by) {
+// stale: findings with no fix claimed that round 3 still judges against HEAD, since no round follows it.
+async function verify(r, open, by, stale) {
   const claims = open.filter((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))
   const disputed = open.filter((f) => by.get(f.id).action === 'rejected' && (f.severity <= 'P1' || f.mustFix))
   const [checked, ...verdicts] = await parallel([
-    () => claims.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
+    () => claims.length || stale.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
 Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...HEAD\`.
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
-For each id decide from the code at HEAD whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> HEAD\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at HEAD, or a test was possible but none fails that way on the old code. One result per id.`, `closure r${r}`, CLOSURE, 'Review') : Promise.resolve({ results: [] }),
+For each id decide from the code at HEAD whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> HEAD\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at HEAD, or a test was possible but none fails that way on the old code.${stale.length ? `
+No fix is claimed for these: ${JSON.stringify(stale)}
+For each, closed=true only when the code it targets no longer exists at HEAD or no longer behaves as described; the reason must cite the evidence (file:line at HEAD, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, 'Review') : Promise.resolve({ results: [] }),
     ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason)),
   ])
   const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
@@ -137,6 +148,11 @@ For each id decide from the code at HEAD whether the finding is resolved. For "r
     const c = results.get(f.id)
     if (!c || !c.closed) left.push({ ...f, mustFix: true, scenario: `${f.scenario} [closure: ${c ? c.reason : 'not checked'}]` })
     else if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
+  }
+  for (const f of stale) {
+    const c = results.get(f.id)
+    if (c?.closed) history.push(`${f.id} closed at HEAD: ${c.reason}`)
+    else left.push({ ...f, scenario: `${f.scenario} [closure at HEAD: ${c ? c.reason : 'not checked'}]` })
   }
   disputed.forEach((f, i) => {
     const v = must(verdicts[i], `arbiter ${f.id}`)
@@ -206,10 +222,11 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
     if (orig.severity <= 'P1') reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
     else followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
   }
-  carried = [...(await verify(r, open, by)), ...reopened]
+  const last = r === MAX_ROUNDS - 1
+  carried = [...(await verify(r, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
   history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
-  if (r === MAX_ROUNDS - 1) {
-    // The closure check above is round 3: it verifies the round-2 fixes and starts no fix cycle.
+  if (last) {
+    // The closure check above is round 3: it verifies the round-2 fixes, judges every other open finding at HEAD, and starts no fix cycle.
     roundsUsed = MAX_ROUNDS
     reviewedHead = await headSha('Review')
     history.push(`Round 3 (verify only): ${carried.map(brief).join('; ') || 'nothing open'}`)
