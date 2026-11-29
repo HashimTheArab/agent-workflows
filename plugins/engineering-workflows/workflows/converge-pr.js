@@ -27,7 +27,7 @@ const FINDINGS = obj({ findings: arr(FINDING) })
 const CODEX = obj({ complete: bool, findings: arr(FINDING) })
 const SH = obj({ exitCode: num, output: str })
 const PATHS = obj({ paths: arr(str) })
-const SIZE = obj({ smallestLines: num, design: str })
+const SIZE = obj({ smallestLines: num, design: str, elsewhere: str })
 const FIXED = obj({
   outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str,
   dispositions: arr(obj({ id: str, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'action', 'reason'])),
@@ -81,8 +81,11 @@ if (!A.skipSizeCheck) {
   const est = must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}\nBudget: ${JSON.stringify(BUDGET)}
 The change is \`git -C ${WTQ} diff ${BASE}...HEAD\` (${before} non-test lines). If the simplify-diff skill (engineering-workflows) is available, apply it.
-smallestLines: your estimate for the smallest correct version that meets every done line, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
+First check placement: does another component in the workspace (another repo, service or API) already own or serve the data this change needs, so the done lines could be met there with much less? If so, elsewhere: where and roughly how small; otherwise elsewhere is empty.
+smallestLines: your estimate for the smallest correct version that meets every done line here, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
   history.push(`Size check: ${before} lines, smallest ${est.smallestLines}`)
+  // A smaller home in another component is a placement decision for whoever owns the PR, not a rewrite here.
+  if (est.elsewhere?.trim()) return result({ handBack: `belongs elsewhere: ${est.elsewhere.trim()}` })
   log(`size check: ${before} lines now, smallest correct about ${est.smallestLines}`)
   let lines = before
   if (est.smallestLines <= (before * 2) / 3) {
