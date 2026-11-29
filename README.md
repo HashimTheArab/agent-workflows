@@ -66,6 +66,12 @@ sed -n '/^<!-- agents-block:start -->$/,/^<!-- agents-block:end -->$/p' AGENTS.m
 
 and compare the result with the recorded hash.
 
+To keep a copy current without hand-made PRs, a repo runs
+[`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml) on a schedule, pinned to a commit
+of this repo. It syncs from `main`, refuses a commit that changes anything outside the block regions, runs the repo's
+own `check`, then opens and squash-merges the PR with `GITHUB_TOKEN`. The repo must allow GitHub Actions to create
+pull requests.
+
 ## Credits
 
 Earlier versions adapted ideas from [Superpowers](https://github.com/obra/superpowers) and
