@@ -52,12 +52,13 @@ const gate = async (label, phase) => {
   // The step prints only the log path and exit code, so the runner has nothing to summarise; the tail is read on failure.
   const r = await sh(label, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/converge-${label.replace(/\W+/g, '-')}.log" && ( ${GATE}
 ) > "$f" 2>&1; c=$?; echo "LOG=$f"; echo "EXIT=$c"`, phase)
-  // The step agent may add text after the command's output, so take the last pair anywhere.
-  const m = [...r.output.matchAll(/^LOG=(.+)\s+^EXIT=(\d+)\s*$/gm)].pop()
-  if (!m) throw new Error(`${label}: exit code not seen: ${r.output.slice(-800)}`)
-  if (m[2] !== '0') {
-    const t = await sh(`${label} log`, `tail -c 3000 ${q(m[1].trim())}`, phase)
-    throw new Error(`${label} failed (exit ${m[2]}), log ${m[1].trim()}: ${t.output.slice(-1500)}`)
+  // The step agent may reorder the two lines or add text around them, so read each on its own.
+  const exit = [...r.output.matchAll(/^EXIT=(\d+)\s*$/gm)].pop()?.[1]
+  const log = [...r.output.matchAll(/^LOG=(.+)$/gm)].pop()?.[1].trim()
+  if (exit === undefined || !log) throw new Error(`${label}: exit code not seen: ${r.output.slice(-800)}`)
+  if (exit !== '0') {
+    const t = await sh(`${label} log`, `tail -c 3000 ${q(log)}`, phase)
+    throw new Error(`${label} failed (exit ${exit}), log ${log}: ${t.output.slice(-1500)}`)
   }
   const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" && git rev-parse HEAD`, phase)
   if (c.exitCode !== 0) throw new Error(`${label}: the worktree is dirty or HEAD is not pushed`)

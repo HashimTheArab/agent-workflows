@@ -39,7 +39,7 @@ async function agent(prompt, { label }) {
     return r
   }
   if (label === 'head' || /pushed$/.test(label)) return { exitCode: 0, output: head }
-  if (/^gate/.test(label)) return { exitCode: 0, output: 'LOG=/dev/null\nEXIT=0' }
+  if (/^gate/.test(label)) return { exitCode: 0, output: S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
   if (/^codex review/.test(label)) return { exitCode: 0, output: 'EXIT=0\nFILE=/dev/null' }
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
@@ -108,11 +108,12 @@ class ConvergeBotsTest(unittest.TestCase):
         return log.read_text().splitlines() if log.exists() else []
 
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
-                     path: str | None = None, garble: bool = False, **args) -> dict:
+                     path: str | None = None, garble: bool = False, gate_output: str | None = None, **args) -> dict:
         scen = {
             "args": {"wt": str(self.wt), "base": "origin/HEAD", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
+            "gateOutput": gate_output,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -133,6 +134,11 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertFalse(r["ready"])
         self.assertIn("D1.1", [f["id"] for f in r["open"]])
         self.assertFalse(any(f.startswith("D1.1") for f in r["fixed"]))
+
+    def test_gate_reads_exit_code_when_step_reorders_lines(self) -> None:
+        out = self.run_workflow([[]], gate_output="EXIT=0\nLOG=/dev/null\nTail of output:\nall tests pass")
+        self.assertNotIn("error", out)
+        self.assertTrue(out["result"]["ready"])
 
     def test_p1_bot_thread_is_not_parked_as_follow_up(self) -> None:
         out = self.run_workflow([[thread(1, "_Major_ **Race**")]], replyBots=True,
