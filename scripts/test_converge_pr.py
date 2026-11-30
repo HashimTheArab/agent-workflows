@@ -22,13 +22,14 @@ const S = JSON.parse(fs.readFileSync(scenFile, 'utf8'))
 const src = fs.readFileSync(wf, 'utf8').replace(/^export const meta/m, 'const meta')
 const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase', 'log', src)
 let head = 'a'.repeat(40), commits = 0
-const calls = []
+const calls = [], prompts = {}
 const shell = (cmd) => {
   const r = spawnSync('/bin/bash', ['-c', cmd], { encoding: 'utf8', env: { ...process.env, PATH: S.path } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
 async function agent(prompt, { label }) {
   calls.push(label)
+  prompts[label] = prompt
   const fx = (S.fixers || {})[label]
   if (/^(fetch base|bot wait|read bot threads|reply to bot threads)/.test(label)) {
     const m = label.match(/^bot wait (\d+)/)
@@ -59,12 +60,12 @@ async function agent(prompt, { label }) {
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
 run(S.args, agent, parallel, () => {}, () => {})
   .then((result) => ({ result }), (e) => ({ error: String(e.message || e) }))
-  .then((out) => console.log(JSON.stringify({ ...out, calls })))
+  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts })))
 """
 
 GH = """#!/bin/sh
 case "$1 $2" in
-  "pr checks") cat "$FAKE/checks.json" ;;
+  "pr checks") echo "${MARK-unset}" >> "$FAKE/env.log"; cat "$FAKE/checks.json" ;;
   "pr view") echo PR_ID ;;
   "api graphql") case "$*" in *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;; *) cat "$FAKE/threads.json" ;; esac ;;
 esac
@@ -225,6 +226,14 @@ class ConvergeBotsTest(unittest.TestCase):
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
+
+    def test_env_reaches_shell_steps_and_codex(self) -> None:
+        out = self.run_workflow([[]], env={"DOCKER_HOST": "unix:///nonexistent", "MARK": "it's x"})
+        self.assertTrue(out["result"]["ready"], out)
+        self.assertEqual((self.fake / "env.log").read_text(), "it's x\n")
+        self.assertIn("""-c 'shell_environment_policy.set={DOCKER_HOST="unix:///nonexistent",MARK="it'\\''s x"}'""",
+                      out["prompts"]["codex review r1"])
+        self.assertNotIn("shell_environment_policy", self.run_workflow([[]])["prompts"]["codex review r1"])
 
     def test_missing_jq_fails_before_any_review_round(self) -> None:
         nojq = self.tmp / "nojq"

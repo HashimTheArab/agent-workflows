@@ -19,7 +19,7 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
   record the returned `roundsUsed` (and any "Over budget" line from its history) in the PR body, and a run given a PR that already used rounds hands it back. A run
   that fails has used the rounds its log reports, and the owner decides what runs next. Before it reports ready, it
   fixes, rejects or lists each open review-bot thread on the final head; with `replyBots` it also replies and resolves
-  it. Needs the `codex` CLI, `gh` and `jq`.
+  it. `env` sets variables for every command it runs, Codex included. Needs the `codex` CLI, `gh` and `jq`.
 
 ## Principles
 
