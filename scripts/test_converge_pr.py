@@ -30,17 +30,24 @@ const shell = (cmd) => {
 async function agent(prompt, { label }) {
   calls.push(label)
   const fx = (S.fixers || {})[label]
-  if (/^(fetch base|bot wait|reply to bot threads)/.test(label)) {
+  if (/^(fetch base|bot wait|read bot threads|reply to bot threads)/.test(label)) {
     const m = label.match(/^bot wait (\d+)/)
     if (m) fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head, reviewThreads: { nodes: S.threads[m[1] - 1] || [] } } } }))
-    return shell(prompt.split('\n').slice(2, -1).join('\n'))
+    const r = shell(prompt.split('\n').slice(2, -1).join('\n'))
+    // A model relaying the output may swap two opaque ids.
+    if (S.garble && /^read bot threads/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
+    return r
   }
   if (label === 'head' || /pushed$/.test(label)) return { exitCode: 0, output: head }
   if (/^gate/.test(label)) return { exitCode: 0, output: 'LOG=/dev/null\nEXIT=0' }
   if (/^codex review/.test(label)) return { exitCode: 0, output: 'EXIT=0\nFILE=/dev/null' }
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
-  if (/^bot threads/.test(label)) return { threads: JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8')) }
+  if (/^bot threads/.test(label)) {
+    const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
+    if (S.garble) [t[0].thread, t[1].thread] = [t[1].thread, t[0].thread]
+    return { threads: t }
+  }
   if (fx) {
     if (fx.commit) head = String(++commits).repeat(40)
     return { outcome: 'done', reason: '', dispositions: fx.dispositions }
@@ -101,11 +108,11 @@ class ConvergeBotsTest(unittest.TestCase):
         return log.read_text().splitlines() if log.exists() else []
 
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
-                     path: str | None = None, **args) -> dict:
+                     path: str | None = None, garble: bool = False, **args) -> dict:
         scen = {
             "args": {"wt": str(self.wt), "base": "origin/HEAD", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
-            "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake),
+            "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -163,11 +170,45 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(any("rate limited" in b for b in out["result"]["bots"]))
 
     def test_many_long_threads_survive_the_shell_step(self) -> None:
-        threads = [thread(i, f"**Finding {i}**\n\n" + "x" * 2000) for i in range(1, 16)]
+        threads = [thread(i, f"**Finding {i}**\n\n" + "x" * 2000) for i in range(1, 26)]
         out = self.run_workflow([threads], replyBots=True,
-                                fixers={"bot fixer": {"dispositions": [disp(f"B{i}", "rejected") for i in range(1, 16)]}})
+                                fixers={"bot fixer": {"dispositions": [disp(f"B{i}", "rejected") for i in range(1, 26)]}})
         self.assertNotIn("error", out)
-        self.assertEqual(len(self.mutations()), 15)
+        self.assertEqual(len(self.mutations()), 25)
+
+    def test_replies_use_thread_ids_from_the_file(self) -> None:
+        fixers = {"bot fixer": {"dispositions": [disp("B1", "rejected"), disp("B2", "rejected")]}}
+        self.run_workflow([[thread(1, "**A**"), thread(2, "**B**")]], fixers=fixers, replyBots=True, garble=True)
+        for n in (1, 2):
+            self.assertTrue(any(f"t=PRRT_{n} " in m and f"rejected B{n}" in m for m in self.mutations()), self.mutations())
+
+    def test_replies_need_a_boolean_opt_in(self) -> None:
+        fixers = {"bot fixer": {"dispositions": [disp("B1", "rejected")]}}
+        self.run_workflow([[thread(1, "**Wrong**")]], fixers=fixers, replyBots="false")
+        self.assertEqual(self.mutations(), [])
+
+    def test_low_severity_bugbot_thread_is_triaged(self) -> None:
+        out = self.run_workflow([[thread(1, "### Wrong model name\n\n**Low Severity**")]],
+                                fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertIn("bot fixer", out["calls"])
+
+    def test_one_revert_settles_two_bot_threads(self) -> None:
+        out = self.run_workflow(
+            [[thread(1, "**Undo this**"), thread(2, "**Also undo**")]],
+            deep={"1": [{"severity": "P2", "file": "a.go", "title": "tidy", "scenario": "s"}]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
+                    "bot fixer": {"commit": True, "dispositions": [disp("B1", "reverted", causedBy="D1.1"),
+                                                                    disp("B2", "reverted", causedBy="D1.1")]}},
+        )
+        r = out["result"]
+        self.assertTrue(r["ready"], r)
+        self.assertEqual(sum(f.startswith("D1.1") for f in r["followUps"]), 1)
+
+    def test_second_pass_nit_is_listed_not_handed_back(self) -> None:
+        out = self.run_workflow([[thread(1, "**A**")], [thread(2, "_🧹 Nitpick_\n\n**Rename y**")]],
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
 
     def test_missing_jq_fails_before_any_review_round(self) -> None:
         nojq = self.tmp / "nojq"
