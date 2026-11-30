@@ -52,7 +52,8 @@ const gate = async (label, phase) => {
   // The step prints only the log path and exit code, so the runner has nothing to summarise; the tail is read on failure.
   const r = await sh(label, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/converge-${label.replace(/\W+/g, '-')}.log" && ( ${GATE}
 ) > "$f" 2>&1; c=$?; echo "LOG=$f"; echo "EXIT=$c"`, phase)
-  const m = r.output.match(/LOG=(.+)\s+EXIT=(\d+)\s*$/)
+  // The step agent may add text after the command's output, so take the last pair anywhere.
+  const m = [...r.output.matchAll(/^LOG=(.+)\s+^EXIT=(\d+)\s*$/gm)].pop()
   if (!m) throw new Error(`${label}: exit code not seen: ${r.output.slice(-800)}`)
   if (m[2] !== '0') {
     const t = await sh(`${label} log`, `tail -c 3000 ${q(m[1].trim())}`, phase)
