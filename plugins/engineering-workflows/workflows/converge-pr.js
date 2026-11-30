@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), env? ({NAME: value} set for every command, Codex included), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, any "Over budget" line from history, and the bots summary in the PR body.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), env? ({NAME: value} set for every command, Codex included; values reach agent prompts and Codex argv, so no secrets), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, any "Over budget" line from history, and the bots summary in the PR body.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -73,7 +73,7 @@ const gate = async (label, phase) => {
 const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
 // An agent only names the excluded paths; git and awk do the count.
 const nonTestLines = async (label, phase) => {
-  const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
+  const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.${RUN_ENV}`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
   const run = await sh(label, `set -o pipefail; cd ${WTQ} && { printf '%s\\n' ${skip.map(q).join(' ')}; echo '--counted--'; git -c core.quotePath=false diff --numstat ${BASE}...HEAD; } | awk -F'\\t' 'm==0 { if ($0 == "--counted--") m = 1; else x[$0] = 1; next } $1 != "-" && !($3 in x) { s += $1 + $2 } END { print s + 0 }'`, phase)
   const lines = Number(run.output.trim().split('\n').pop())
   if (run.exitCode !== 0 || !Number.isFinite(lines)) throw new Error(`${label} failed: ${run.output.slice(-800)}`)
@@ -100,7 +100,7 @@ if (!A.skipSizeCheck) {
 Done lines:\n${DONE}\nBudget: ${JSON.stringify(BUDGET)}
 The change is \`git -C ${WTQ} diff ${BASE}...HEAD\` (${before} non-test lines). If the simplify-diff skill (engineering-workflows) is available, apply it.
 First check placement: does another component in the workspace (another repo, service or API) already own or serve the data this change needs, so the done lines could be met there with much less? If so, elsewhere: where and roughly how small; otherwise elsewhere is empty.
-smallestLines: your estimate for the smallest correct version that meets every done line here, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
+smallestLines: your estimate for the smallest correct version that meets every done line here, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace). No bug or style findings.${RUN_ENV}`, 'size check', SIZE, 'Size check'), 'size check')
   history.push(`Size check: ${before} lines, smallest ${est.smallestLines}`)
   // A smaller home in another component is a placement decision for whoever owns the PR, not a rewrite here.
   if (est.elsewhere?.trim()) return result({ handBack: `belongs elsewhere: ${est.elsewhere.trim()}` })

@@ -43,6 +43,9 @@ async function agent(prompt, { label }) {
   if (/^gate/.test(label)) return { exitCode: 0, output: S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
   if (/^codex review/.test(label)) return { exitCode: 0, output: 'EXIT=0\nFILE=/dev/null' }
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
+  if (/: exclusions$/.test(label)) return { paths: [] }
+  if (/^count lines/.test(label)) return { exitCode: 0, output: '10' }
+  if (label === 'size check') return { smallestLines: 10, design: '', elsewhere: '' }
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
   if (/^bot threads/.test(label)) {
     const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
@@ -234,6 +237,12 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("""-c 'shell_environment_policy.set={DOCKER_HOST="unix:///nonexistent",MARK="it'\\''s x"}'""",
                       out["prompts"]["codex review r1"])
         self.assertNotIn("shell_environment_policy", self.run_workflow([[]])["prompts"]["codex review r1"])
+
+    def test_env_reaches_size_check_agents(self) -> None:
+        out = self.run_workflow([[]], env={"MARK": "x"}, skipSizeCheck=False)
+        self.assertTrue(out["result"]["ready"], out)
+        for label in ("count lines: exclusions", "size check"):
+            self.assertIn("Start every shell command you run with: export MARK='x';", out["prompts"][label], label)
 
     def test_missing_jq_fails_before_any_review_round(self) -> None:
         nojq = self.tmp / "nojq"
