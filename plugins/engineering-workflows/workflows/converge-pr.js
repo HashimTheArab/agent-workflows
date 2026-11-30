@@ -52,10 +52,10 @@ const gate = async (label, phase) => {
   // The step prints only the log path and exit code, so the runner has nothing to summarise; the tail is read on failure.
   const r = await sh(label, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/converge-${label.replace(/\W+/g, '-')}.log" && ( ${GATE}
 ) > "$f" 2>&1; c=$?; echo "LOG=$f"; echo "EXIT=$c"`, phase)
-  // The step agent may reorder the two lines or add text around them, so take the last of each anywhere.
-  const last = re => [...r.output.matchAll(re)].pop()?.[1]
-  const m = [, last(/^LOG=(.+)$/gm), last(/^EXIT=(\d+)\s*$/gm)]
-  if (!m[1] || !m[2]) throw new Error(`${label}: exit code not seen: ${r.output.slice(-800)}`)
+  // The step agent may reorder the two lines or add text around them; a second, different value fails closed.
+  const one = re => { const v = new Set([...r.output.matchAll(re)].map(x => x[1])); return v.size === 1 ? [...v][0] : undefined }
+  const m = [, one(/^LOG=(.+)$/gm), one(/^EXIT=(\d+)\s*$/gm)]
+  if (!m[1] || !m[2]) throw new Error(`${label}: no single exit code seen: ${r.output.slice(-800)}`)
   if (m[2] !== '0') {
     const t = await sh(`${label} log`, `tail -c 3000 ${q(m[1].trim())}`, phase)
     throw new Error(`${label} failed (exit ${m[2]}), log ${m[1].trim()}: ${t.output.slice(-1500)}`)

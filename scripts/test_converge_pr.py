@@ -140,6 +140,10 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertNotIn("error", out)
         self.assertTrue(out["result"]["ready"])
 
+    def test_gate_fails_closed_on_conflicting_exit_codes(self) -> None:
+        out = self.run_workflow([[]], gate_output="LOG=/dev/null\nEXIT=1\nEXIT=0")
+        self.assertIn("no single exit code", out.get("error", ""))
+
     def test_p1_bot_thread_is_not_parked_as_follow_up(self) -> None:
         out = self.run_workflow([[thread(1, "_Major_ **Race**")]], replyBots=True,
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
