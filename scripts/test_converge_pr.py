@@ -140,6 +140,12 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertNotIn("error", out)
         self.assertTrue(out["result"]["ready"])
 
+    def test_gate_passes_when_the_step_repeats_the_log_path_differently(self) -> None:
+        for gate_output in ("LOG=/dev/null\nEXIT=0\nLOG=/dev/null ", "LOG=/dev/null\nEXIT=0\nLOG=/tmp/x.log"):
+            out = self.run_workflow([[]], gate_output=gate_output)
+            self.assertNotIn("error", out)
+            self.assertTrue(out["result"]["ready"])
+
     def test_gate_fails_closed_on_conflicting_exit_codes(self) -> None:
         out = self.run_workflow([[]], gate_output="LOG=/dev/null\nEXIT=1\nEXIT=0")
         self.assertIn("no single exit code", out.get("error", ""))
