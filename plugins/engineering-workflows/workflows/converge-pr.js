@@ -48,12 +48,15 @@ Return its exit code and the last 6000 characters of its output.`, { label, mode
 }
 let gatedHead = null // readiness holds only for the commit the last gate passed on
 const gate = async (label, phase) => {
-  // The full log goes to the git dir; only its tail and the exit code come back, so long output cannot hide the result.
+  // The step prints only the log path and exit code, so the runner has nothing to summarise; the tail is read on failure.
   const r = await sh(label, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/converge-${label.replace(/\W+/g, '-')}.log" && ( ${GATE}
-) > "$f" 2>&1; c=$?; tail -c 3000 "$f"; echo; echo "LOG=$f"; echo "EXIT=$c"`, phase)
-  const m = r.output.match(/EXIT=(\d+)\s*$/)
+) > "$f" 2>&1; c=$?; echo "LOG=$f"; echo "EXIT=$c"`, phase)
+  const m = r.output.match(/LOG=(.+)\s+EXIT=(\d+)\s*$/)
   if (!m) throw new Error(`${label}: exit code not seen: ${r.output.slice(-800)}`)
-  if (m[1] !== '0') throw new Error(`${label} failed (exit ${m[1]}): ${r.output.slice(-1500)}`)
+  if (m[2] !== '0') {
+    const t = await sh(`${label} log`, `tail -c 3000 ${q(m[1].trim())}`, phase)
+    throw new Error(`${label} failed (exit ${m[2]}), log ${m[1].trim()}: ${t.output.slice(-1500)}`)
+  }
   const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" && git rev-parse HEAD`, phase)
   if (c.exitCode !== 0) throw new Error(`${label}: the worktree is dirty or HEAD is not pushed`)
   gatedHead = c.output.trim().split('\n').pop()
