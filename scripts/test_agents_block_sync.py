@@ -41,7 +41,10 @@ class SyncActionTest(unittest.TestCase):
         )
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        (bin_dir / "gh").write_text('#!/bin/sh\necho "$*" >> "$GH_LOG"\necho https://example.invalid/pull/1\n')
+        (bin_dir / "gh").write_text(
+            '#!/bin/sh\necho "$*" >> "$GH_LOG"\n'
+            'case "$*" in "pr list "*) echo "$OPEN_PR" ;; *) echo https://example.invalid/pull/1 ;; esac\n'
+        )
         (bin_dir / "gh").chmod(0o755)
         (self.tmp / "runner").mkdir()
         self.env = {
@@ -54,6 +57,8 @@ class SyncActionTest(unittest.TestCase):
             "PINNED": str(ROOT / "scripts" / "agents_block.py"),
             "FILES": "AGENTS.md",
             "CHECK": "",
+            "MERGE": "true",
+            "OPEN_PR": "",
             "BASE": "main",
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "o/r",
@@ -78,9 +83,14 @@ class SyncActionTest(unittest.TestCase):
     def run_action(self) -> subprocess.CompletedProcess[str]:
         self.git(self.upstream, "init", "-q")
         self.git(self.upstream, "add", "-A")
-        self.git(self.upstream, "commit", "-qm", "rules")
+        self.git(self.upstream, "commit", "-q", "--allow-empty", "-m", "rules")
         cmd = ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", action_script()]
         return subprocess.run(cmd, cwd=self.repo, env=self.env, capture_output=True, text=True)
+
+    def advance_base(self) -> None:
+        self.git(self.repo, "switch", "-q", "main")
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "next")
+        shutil.rmtree(self.tmp / "runner" / "agent-workflows")
 
     def gh_calls(self) -> str:
         return self.gh_log.read_text() if self.gh_log.exists() else ""
@@ -107,6 +117,39 @@ class SyncActionTest(unittest.TestCase):
         result = self.run_action()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.gh_calls(), "")
+
+    def test_merge_off_leaves_one_open_pr_across_unrelated_commits(self) -> None:
+        self.env["MERGE"] = "false"
+        result = self.run_action()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pr create", self.gh_calls())
+        self.assertNotIn("pr merge", self.gh_calls())
+        pushed = self.git(self.repo, "ls-remote", "origin", "agents-block-sync/*")
+        self.assertEqual(len(pushed.splitlines()), 1)
+
+        self.advance_base()
+        (self.upstream / "unrelated").write_text("change\n")
+        branch = pushed.split("refs/heads/")[1].strip()
+        self.env["OPEN_PR"] = "https://example.invalid/pull/1"
+        self.gh_log.unlink()
+        result = self.run_action()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"--head {branch} ", self.gh_calls())
+        self.assertNotIn("pr create", self.gh_calls())
+        self.assertEqual(self.git(self.repo, "ls-remote", "origin", "agents-block-sync/*"), pushed)
+
+    def test_merge_off_keeps_each_base_on_its_own_branch(self) -> None:
+        self.env["MERGE"] = "false"
+        self.assertEqual(self.run_action().returncode, 0)
+        before = self.git(self.repo, "ls-remote", "origin", "agents-block-sync/*")
+        self.git(self.repo, "branch", "-q", "-m", "agents-block-sync-old")
+        self.advance_base()
+        self.env["BASE"] = "release"
+        result = self.run_action()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = self.git(self.repo, "ls-remote", "origin", "agents-block-sync/*")
+        self.assertEqual(len(after.splitlines()), 2)
+        self.assertIn(before, after)
 
 
 if __name__ == "__main__":

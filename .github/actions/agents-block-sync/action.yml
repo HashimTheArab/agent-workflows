@@ -1,5 +1,5 @@
 name: AGENTS block sync
-description: Copies the delivery-loop rules block from agent-workflows main into AGENTS files and squash-merges the change as a PR.
+description: Copies the delivery-loop rules block from agent-workflows main into AGENTS files as a PR, squash-merged unless merge is off.
 
 # Run after actions/checkout, with contents and pull-requests write.
 # Pushes nothing unless the change stays inside the block regions and `check` passes.
@@ -10,6 +10,9 @@ inputs:
   check:
     description: Shell command that must pass on the synced files, such as a context budget check.
     default: ""
+  merge:
+    description: Squash-merge the PR. Any value but "true" leaves it open for review.
+    default: "true"
 
 runs:
   using: composite
@@ -18,6 +21,7 @@ runs:
       env:
         FILES: ${{ inputs.files }}
         CHECK: ${{ inputs.check }}
+        MERGE: ${{ inputs.merge }}
         BASE: ${{ github.ref_name }}
         PINNED: ${{ github.action_path }}/../../../scripts/agents_block.py
         GH_TOKEN: ${{ github.token }}
@@ -44,6 +48,16 @@ runs:
         done
         sha=$(git -C "$source" rev-parse --short HEAD)
         branch="agents-block-sync/$sha"
+        if [ "$MERGE" != true ]; then
+          # Named after the rules, so other commits on main neither duplicate nor move a PR under review.
+          rules=$(python3 -I "$source/scripts/agents_block.py" status | sed 's/.*sha256:\(.\{12\}\).*/\1/')
+          branch="agents-block-sync/$BASE-$rules"
+          open=$(gh pr list --head "$branch" --json url --jq '.[].url')
+          if [ -n "$open" ]; then
+            echo "Already proposed in $open."
+            exit 0
+          fi
+        fi
         title="Sync delivery rules from agent-workflows $sha"
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -51,4 +65,6 @@ runs:
         git commit --quiet -m "$title" -- "${files[@]}"
         git push --quiet origin "HEAD:refs/heads/$branch"
         url=$(gh pr create --base "$BASE" --head "$branch" --title "$title" --body "Automated by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.")
-        gh pr merge "$url" --squash --delete-branch
+        if [ "$MERGE" = true ]; then
+          gh pr merge "$url" --squash --delete-branch
+        fi

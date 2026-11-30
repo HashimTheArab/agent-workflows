@@ -67,7 +67,8 @@ sed -n '/^<!-- agents-block:start -->$/,/^<!-- agents-block:end -->$/p' AGENTS.m
 and compare the result with the recorded hash.
 
 A repo keeps its copy current by running [`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml)
-on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests.
+on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests. The action
+squash-merges its PR by default; set `merge: "false"` to leave it open for review.
 
 ## Credits
 
