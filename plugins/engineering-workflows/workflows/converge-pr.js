@@ -1,10 +1,11 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, and any "Over budget" line from history, in the PR body.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, any "Over budget" line from history, and the bots summary in the PR body.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
+    { title: 'Bots', detail: 'wait for the review bots on the final head; fix or reject each open bot thread, reply and resolve it' },
   ],
 }
 
@@ -34,6 +35,7 @@ const FIXED = obj({
   dispositions: arr(obj({ id: str, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'action', 'reason'])),
 }, ['outcome', 'reason', 'dispositions'])
 const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejection-valid'] }, reason: str })
+const BOT_FINDINGS = obj({ findings: arr(obj({ ...FINDING.properties, thread: str }, [...FINDING.required, 'thread'])) })
 const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) })
 
 const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
@@ -72,8 +74,8 @@ const nonTestLines = async (label, phase) => {
 }
 
 let roundsUsed = 0, reviewedHead = null, carried = []
-const fixed = [], rejected = [], followUps = [], history = []
-const result = (extra) => ({ ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, ...extra })
+const fixed = [], rejected = [], followUps = [], history = [], bots = { reviewers: [], threads: [] }
+const result = (extra) => ({ ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra })
 if (USED > 0) return { ready: false, roundsUsed: USED, handBack: `this PR already used ${USED} review round(s); the owner decides what runs next` }
 
 const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${NOTES}`
@@ -126,14 +128,31 @@ const deepReview = async (r, base) => must(await opus(`Review PR ${PR} in ${WT}:
 That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixed.map((f) => f.id).join(', ') || 'none'}
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRaise a rejected finding again only with new evidence.` : ''}
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
-const arbiter = (f, reason) => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
+const arbiter = (f, reason, phase = 'Review') => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
 The implementer rejected it: ${reason}${NOTES}
-Check the code yourself. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}`, VERDICT, 'Review')
+Check the code yourself. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}`, VERDICT, phase)
+
+// One fixer per batch; closure checks and arbiters judge what it did.
+async function fixer(label, intro, open, phase) {
+  const fx = must(await opus(`${rules}
+${intro}
+${JSON.stringify(open, null, 1)}
+For each id, verify it against the code yourself, then pick one action:
+- fixed: real; fix it in scope with a test that fails on the old code (revert the fix, see the test fail, restore it). A P2 fix may only change, narrow or delete code.
+- follow-up: a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for P0/P1.
+- reverted: the finding is caused by one of this run's earlier fixes (${fixed.map((f) => f.id).join(', ') || 'none yet'}; a reviewer may have set causedBy). Set causedBy to that fix's id and revert it instead of patching it.
+- rejected: not real; give concrete evidence.
+Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase), label)
+  if (fx.outcome !== 'done') return { handBack: `${label} blocked: ${fx.reason}` }
+  const by = new Map(fx.dispositions.map((d) => [d.id, d]))
+  const missed = open.filter((f) => !by.has(f.id))
+  return missed.length ? { handBack: `${label} skipped ${missed.map((f) => f.id).join(', ')}` } : { by }
+}
 
 // Verify fixes and reverts, and arbitrate disputed P0/P1s and must-fix findings; the rest carries over.
 // stale: findings with no fix claimed that round 3 still judges against HEAD, since no round follows it.
-async function verify(r, open, by, stale) {
+async function verify(r, open, by, stale, phase = 'Review') {
   const claims = open.filter((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))
   const disputed = open.filter((f) => by.get(f.id).action === 'rejected' && (f.severity <= 'P1' || f.mustFix))
   const [checked, ...verdicts] = await parallel([
@@ -142,10 +161,10 @@ Each claim's "before" is the commit the finding was raised on; its change is \`g
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
 For each id decide from the code at HEAD whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> HEAD\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at HEAD, or a test was possible but none fails that way on the old code.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
-For each, closed=true only when the code it targets no longer exists at HEAD or no longer behaves as described; the reason must cite the evidence (file:line at HEAD, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, 'Review') : Promise.resolve({ results: [] }),
-    ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason)),
+For each, closed=true only when the code it targets no longer exists at HEAD or no longer behaves as described; the reason must cite the evidence (file:line at HEAD, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure ${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
+    ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),
   ])
-  const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
+  const results = new Map(must(checked, `closure ${r}`).results.map((c) => [c.id, c]))
   const left = []
   for (const f of claims) {
     const c = results.get(f.id)
@@ -190,19 +209,9 @@ while (roundsUsed < MAX_ROUNDS - 1) {
     break
   }
 
-  const fx = must(await opus(`${rules}
-Review round ${r} left these findings:
-${JSON.stringify(open, null, 1)}
-For each id, verify it against the code yourself, then pick one action:
-- fixed: real; fix it in scope with a test that fails on the old code (revert the fix, see the test fail, restore it). A P2 fix may only change, narrow or delete code.
-- follow-up: a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for P0/P1.
-- reverted: the finding is caused by one of this run's earlier fixes (${fixed.map((f) => f.id).join(', ') || 'none yet'}; a reviewer may have set causedBy). Set causedBy to that fix's id and revert it instead of patching it.
-- rejected: not real; give concrete evidence.
-Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, `fixer r${r}`, FIXED, 'Review'), `fixer r${r}`)
-  if (fx.outcome !== 'done') return result({ handBack: `fixer r${r} blocked: ${fx.reason}` })
-  const by = new Map(fx.dispositions.map((d) => [d.id, d]))
-  const missed = open.filter((f) => !by.has(f.id))
-  if (missed.length) return result({ handBack: `fixer r${r} skipped ${missed.map((f) => f.id).join(', ')}` })
+  const fx = await fixer(`fixer r${r}`, `Review round ${r} left these findings:`, open, 'Review')
+  if (fx.handBack) return result(fx)
+  const by = fx.by
   await gate(`gate r${r}`, 'Review')
 
   const reopened = []
@@ -226,7 +235,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
     else followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
   }
   const last = r === MAX_ROUNDS - 1
-  carried = [...(await verify(r, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
+  carried = [...(await verify(`r${r}`, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
   history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
   if (last) {
     // The closure check above is round 3: it verifies the round-2 fixes, judges every other open finding at HEAD, and starts no fix cycle.
@@ -239,4 +248,59 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
 if (carried.length) return result({ handBack: 'findings still open after the last round' })
 const finalHead = await headSha('Review')
 if (finalHead !== gatedHead) return result({ handBack: `HEAD moved to ${finalHead} after the last gate passed on ${gatedHead}` })
+
+// ---- Bots: advisory threads on the final head. They start no round, and a bot that stays silent does not block ready.
+phase('Bots')
+const BOT_Q = `query($id:ID!){node(id:$id){... on PullRequest{reviews(last:100){nodes{author{__typename login} commit{oid}}}
+commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name status} ... on StatusContext{context state}}}}}}}
+reviewThreads(first:100){nodes{id isResolved path line comments(first:1){nodes{author{__typename login} body}}}}}}}`
+// A bot that reviewed this PR is settled on HEAD once it reviews HEAD or its check on HEAD finishes (done, skipped or rate-limited).
+const BOT_JQ = `def bot: .author | (.__typename == "Bot" or ((.login // "") | test("coderabbit|cursor|bugbot|\\\\[bot\\\\]$"; "i")));
+def key: ascii_downcase | [match("coderabbit|cursor|bugbot").string][0];
+.data.node as $p | $p.commits.nodes[0].commit as $c | if $threads then
+[$p.reviewThreads.nodes[] | select((.isResolved | not) and (.comments.nodes[0] | bot)) | {thread: .id, path, line, body: .comments.nodes[0].body}]
+else [$p.reviews.nodes[] | select(bot) | .author.login] | unique | map(. as $b | {bot: $b, state: (
+if $c.oid != $h then "waiting"
+elif any($p.reviews.nodes[]; .author.login == $b and .commit.oid == $h) then "reviewed"
+elif ($b | key) != null and any($c.statusCheckRollup.contexts.nodes[]?; ((.name // .context // "") | key) == ($b | key)
+  and (.status == "COMPLETED" or ((.state // "PENDING") | IN("PENDING", "EXPECTED") | not))) then "check finished without a review"
+else "waiting" end)}) end`
+const BOT_M = 'mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}} resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
+// Polls every 30 s for at most 7 minutes, then lists the unresolved bot threads.
+const botWait = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && id="$(gh pr view ${q(PR)} --json id -q .id)" && h="$(git rev-parse HEAD)" && for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+[ $i = 0 ] || sleep 30
+gh api graphql -f query=${q(BOT_Q)} -f id="$id" > "$g/converge-bots.json" || exit 1
+s="$(jq -c --arg h "$h" --argjson threads false ${q(BOT_JQ)} "$g/converge-bots.json")" || exit 1
+case "$s" in *'"waiting"'*) ;; *) break ;; esac
+done && jq --arg h "$h" --argjson threads true ${q(BOT_JQ)} "$g/converge-bots.json" > "$g/converge-bot-threads.json" && echo "THREADS=$g/converge-bot-threads.json" && echo "COUNT=$(jq length "$g/converge-bot-threads.json")" && echo "BOTS=$s"`
+for (let pass = 1; ; pass++) {
+  const w = await sh(`bot wait ${pass}`, botWait, 'Bots')
+  const m = w.output.match(/THREADS=(.+)\s+COUNT=(\d+)\s+BOTS=(.+?)\s*$/)
+  if (w.exitCode !== 0 || !m) throw new Error(`bot wait failed: ${w.output.slice(-800)}`)
+  bots.reviewers = JSON.parse(m[3]).map((b) => ({ ...b, state: b.state === 'waiting' ? 'silent on this head after 7 minutes' : b.state }))
+  if (m[2] === '0') break
+  // Bots get one look at the head that fixed their threads; what they raise there goes back to the owner.
+  if (pass > 1) return result({ handBack: `bots opened ${m[2]} thread(s) on the head that fixed their earlier ones` })
+  const before = await headSha('Bots')
+  const cv = must(await agent(`Read the file ${m[1].trim()}: a JSON list of unresolved review-bot threads on PR ${PR}. Return one finding per thread, in order, without adding, dropping, merging or judging any: thread is its id, file its path, line its line, title a one-line summary, scenario the comment body without HTML comments or boilerplate, severity from the bot's own tag: Critical, High or Major is P1; Medium, Minor or Potential issue is P2; Low, Nitpick, Trivial or no tag is P3.`, { label: 'convert bot threads', model: 'sonnet', effort: 'low', schema: BOT_FINDINGS, phase: 'Bots' }), 'convert bot threads')
+  if (cv.findings.length !== Number(m[2])) throw new Error(`bot thread conversion returned ${cv.findings.length} of ${m[2]}`)
+  const open = cv.findings.map((f, i) => ({ ...f, id: `B${i + 1}`, before }))
+  const fx = await fixer('bot fixer', 'Review bots left these open threads on the PR. They are advisory input: judge each like any finding, and reject one whose code is gone or already right at HEAD, citing it.', open, 'Bots')
+  if (fx.handBack) return result(fx)
+  const parked = open.filter((f) => fx.by.get(f.id).action === 'reverted' || (fx.by.get(f.id).action === 'follow-up' && f.severity <= 'P1'))
+  if (parked.length) return result({ handBack: `bot fixer reverted or parked ${parked.map(brief).join('; ')}` })
+  if ((await headSha('Bots')) !== gatedHead) await gate('gate bots', 'Bots')
+  const left = await verify('bots', open, fx.by, [], 'Bots')
+  const sha = await headSha('Bots')
+  if (sha !== gatedHead) return result({ handBack: `HEAD moved to ${sha} after the bot gate passed on ${gatedHead}` })
+  const say = (f) => { const d = fx.by.get(f.id); return `${d.action === 'fixed' ? `Fixed in ${sha}` : d.action === 'follow-up' ? 'Follow-up, not in this PR' : 'Not changed'}: ${d.reason}`.replace(/\s+/g, ' ') }
+  const settled = open.filter((f) => !left.some((l) => l.id === f.id))
+  bots.threads.push(...settled.map((f) => `${brief(f)}: ${say(f)}`))
+  if (settled.length) {
+    const rp = await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `gh api graphql -f query=${q(BOT_M)} -f t=${q(f.thread)} -f b=${q(say(f))} > /dev/null`).join(' && ')}`, 'Bots')
+    if (rp.exitCode !== 0) throw new Error(`bot thread replies failed: ${rp.output.slice(-800)}`)
+  }
+  if (left.length) { carried = left; return result({ handBack: 'bot findings still open after their fix' }) }
+  if (sha === before) break // nothing changed, so the bots have no new head to review
+}
 return result({ ready: true })

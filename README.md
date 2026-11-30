@@ -17,7 +17,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 - `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
   and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. Rounds never resume:
   record the returned `roundsUsed` (and any "Over budget" line from its history) in the PR body, and a run given a PR that already used rounds hands it back. A run
-  that fails has used the rounds its log reports, and the owner decides what runs next. Needs the `codex` CLI.
+  that fails has used the rounds its log reports, and the owner decides what runs next. Before it reports ready, it
+  fixes or rejects each open review-bot thread on the final head, replies and resolves it. Needs the `codex` CLI.
 
 ## Principles
 
