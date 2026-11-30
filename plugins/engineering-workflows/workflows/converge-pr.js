@@ -253,7 +253,7 @@ if (finalHead !== gatedHead) return result({ handBack: `HEAD moved to ${finalHea
 phase('Bots')
 const BOT_Q = `query($id:ID!){node(id:$id){... on PullRequest{reviews(last:100){nodes{author{__typename login} commit{oid}}}
 commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name status} ... on StatusContext{context state}}}}}}}
-reviewThreads(first:100){nodes{id isResolved path line comments(first:1){nodes{author{__typename login} body}}}}}}}`
+reviewThreads(last:100){nodes{id isResolved path line comments(first:1){nodes{author{__typename login} body}}}}}}}`
 // A bot that reviewed this PR is settled on HEAD once it reviews HEAD or its check on HEAD finishes (done, skipped or rate-limited).
 const BOT_JQ = `def bot: .author | (.__typename == "Bot" or ((.login // "") | test("coderabbit|cursor|bugbot|\\\\[bot\\\\]$"; "i")));
 def key: ascii_downcase | [match("coderabbit|cursor|bugbot").string][0];
@@ -272,12 +272,13 @@ const botWait = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && id="$(g
 gh api graphql -f query=${q(BOT_Q)} -f id="$id" > "$g/converge-bots.json" || exit 1
 s="$(jq -c --arg h "$h" --argjson threads false ${q(BOT_JQ)} "$g/converge-bots.json")" || exit 1
 case "$s" in *'"waiting"'*) ;; *) break ;; esac
-done && jq --arg h "$h" --argjson threads true ${q(BOT_JQ)} "$g/converge-bots.json" > "$g/converge-bot-threads.json" && echo "THREADS=$g/converge-bot-threads.json" && echo "COUNT=$(jq length "$g/converge-bot-threads.json")" && echo "BOTS=$s"`
+done && jq --arg h "$h" --argjson threads true ${q(BOT_JQ)} "$g/converge-bots.json" > "$g/converge-bot-threads.json" && echo "THREADS=$g/converge-bot-threads.json" && echo "COUNT=$(jq length "$g/converge-bot-threads.json")" && echo "REMOTE=$(jq -r '.data.node.commits.nodes[0].commit.oid' "$g/converge-bots.json")" && echo "BOTS=$s"`
 for (let pass = 1; ; pass++) {
   const w = await sh(`bot wait ${pass}`, botWait, 'Bots')
-  const m = w.output.match(/THREADS=(.+)\s+COUNT=(\d+)\s+BOTS=(.+?)\s*$/)
+  const m = w.output.match(/THREADS=(.+)\s+COUNT=(\d+)\s+REMOTE=(\w+)\s+BOTS=(.+?)\s*$/)
   if (w.exitCode !== 0 || !m) throw new Error(`bot wait failed: ${w.output.slice(-800)}`)
-  bots.reviewers = JSON.parse(m[3]).map((b) => ({ ...b, state: b.state === 'waiting' ? 'silent on this head after 7 minutes' : b.state }))
+  if (m[3] !== gatedHead) return result({ handBack: `the PR head is ${m[3]}, not the gated ${gatedHead}` })
+  bots.reviewers = JSON.parse(m[4]).map((b) => ({ ...b, state: b.state === 'waiting' ? 'silent on this head after 7 minutes' : b.state }))
   if (m[2] === '0') break
   // Bots get one look at the head that fixed their threads; what they raise there goes back to the owner.
   if (pass > 1) return result({ handBack: `bots opened ${m[2]} thread(s) on the head that fixed their earlier ones` })
@@ -285,6 +286,7 @@ for (let pass = 1; ; pass++) {
   const cv = must(await agent(`Read the file ${m[1].trim()}: a JSON list of unresolved review-bot threads on PR ${PR}. Return one finding per thread, in order, without adding, dropping, merging or judging any: thread is its id, file its path, line its line, title a one-line summary, scenario the comment body without HTML comments or boilerplate, severity from the bot's own tag: Critical, High or Major is P1; Medium, Minor or Potential issue is P2; Low, Nitpick, Trivial or no tag is P3.`, { label: 'convert bot threads', model: 'sonnet', effort: 'low', schema: BOT_FINDINGS, phase: 'Bots' }), 'convert bot threads')
   if (cv.findings.length !== Number(m[2])) throw new Error(`bot thread conversion returned ${cv.findings.length} of ${m[2]}`)
   const open = cv.findings.map((f, i) => ({ ...f, id: `B${i + 1}`, before }))
+  carried = open // reported as open if this pass hands back
   const fx = await fixer('bot fixer', 'Review bots left these open threads on the PR. They are advisory input: judge each like any finding, and reject one whose code is gone or already right at HEAD, citing it.', open, 'Bots')
   if (fx.handBack) return result(fx)
   const parked = open.filter((f) => fx.by.get(f.id).action === 'reverted' || (fx.by.get(f.id).action === 'follow-up' && f.severity <= 'P1'))
@@ -300,7 +302,8 @@ for (let pass = 1; ; pass++) {
     const rp = await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `gh api graphql -f query=${q(BOT_M)} -f t=${q(f.thread)} -f b=${q(say(f))} > /dev/null`).join(' && ')}`, 'Bots')
     if (rp.exitCode !== 0) throw new Error(`bot thread replies failed: ${rp.output.slice(-800)}`)
   }
-  if (left.length) { carried = left; return result({ handBack: 'bot findings still open after their fix' }) }
+  carried = left
+  if (left.length) return result({ handBack: 'bot findings still open after their fix' })
   if (sha === before) break // nothing changed, so the bots have no new head to review
 }
 return result({ ready: true })
