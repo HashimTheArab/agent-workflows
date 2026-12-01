@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. One run per PR: pass roundsUsed from the PR body, and a PR that already used rounds is handed back. Record the returned roundsUsed, any "Over budget" line from history, and the bots summary in the PR body.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. On every ending it writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used) into the PR body between converge-pr:review markers and returns it as review. One run per PR: a PR whose body or roundsUsed arg shows rounds used is handed back.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -20,6 +20,8 @@ const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them l
 const MAX_ROUNDS = 3
 // The round count belongs to the PR. Rounds never resume: a PR that already used any goes back to the owner.
 const USED = A.roundsUsed || 0
+const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
+const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
@@ -37,8 +39,10 @@ const FIXED = obj({
 const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejection-valid'] }, reason: str })
 const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) })
 
-const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
+const brief = (f) => `${f.id} [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
 const opus = (prompt, label, schema, phase) => agent(prompt, { label, model: 'opus', effort: 'high', schema, phase })
+const oneLine = (s, n = 200) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t }
+const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
 
 async function sh(label, cmd, phase) {
@@ -75,10 +79,39 @@ const nonTestLines = async (label, phase) => {
   return lines
 }
 
-let roundsUsed = 0, reviewedHead = null, carried = []
-const fixed = [], rejected = [], followUps = [], history = [], bots = []
-const result = (extra) => ({ ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra })
-if (USED > 0) return { ready: false, roundsUsed: USED, handBack: `this PR already used ${USED} review round(s); the owner decides what runs next` }
+let roundsUsed = 0, reviewedHead = null, carried = [], sizeLine = 'Size check: skipped'
+const fixed = [], rejected = [], followUps = [], noted = [], history = [], bots = []
+const rounds = [] // one line per review round, for the PR body
+const section = (r) => `${START}
+### Review
+
+${[sizeLine, ...rounds].map((l) => `${l}.`).join('\n')}
+Rounds used: ${r.roundsUsed} of ${MAX_ROUNDS}. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack, 400)}`}
+
+**Fixed:**
+${bullets(r.fixed)}
+
+**Remaining, not fixed here:**
+${bullets([...r.open.map((f) => `${brief(f)}: ${oneLine(f.scenario, 300)}`), ...followUps])}
+
+**Not counted:**
+${bullets([...noted, ...rejected])}
+
+**Bots:**
+${bullets(bots)}
+${END}`
+// Replaces the marked section of the PR body, or appends it once; a failed write is reported, never thrown.
+async function writeBody(text) {
+  const cmd = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null && echo WROTE`
+  try { const w = await sh('write PR body', cmd, 'Bots'); return w.exitCode === 0 && /WROTE/.test(w.output) } catch { return false }
+}
+const result = async (extra) => {
+  const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)}: ${oneLine(f.reason)} (test: ${f.test})`), rejected, followUps, noted, history, bots, ...extra }
+  r.review = section(r)
+  r.bodyWritten = await writeBody(r.review)
+  return r
+}
+if (USED > 0) return usedUp(USED)
 
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${NOTES}`
@@ -86,8 +119,11 @@ try {
   // ---- Size check: blind to the design and the author's case. Runs once, before round 1.
   // Fetch once so the size check and both reviewers compare against the same base.
   // The bot phase needs jq; a missing one must fail before any round is used.
-  const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin`, 'Review')
+  // It also reads the rounds an earlier run recorded in the PR body.
+  const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | tail -1)"`, 'Review')
   if (fetched.exitCode !== 0) throw new Error(`fetch base failed: ${fetched.output.slice(-800)}`)
+  const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
+  if (prior > 0) return usedUp(prior) // the earlier run's section stays as written
 
   if (!A.skipSizeCheck) {
     phase('Size check')
@@ -98,6 +134,7 @@ The change is \`git -C ${WTQ} diff ${BASE}...HEAD\` (${before} non-test lines). 
 First check placement: does another component in the workspace (another repo, service or API) already own or serve the data this change needs, so the done lines could be met there with much less? If so, elsewhere=true, where: that component and the change there, elsewhereLines: its size in the same units; otherwise elsewhere=false, where empty and elsewhereLines 0.
 smallestLines: your estimate for the smallest correct version that meets every done line here, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
     history.push(`Size check: ${before} lines, smallest ${est.smallestLines}${est.elsewhere ? `; elsewhere about ${est.elsewhereLines}: ${est.where}` : ''}`)
+    sizeLine = `Size check: ${before} lines, smallest about ${est.smallestLines}`
     // A much smaller home in another component is a placement decision for whoever owns the PR, not a rewrite here.
     if (est.elsewhere && est.elsewhereLines <= (before * 2) / 3) return result({ handBack: `belongs elsewhere (about ${est.elsewhereLines} lines against ${before}): ${est.where}` })
     log(`size check: ${before} lines now, smallest correct about ${est.smallestLines}`)
@@ -111,9 +148,13 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
       await gate('gate after size rewrite', 'Size check')
       lines = await nonTestLines('count after rewrite', 'Size check')
       history.push(`Size rewrite: ${rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ')}; now ${lines} lines`)
+      sizeLine += `; rewritten to ${lines}`
     }
     // Over budget with no smaller correct version means the budget was low, not that the owner must decide.
-    if (lines > BUDGET.lines) history.push(`Over budget before review: ${lines} lines against ${BUDGET.lines} (smallest correct about ${est.smallestLines})`)
+    if (lines > BUDGET.lines) {
+      history.push(`Over budget before review: ${lines} lines against ${BUDGET.lines} (smallest correct about ${est.smallestLines})`)
+      sizeLine += `; over budget (${lines} against ${BUDGET.lines})`
+    }
   }
 
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
@@ -199,7 +240,7 @@ For each, closed=true only when the code it targets no longer exists at HEAD or 
     for (const f of claims) {
       const c = results.get(f.id)
       if (!c || !c.closed) left.push({ ...f, mustFix: true, scenario: `${f.scenario} [closure: ${c ? c.reason : 'not checked'}]` })
-      else if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
+      else if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none', reason: by.get(f.id).reason })
     }
     for (const f of stale) {
       const c = results.get(f.id)
@@ -231,8 +272,9 @@ For each, closed=true only when the code it targets no longer exists at HEAD or 
     reviewedHead = head
     const open = found.filter((f) => f.mustFix || f.severity !== 'P3')
     carried = open
-    followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
+    noted.push(...found.filter((f) => !open.includes(f)).map(brief))
     history.push(`Round ${r}: ${found.map(brief).join('; ') || 'no findings'}`)
+    rounds.push(`Round ${r} at ${head.slice(0, 12)}: Codex ${cx.length}, Opus ${dp.length} findings; ${open.length} to fix`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) {
       if (r === 1) await gate('gate on the clean head', 'Review') // later clean heads were gated after their fixes
@@ -249,12 +291,15 @@ For each, closed=true only when the code it targets no longer exists at HEAD or 
     carried = [...open, ...reopened] // what a failed check below hands back
     carried = [...(await verify(r, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
+    const back = [...new Set(open.filter((f) => by.get(f.id).action === 'reverted').map((f) => by.get(f.id).causedBy || f.causedBy))]
+    if (back.length) rounds[rounds.length - 1] += `; fixes reverted: ${back.join(', ')}`
     if (last) {
       // The closure check above is round 3: it verifies the round-2 fixes, judges every other open finding at HEAD, and starts no fix cycle.
       roundsUsed = MAX_ROUNDS
       reviewedHead = await headSha('Review')
       history.push(`Round 3 (verify only): ${carried.map(brief).join('; ') || 'nothing open'}`)
-    }
+      rounds.push(`Round 3 at ${reviewedHead.slice(0, 12)}: verification only, ${carried.length} still open`)
+    } else rounds[rounds.length - 1] += `; ${carried.length} open after the fixes`
   }
 
   if (carried.length) return result({ handBack: 'findings still open after the last round' })
@@ -308,7 +353,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
     if (!open.length) break
     // A nit is only listed, as in the review rounds.
     const nits = open.filter((f) => f.severity === 'P3'), work = open.filter((f) => f.severity !== 'P3')
-    followUps.push(...nits.map(brief))
+    noted.push(...nits.map(brief))
     carried = work // reported as open if this pass hands back
     // Bots get one look at the head that fixed their threads; what they raise there goes back to the owner.
     if (pass > 1 && work.length) return result({ handBack: `bots opened ${work.length} thread(s) on the head that fixed their earlier ones` })

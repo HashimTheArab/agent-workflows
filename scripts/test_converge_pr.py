@@ -32,7 +32,7 @@ async function agent(prompt, { label }) {
   prompts[label] = prompt
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
-  if (/^(fetch base|bot wait|read bot threads|reply to bot threads|count (lines|after rewrite)$)/.test(label)) {
+  if (/^(fetch base|bot wait|read bot threads|reply to bot threads|write PR body|count (lines|after rewrite)$)/.test(label)) {
     const m = label.match(/^bot wait (\d+)/)
     const commit = (oid, nodes) => ({ commit: { oid, statusCheckRollup: { contexts: { nodes } } } })
     if (m) fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head,
@@ -71,7 +71,8 @@ run(S.args, agent, parallel, () => {}, () => {})
 # Query n serves $FAKE/q<n>.json when present (an empty one fails), else the pass's threads.json; later pages only when paginated.
 GH = """#!/bin/sh
 case "$1 $2" in
-  "pr view") echo PR_ID ;;
+  "pr view") case "$*" in *body*) cat "$FAKE/body.md" 2>/dev/null || : ;; *) echo PR_ID ;; esac ;;
+  "pr edit") cp "$5" "$FAKE/body.md" ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
@@ -129,7 +130,8 @@ class ConvergeBotsTest(unittest.TestCase):
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
-                     nulls: list | None = None, **args) -> dict:
+                     nulls: list | None = None, body: str = "", **args) -> dict:
+        (self.fake / "body.md").write_text(body)
         scen = {
             "args": {"wt": str(self.wt), "base": "origin/HEAD", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
@@ -200,7 +202,7 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True)
         self.assertNotIn("bot fixer", out["calls"])
         self.assertTrue(out["result"]["ready"])
-        self.assertTrue(any("Rename x" in f for f in out["result"]["followUps"]))
+        self.assertTrue(any("Rename x" in f for f in out["result"]["noted"]))
 
     def test_rate_limited_bot_is_reported(self) -> None:
         out = self.run_workflow([[]], contexts=[{**CODERABBIT, "description": "Review rate limited"}])
@@ -248,7 +250,7 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[thread(1, "**A**")], [thread(2, "_🧹 Nitpick_\n\n**Rename y**")]],
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
+        self.assertTrue(any("Rename y" in f for f in out["result"]["noted"]))
 
     def test_missing_jq_fails_before_any_review_round(self) -> None:
         nojq = self.tmp / "nojq"
@@ -269,6 +271,30 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertEqual(r["roundsUsed"], 1)
         self.assertIn("gate r1 failed", r["handBack"])
         self.assertEqual([f["id"] for f in r["open"]], ["D1.1"])
+        self.assertIn("Handed back: failed: gate r1 failed", (self.fake / "body.md").read_text())
+
+    def test_review_section_is_written_to_the_pr_body_and_read_back(self) -> None:
+        body = self.fake / "body.md"
+        fixers = {"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}}
+        deep = {"1": [{"severity": "P1", "file": "a.go", "line": 3, "title": "bug", "scenario": "s"},
+                      {"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"},
+                      {"severity": "P3", "file": "a.go", "title": "nit", "scenario": "s"}]}
+        for before in ("Intro\r\n", "Intro\n\n<!-- converge-pr:review:start -->\nold\n<!-- converge-pr:review:end -->\nOutro\n"):
+            r = self.run_workflow([[]], deep=deep, fixers=fixers, body=before)["result"]
+            self.assertTrue(r["ready"] and r["bodyWritten"], r)
+            text = body.read_text()
+            self.assertEqual(text.count("<!-- converge-pr:review:start -->"), 1, text)
+            self.assertTrue(text.startswith("Intro\n") and "old" not in text, text)
+            self.assertEqual("Outro" in text, "Outro" in before)
+            self.assertIn(r["review"], text)
+            for want in ("Round 1 at aaaaaaaaaaaa: Codex 0, Opus 3 findings; 2 to fix; 0 open after the fixes",
+                         "Rounds used: 2 of 3. Ready.", "- D1.1 [P1] a.go:3: bug: fixed D1.1 (test: t)",
+                         "- D1.3 [P3] a.go: nit", "- D1.2 [P2] a.go: b: rejected D1.2"):
+                self.assertIn(want, text)
+        out = self.run_workflow([[]], body=text)
+        self.assertEqual(body.read_text(), text)
+        self.assertIn("already used 2", out["result"]["handBack"])
+        self.assertFalse(any(c.startswith(("codex review", "deep review", "write PR body")) for c in out["calls"]))
 
     def test_failed_closure_keeps_a_reopened_finding_open(self) -> None:
         out = self.run_workflow([[]], nulls=["closure r2"],
@@ -340,7 +366,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                                   {"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [
                                     disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}})
-        self.assertIn("D1.2 P2 a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
+        self.assertIn("D1.2 [P2] a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
 
     def size_repo(self) -> str:
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
