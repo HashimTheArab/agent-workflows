@@ -30,6 +30,7 @@ const shell = (cmd) => {
 async function agent(prompt, { label }) {
   calls.push(label)
   prompts[label] = prompt
+  if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
   if (/^(fetch base|bot wait|read bot threads|reply to bot threads|count (lines|after rewrite)$)/.test(label)) {
     const m = label.match(/^bot wait (\d+)/)
@@ -67,14 +68,15 @@ run(S.args, agent, parallel, () => {}, () => {})
   .then((out) => console.log(JSON.stringify({ ...out, calls, prompts })))
 """
 
-# Query n serves $FAKE/q<n>.json when present (an empty one fails), else the pass's threads.json.
+# Query n serves $FAKE/q<n>.json when present (an empty one fails), else the pass's threads.json; later pages only when paginated.
 GH = """#!/bin/sh
 case "$1 $2" in
   "pr view") echo PR_ID ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
-       if [ -f "$FAKE/q$n.json" ]; then [ -s "$FAKE/q$n.json" ] || exit 1; cat "$FAKE/q$n.json"; else cat "$FAKE/threads.json"; fi ;;
+       q="$FAKE/q$n.json"; [ -f "$q" ] || q="$FAKE/threads.json"; [ -s "$q" ] || exit 1
+       case "$*" in *--paginate*'$endCursor'*pageInfo*) cat "$q" ;; *) jq -c -n input "$q" ;; esac ;;
   esac ;;
 esac
 """
@@ -126,13 +128,14 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
-                     contexts: list | None = None, older: list | None = None, size: dict | None = None, **args) -> dict:
+                     contexts: list | None = None, older: list | None = None, size: dict | None = None,
+                     nulls: list | None = None, **args) -> dict:
         scen = {
             "args": {"wt": str(self.wt), "base": "origin/HEAD", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "size": size,
+            "older": older or [], "size": size, "nulls": nulls or [],
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -267,6 +270,16 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("gate r1 failed", r["handBack"])
         self.assertEqual([f["id"] for f in r["open"]], ["D1.1"])
 
+    def test_failed_closure_keeps_a_reopened_finding_open(self) -> None:
+        out = self.run_workflow([[]], nulls=["closure r2"],
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}],
+                                      "2": [{"severity": "P2", "file": "a.go", "title": "fix broke", "scenario": "s", "causedBy": "D1.1"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
+                                        "fixer r2": {"commit": True, "dispositions": [disp("D2.1", "reverted", causedBy="D1.1")]}})
+        r = out["result"]
+        self.assertIn("closure r2", r["handBack"])
+        self.assertIn("D1.1", [f["id"] for f in r["open"]])
+
     def test_bot_wait_retries_failed_polls_until_the_bot_reports_on_head(self) -> None:
         (self.fake / "q1.json").write_text("")
         (self.fake / "q2.json").write_text(self.snapshot([], [], older=[CODERABBIT]))
@@ -302,7 +315,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertNotIn("bot fixer", out["calls"])
 
     def test_severity_comes_from_the_bot_marker_not_prose(self) -> None:
-        out = self.run_workflow([[thread(1, "**Tidy**\n\nThis is not a Major problem.")]],
+        out = self.run_workflow([[thread(1, "**Default severity to Major**\n\nThis is not a Major problem.")]],
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertTrue(out["result"]["ready"])
         self.assertNotIn("arbiter B1", out["calls"])

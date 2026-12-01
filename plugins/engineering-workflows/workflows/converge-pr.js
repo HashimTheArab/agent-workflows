@@ -246,6 +246,7 @@ For each, closed=true only when the code it targets no longer exists at HEAD or 
 
     const reopened = triage(open, by)
     const last = r === MAX_ROUNDS - 1
+    carried = [...open, ...reopened] // what a failed check below hands back
     carried = [...(await verify(r, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
     if (last) {
@@ -276,7 +277,7 @@ note: (if $h == null then "no result on the head" elif $h.pending then "still pe
 | ([$b | splits("\\n") | select(test("\\\\S"))][0] // "") as $top
 | ([$raw | gsub("<!--|-->"; "") | splits("\\n") | capture("^\\\\s*\\\\*\\\\*(?<s>\\\\w+) Severity\\\\*\\\\*\\\\s*$").s][0]) as $sev
 | {id: "B\\(.key + 1)", thread: $t.id, file: $t.path, line: ($t.line // 0),
-severity: (if ($top | test("(\\\\*\\\\*|_)([^*_]*\\\\s)?(Critical|Major)\\\\s*(\\\\*\\\\*|_)")) or ($sev | IN("Critical", "High")) then "P1" elif $top | test("(\\\\*\\\\*|_)([^*_]*\\\\s)?(Nitpick|Trivial)\\\\s*(\\\\*\\\\*|_)") then "P3" else "P2" end),
+severity: (if ($top | test("(\\\\*\\\\*|_)\\\\s*([^\\\\w*_\\\\s]+\\\\s+)?(Critical|Major)\\\\s*(\\\\*\\\\*|_)")) or ($sev | IN("Critical", "High")) then "P1" elif $top | test("(\\\\*\\\\*|_)\\\\s*([^\\\\w*_\\\\s]+\\\\s+)?(Nitpick|Trivial)\\\\s*(\\\\*\\\\*|_)") then "P3" else "P2" end),
 title: ([$b | splits("\\n") | select(test("^\\\\s*(\\\\*\\\\*[^*]+\\\\*\\\\*|#+ .+)\\\\s*$"))][0] // ($b | split("\\n")[0]) | gsub("[*#]"; "") | ltrimstr(" ")),
 scenario: "\\($b[:250]) [full comment: thread \\($t.id) in \\($f)]"})`
   const BOT_M = 'mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}} resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
@@ -321,6 +322,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
       by = fx.by
       if ((await headSha('Bots')) !== gatedHead) await gate('gate bots', 'Bots')
       const reopened = triage(work, by)
+      carried = [...work, ...reopened] // what a failed check below hands back
       left = [...(await verify('bots', work, by, [], 'Bots')), ...reopened]
       sha = await headSha('Bots')
       if (sha !== gatedHead) return result({ handBack: `HEAD moved to ${sha} after the bot gate passed on ${gatedHead}` })
