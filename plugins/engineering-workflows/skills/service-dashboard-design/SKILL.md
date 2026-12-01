@@ -34,12 +34,15 @@ question, not from the list of metrics that exist. Rules and their sources: [sou
 
 - `rate`/`increase` on counters, over a window. A ratio of raw counter values is a lifetime ratio: it resets on
   restart and ignores the time picker.
-- Gauges take `deriv` or `delta`. `rate` on a gauge reads every drop as a counter reset.
-- Rate, then aggregate. Aggregate histogram buckets `by (le)` before `histogram_quantile`.
-- A replaced pod or instance is a new series, so `changes(...)` and per-series counters miss it. Aggregate to a
-  stable identity first, or use the orchestrator's restart count.
-- A selector on a label or value that no longer exists returns nothing, and an empty stat can render green. Check
-  every selector against current label values; make "no data" look unknown, not healthy.
+- Show a gauge's level as is. For its change over time use `deriv` or `delta`; `rate` on a gauge reads every drop
+  as a counter reset.
+- Rate, then aggregate. Aggregate histogram buckets `by (le, <slice>)` before `histogram_quantile`; `by (le)` alone
+  merges every slice.
+- A replaced pod or instance is a new series, so `changes(...)` misses it, and container restart counts start again
+  at zero in the new pod. Count replacements from pod creation times or deploy events.
+- A selector on a label or value that no longer exists returns nothing, and an empty stat can render green. A
+  matcher that accepts an empty value (`=~".*"`) instead matches series without the label and shows the wrong
+  scope. Check selectors and the returned labels against current values; make "no data" look unknown, not healthy.
 - Both sides of a comparison use the same metric and selectors. Compare with the same time last week (`offset 1w`),
   not the previous window (`offset $__range`), which changes with the picker and lands on another time of day.
 - Stats, tables and bar gauges use instant queries. `increase(x[$__interval])` changes height with zoom; use a fixed
@@ -48,19 +51,23 @@ question, not from the list of metrics that exist. Rules and their sources: [sou
   number. Never clamp the denominator: it turns "no events" into 0%. Show the count next to the ratio.
 - A metric reported from one place cannot be split by a label it lacks; mark the panel global instead of letting
   the filter empty it. Filter process metrics by job so other exporters are not summed in.
-- `count(up == 0)` misses targets that vanished. Count fresh targets against what should exist.
+- `count(up == 0)` misses targets that vanished. Count fresh `up == 1` targets against what should exist.
 
 ## Units, thresholds, controls
 
 - Units match the data: 0-1 ratios as percent, binary bytes, cores as cores. Capacity as % of the real limit.
-- Thresholds are the alert rules' numbers, or set from history. Read limits from metrics, never typed constants.
+- Thresholds match the alert rules, ideally generated from the same source; mark any copied number. Without an
+  alert, set them from history. Read limits from metrics, never typed constants.
 - Variables come from label values, and each one filters every panel it claims to. Delete unused ones.
 - Latency of successes apart from failures. No stacking when one series dwarfs the rest.
-- A "now" stat beside the same time series is a duplicate; use the legend's last value.
+- Outside the verdict row, a "now" stat beside the same time series is a duplicate; use the legend's last value.
 - Every panel has a description: what it counts, the window, what bad looks like.
 - Refresh no faster than the data changes; put long-window queries in recording rules.
 
 ## Done means
+
+For a build, all three; for a review, run what access allows and say which checks were not run. Import into a
+shared instance only when asked to change it.
 
 - Every query ran against live data and returns what its title claims, or is a marked placeholder for a metric
   that needs code.

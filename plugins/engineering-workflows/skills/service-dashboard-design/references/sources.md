@@ -22,8 +22,8 @@ Each rule in the skill, with the published source it comes from. Quotes are shor
   "much more effort on catching symptoms than causes". Separate the latency of successful and failed requests.
   Saturation needs a utilization target, because systems degrade before 100%.
   [SRE Book ch. 6](https://sre.google/sre-book/monitoring-distributed-systems/)
-- RED (rate, errors, duration) for services, USE (utilization, saturation, errors) for resources: "USE tells you how
-  happy your machines are, RED how happy your users are."
+- RED (rate, errors, duration) for services, USE (utilization, saturation, errors) for resources: "The USE method
+  tells you how happy your machines are, the RED method tells you how happy your users are."
   [Grafana best practices](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/best-practices/),
   [The RED method](https://grafana.com/blog/the-red-method-how-to-instrument-your-services/)
 - Work metrics (throughput, success, errors, performance) show top-level health; resource metrics explain it.
@@ -73,7 +73,7 @@ Each rule in the skill, with the published source it comes from. Quotes are shor
 - Automated dimension analysis when an alert fires; a by-slice table does the same job by hand.
   [Meta DrP](https://engineering.fb.com/2025/12/19/data-infrastructure/drp-metas-root-cause-analysis-platform-at-scale/)
 - Many items over time go in one status history, not a wall of gauges; "all versions suddenly go red at the same
-  time" points at a shared cause. Thresholds from history: a random threshold makes "the same metric look good or
+  time" points at a shared cause. Thresholds from history: a random threshold means "the same metric can look good or
   bad for no real reason".
   [Grafana: how EA monitors 200 metrics](https://grafana.com/blog/from-chaos-to-clarity-with-grafana-dashboards-how-video-game-company-ea-monitors-200-metrics/)
 
@@ -108,9 +108,9 @@ Each rule in the skill, with the published source it comes from. Quotes are shor
 
 ## Reading and query cost
 
-- Less to read; colour for meaning, "not for style"; compare like with like; normalize axes; stacking can "hide
+- Less to read; colour for meaning; compare like with like; normalize axes; stacking can "hide
   important data". [Grafana best practices](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/best-practices/)
-- Semantic colour only where there are obvious thresholds.
+- Colour "to improve readability, not for style"; semantic colour only where there are obvious thresholds.
   [Datadog integration dashboards](https://docs.datadoghq.com/extend/integrations/create-an-integration-dashboard/)
 - Instant queries for current values; consolidate repeated panels; avoid needless refresh.
   [Grafana: query performance](https://grafana.com/blog/grafana-dashboards-tips-for-optimizing-query-performance/),
