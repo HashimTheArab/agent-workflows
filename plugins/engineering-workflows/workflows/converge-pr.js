@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. On every ending it writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used) into the PR body between converge-pr:review markers and returns it as review. One run per PR: a PR whose body or roundsUsed arg shows rounds used is handed back.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. On every ending it writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used is handed back.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -60,10 +60,10 @@ const gate = async (label, phase) => {
   // The log path only matters for a failed gate's diagnostics.
   const one = re => { const v = new Set([...r.output.matchAll(re)].map(x => x[1])); return v.size === 1 ? [...v][0] : undefined }
   const m = [, one(/^LOG=(.+?)\s*$/gm), one(/^EXIT=(\d+)\s*$/gm)]
-  if (!m[2]) throw new Error(`${label}: no single exit code seen: ${r.output.slice(-800)}`)
+  if (!m[2]) throw new Error(`${label}: no single exit code seen\n${r.output.slice(-800)}`)
   if (m[2] !== '0') {
     const t = await sh(`${label} log`, `tail -c 3000 ${q(m[1])}`, phase)
-    throw new Error(`${label} failed (exit ${m[2]}), log ${m[1]}: ${t.output.slice(-1500)}`)
+    throw new Error(`${label} failed (exit ${m[2]})\nlog ${m[1]}:\n${t.output.slice(-1500)}`)
   }
   const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" && git rev-parse HEAD`, phase)
   if (c.exitCode !== 0) throw new Error(`${label}: the worktree is dirty or HEAD is not pushed`)
@@ -75,23 +75,24 @@ const nonTestLines = async (label, phase) => {
   const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
   const run = await sh(label, `set -o pipefail; cd ${WTQ} && git -c core.quotePath=false diff --numstat ${BASE}...HEAD -- . ${skip.map((p) => q(`:(exclude,literal)${p}`)).join(' ')} | awk -F'\\t' '$1 != "-" { s += $1 + $2 } END { print s + 0 }'`, phase)
   const lines = Number(run.output.trim().split('\n').pop())
-  if (run.exitCode !== 0 || !Number.isFinite(lines)) throw new Error(`${label} failed: ${run.output.slice(-800)}`)
+  if (run.exitCode !== 0 || !Number.isFinite(lines)) throw new Error(`${label} failed\n${run.output.slice(-800)}`)
   return lines
 }
 
 let roundsUsed = 0, reviewedHead = null, carried = []
 const fixed = [], rejected = [], followUps = [], history = [], bots = []
+// Only a hand-back's first line is published: failures put raw command output after it.
 const section = (r) => `${START}
 ### Review
 
 ${history.map((l) => `${oneLine(l)}.`).join('\n')}
-Rounds used: ${r.roundsUsed} of ${MAX_ROUNDS}. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack)}`}
+Rounds used: ${r.roundsUsed} of ${MAX_ROUNDS}. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack.split('\n')[0])}`}
 
 **Fixed:**
 ${bullets(r.fixed)}
 
 **Remaining, not fixed here:**
-${bullets(r.open.map((f) => `${brief(f)}: ${oneLine(f.scenario)}`))}
+${bullets(r.open.map(brief))}
 
 **Not counted (follow-ups, nits, rejections):**
 ${bullets([...followUps, ...rejected])}
@@ -101,29 +102,32 @@ ${bullets(bots)}
 ${END}`
 // Replaces the marked section of the PR body, or appends it once; a failed write is reported, never thrown.
 async function writeBody(text) {
-  const cmd = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null && echo WROTE`
+  const cmd = `set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null && echo WROTE`
   try { const w = await sh('write PR body', cmd, 'Bots'); return w.exitCode === 0 && /WROTE/.test(w.output) } catch { return false }
 }
 const result = async (extra) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
   r.bodyWritten = await writeBody(r.review)
+  // Without the saved count a later run would start the rounds over.
+  if (!r.bodyWritten) Object.assign(r, { ready: false, handBack: `the PR body was not updated; save the returned review in it before any rerun${r.handBack ? `. ${r.handBack}` : ''}` })
   return r
 }
 if (USED > 0) return usedUp(USED)
+
+// Fetch once so the size check and both reviewers compare against the same base.
+// The bot phase needs jq; a missing one must fail before any round is used.
+// It also reads the rounds an earlier run recorded in the PR body's marked section (else anywhere in it).
+// A failure here returns before the body is written, so it cannot overwrite a saved count.
+const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && s="$(sed -n '/^${START}$/,/^${END}$/p' <<<"$b")" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"\${s:-$b}" | tail -1)"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+if (fetched.exitCode !== 0) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
+const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
+if (prior > 0) return usedUp(prior) // the earlier run's section stays as written
 
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${NOTES}`
 
   // ---- Size check: blind to the design and the author's case. Runs once, before round 1.
-  // Fetch once so the size check and both reviewers compare against the same base.
-  // The bot phase needs jq; a missing one must fail before any round is used.
-  // It also reads the rounds an earlier run recorded in the PR body.
-  const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | tail -1)"`, 'Review')
-  if (fetched.exitCode !== 0) throw new Error(`fetch base failed: ${fetched.output.slice(-800)}`)
-  const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
-  if (prior > 0) return usedUp(prior) // the earlier run's section stays as written
-
   if (!A.skipSizeCheck) {
     phase('Size check')
     const before = await nonTestLines('count lines', 'Size check')
@@ -157,7 +161,7 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
   const codexReview = async (r, base) => {
     const run = await sh(`codex review r${r}`, `cd ${WTQ} && f="$(git rev-parse --absolute-git-dir)/codex-review-r${r}.md" && codex review --base ${base} -c model="gpt-6.2-sol" -c review_model="gpt-6.2-sol" -c model_reasoning_effort="high" < /dev/null > "$f" 2>&1; echo "EXIT=$?"; echo "FILE=$f"`, 'Review')
     const m = run.output.match(/EXIT=(\d+)\s+FILE=(.+)/)
-    if (!m || m[1] !== '0') throw new Error(`codex review r${r} failed: ${run.output.slice(-800)}`)
+    if (!m || m[1] !== '0') throw new Error(`codex review r${r} failed\n${run.output.slice(-800)}`)
     const out = must(await agent(`Read the file ${m[2].trim()}. It is a Codex code review; its final answer starts after the last line that is exactly "codex". complete=false if there is no such final answer or the run ended in an error. Otherwise convert each finding in the final answer verbatim: severity from its [P0]-[P3] tag, file path relative to ${WT}, line, title, and the full explanation as scenario. A final answer with no findings is complete with an empty list. Do not add, drop or judge findings.`, { label: `convert codex r${r}`, model: 'sonnet', effort: 'low', schema: CODEX, phase: 'Review' }), `convert codex r${r}`)
     if (!out.complete) throw new Error(`codex review r${r} produced no final answer; an empty run is not a clean review`)
     return out.findings
@@ -288,7 +292,7 @@ For each, closed=true only when the code it targets no longer exists at HEAD or 
       // The closure check above is round 3: it verifies the round-2 fixes, judges every other open finding at HEAD, and starts no fix cycle.
       roundsUsed = MAX_ROUNDS
       reviewedHead = await headSha('Review')
-      history.push(`Round 3 (verify only): ${carried.map(brief).join('; ') || 'nothing open'}`)
+      history.push(`Round 3 (verify only) at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
     }
   }
 
@@ -329,7 +333,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
   for (let pass = 1; ; pass++) {
     const w = await sh(`bot wait ${pass}`, botWait, 'Bots')
     const m = w.output.match(/REMOTE=(\w+)\s+SILENT=(.*)\s+THREADS=(.+?)\s+COUNT=(\d+)\s*$/)
-    if (w.exitCode !== 0 || !m) throw new Error(`bot wait failed: ${w.output.slice(-800)}`)
+    if (w.exitCode !== 0 || !m) throw new Error(`bot wait failed\n${w.output.slice(-800)}`)
     if (m[1] !== gatedHead) return result({ handBack: `the PR head is ${m[1]}, not the gated ${gatedHead}` })
     silent = JSON.parse(m[2])
     // A shell step's output is cut to its tail, so the thread file is read in short batches; replies take thread ids from the file.
@@ -367,7 +371,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
     settled.forEach((f) => seen.add(f.thread))
     bots.push(...settled.map((f) => `${brief(f)}: ${say(by.get(f.id), sha)}${A.replyBots === true ? '' : ' (reply not posted: replyBots is off)'}`))
     const rp = A.replyBots === true && settled.length && await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `t="$(jq -er --arg i ${f.id} '.[] | select(.id == $i) | .thread' ${q(file)})" && gh api graphql -f query=${q(BOT_M)} -f t="$t" -f b=${q(say(by.get(f.id), sha))} > /dev/null`).join(' && ')}`, 'Bots')
-    if (rp && rp.exitCode !== 0) throw new Error(`bot thread replies failed: ${rp.output.slice(-800)}`)
+    if (rp && rp.exitCode !== 0) throw new Error(`bot thread replies failed\n${rp.output.slice(-800)}`)
     carried = left
     if (left.length) return result({ handBack: 'findings still open after the bot fixes' })
     if (sha === before) break // nothing changed, so the bots have no new head to review
