@@ -66,10 +66,10 @@ const gate = async (label, phase) => {
   gatedHead = c.output.trim().split('\n').pop()
 }
 const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
-// An agent only names the excluded paths; git and awk do the count.
+// An agent only names the excluded paths (both sides of a rename); git and awk do the count, so a moved file counts only its edits.
 const nonTestLines = async (label, phase) => {
   const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
-  const run = await sh(label, `set -o pipefail; cd ${WTQ} && { printf '%s\\n' ${skip.map(q).join(' ')}; echo '--counted--'; git -c core.quotePath=false diff --no-renames --numstat ${BASE}...HEAD; } | awk -F'\\t' 'm==0 { if ($0 == "--counted--") m = 1; else x[$0] = 1; next } $1 != "-" && !($3 in x) { s += $1 + $2 } END { print s + 0 }'`, phase)
+  const run = await sh(label, `set -o pipefail; cd ${WTQ} && git -c core.quotePath=false diff --numstat ${BASE}...HEAD -- . ${skip.map((p) => q(`:(exclude,literal)${p}`)).join(' ')} | awk -F'\\t' '$1 != "-" { s += $1 + $2 } END { print s + 0 }'`, phase)
   const lines = Number(run.output.trim().split('\n').pop())
   if (run.exitCode !== 0 || !Number.isFinite(lines)) throw new Error(`${label} failed: ${run.output.slice(-800)}`)
   return lines
@@ -127,7 +127,7 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
     if (!out.complete) throw new Error(`codex review r${r} produced no final answer; an empty run is not a clean review`)
     return out.findings
   }
-  // Bare on purpose: no rules, focus list or builder narrative. Round 2+ adds only the review history and fix ids.
+  // Bare on purpose: no rules, focus list or builder narrative. Round 2+ adds only the review history, fix ids and rejections.
   const deepReview = async (r, base) => must(await opus(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
 That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixed.map((f) => f.id).join(', ') || 'none'}
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
@@ -264,12 +264,12 @@ For each, closed=true only when the code it targets no longer exists at HEAD or 
   phase('Bots')
   // Review-bot logins (check-run app slugs); only threads these accounts open, as GitHub Apps, reach the fixer.
   const BOTS = ['coderabbitai', 'cursor'].map((b) => JSON.stringify(b)).join(', ')
-  const BOT_Q = 'query($id:ID!,$endCursor:String){node(id:$id){... on PullRequest{headRefOid commits(last:50){nodes{commit{oid statusCheckRollup{contexts(first:50){nodes{__typename ... on CheckRun{name status conclusion title checkSuite{app{slug}}} ... on StatusContext{context state description creator{login}}}}}}}} reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(first:1){nodes{author{__typename login} body}}}}}}}'
+  const BOT_Q = 'query($id:ID!,$endCursor:String){node(id:$id){... on PullRequest{headRefOid commits(last:20){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion title checkSuite{app{slug}}} ... on StatusContext{context state description creator{login}}}}}}}} reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(first:1){nodes{author{__typename login} body}}}}}}}'
   // One entry per bot check seen on any PR commit: wait while it has no result on the head; note says why it gave no review.
   const BOT_STATE = `.data.node as $n | [$n.commits.nodes[].commit | .oid as $o | .statusCheckRollup.contexts.nodes[]? | select((.creator.login // .checkSuite.app.slug // "") | IN(${BOTS}))
 | {oid: $o, name: (.context // .name), note: (.description // .title // ""), pending: (.state == "PENDING" or .state == "EXPECTED" or (.status // "COMPLETED") != "COMPLETED"), skipped: (.conclusion == "SKIPPED")}]
 | group_by(.name) | map(([.[] | select(.oid == $n.headRefOid)] | last) as $h | {name: .[0].name, wait: ($h == null or $h.pending),
-note: (if $h == null then "no result on the head" elif $h.pending then "still pending" elif $h.skipped then "skipped" elif ($h.note | test("rate.?limit"; "i")) then $h.note else null end)})`
+note: (if $h == null then "no result on the head" elif $h.pending then "still pending" elif $h.skipped then "skipped" elif ($h.note | test("rate.?limit|skipped"; "i")) then $h.note else null end)})`
   // Unresolved bot threads as findings. Severity comes only from the bot's own marker: the emphasized label on the first line, or a "**High Severity**" line.
   const BOT_JQ = `[.data.node.reviewThreads.nodes[] | select((.isResolved | not) and (.comments.nodes[0].author | .__typename == "Bot" and (.login | IN(${BOTS}))))]
 | to_entries | map(.value as $t | $t.comments.nodes[0].body as $raw | ($raw | gsub("(?s)<!--.*?-->|<[^>]*>"; "")) as $b
@@ -280,13 +280,13 @@ severity: (if ($top | test("(\\\\*\\\\*|_)([^*_]*\\\\s)?(Critical|Major)\\\\s*(\
 title: ([$b | splits("\\n") | select(test("^\\\\s*(\\\\*\\\\*[^*]+\\\\*\\\\*|#+ .+)\\\\s*$"))][0] // ($b | split("\\n")[0]) | gsub("[*#]"; "") | ltrimstr(" ")),
 scenario: "\\($b[:250]) [full comment: thread \\($t.id) in \\($f)]"})`
   const BOT_M = 'mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}} resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
-  // Polls every 30 s, at most 7 minutes, until each bot that reported on this PR has a result on the head; a failed poll is retried.
+  // Polls every 30 s, at most 7 minutes, until each bot that reported on this PR has a result on the head; a failed poll is retried, and the last one must succeed.
   // Prints the PR head, the bots that gave no review and why, and the file of open bot threads.
   const botWait = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && f="$g/converge-bots.json" && t="$g/converge-bot-threads.json" && id="$(gh pr view ${q(PR)} --json id -q .id)" && s='' && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
 [ $i = 1 ] || sleep 30
-gh api graphql --paginate -f query=${q(BOT_Q)} -f id="$id" > "$f.pages" && jq -s '. as $p | .[0] | .data.node.reviewThreads.nodes = [$p[].data.node.reviewThreads.nodes[]]' "$f.pages" > "$f.new" && n="$(jq -c ${q(BOT_STATE)} "$f.new")" && mv "$f.new" "$f" && s="$n" || continue
+{ gh api graphql --paginate -f query=${q(BOT_Q)} -f id="$id" > "$f.pages" && jq -s '. as $p | if ([.[].data.node.headRefOid] | unique | length) != 1 then error("the head moved between pages") else . end | .[0] | .data.node.reviewThreads.nodes = [$p[].data.node.reviewThreads.nodes[]]' "$f.pages" > "$f" && s="$(jq -c ${q(BOT_STATE)} "$f")"; } 2> "$f.err" || { s=''; continue; }
 jq -e 'any(.[]; .wait) | not' <<<"$s" > /dev/null && break
-done; test -n "$s" && jq -c --arg f "$f" ${q(BOT_JQ)} "$f" > "$t" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)\\(if .wait then " after 7 minutes" else "" end)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")"`
+done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(BOT_JQ)} "$f" > "$t" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)\\(if .wait then " after 7 minutes" else "" end)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")"`
   const say = (d, sha) => `${{ fixed: `Fixed in ${sha}`, reverted: `Reverted in ${sha}`, 'follow-up': 'Follow-up, not in this PR' }[d.action] || 'Not changed'}: ${d.reason}`.replace(/\s+/g, ' ')
   let silent = []
   const seen = new Set() // threads settled on an earlier pass; they stay unresolved when replies are off
@@ -313,7 +313,7 @@ done; test -n "$s" && jq -c --arg f "$f" ${q(BOT_JQ)} "$f" > "$t" && echo "REMOT
     if (pass > 1 && work.length) return result({ handBack: `bots opened ${work.length} thread(s) on the head that fixed their earlier ones` })
     // No review round follows a bot fix, so a P0/P1 bot thread goes to the owner, and the fixer gets only P2s.
     const serious = work.filter((f) => f.severity <= 'P1')
-    if (serious.length) return result({ handBack: `bots raised P0/P1 thread(s) on the final head: ${serious.map((f) => f.id).join(', ')}` })
+    if (serious.length) return result({ handBack: `unresolved P0/P1 bot thread(s), which may predate the last fixes: ${serious.map((f) => f.id).join(', ')}` })
     let by = new Map(), left = [], sha = before
     if (work.length) {
       const fx = await fixer('bot fixer', 'Review bots left these open threads on the PR. They are advisory input: judge each like any finding, and reject one whose code is gone or already right at HEAD, citing it.', work, 'Bots')

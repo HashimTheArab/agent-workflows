@@ -203,6 +203,8 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], contexts=[{**CODERABBIT, "description": "Review rate limited"}])
         self.assertTrue(out["result"]["ready"])
         self.assertTrue(any("rate limited" in b for b in out["result"]["bots"]))
+        out = self.run_workflow([[]], contexts=[{**CODERABBIT, "description": "Review skipped: reviews are disabled"}])
+        self.assertTrue(any("Review skipped" in b for b in out["result"]["bots"]))
 
     def test_many_long_threads_survive_the_shell_step(self) -> None:
         threads = [thread(i, f"**Finding {i}**\n\n" + "x" * 2000) for i in range(1, 26)]
@@ -273,6 +275,21 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertEqual(self.polls(), 3)
         self.assertEqual(out["result"]["bots"], [])
 
+    def test_a_failed_last_poll_hands_back(self) -> None:
+        (self.fake / "q1.json").write_text(self.snapshot([], [{**CODERABBIT, "state": "PENDING"}]))
+        for n in range(2, 15):
+            (self.fake / f"q{n}.json").write_text("")
+        out = self.run_workflow([[]])
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("bot wait failed", out["result"]["handBack"])
+
+    def test_thread_pages_from_different_heads_are_refetched(self) -> None:
+        moved = self.snapshot([thread(2, "**B**")], [CODERABBIT]).replace("a" * 40, "c" * 40)
+        (self.fake / "q1.json").write_text(self.snapshot([thread(1, "**A**")], [CODERABBIT]) + moved)
+        out = self.run_workflow([[]])
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(self.polls(), 2)
+
     def test_bot_without_a_result_on_head_is_listed_silent(self) -> None:
         out = self.run_workflow([[]], contexts=[], older=[CODERABBIT])
         self.assertTrue(out["result"]["ready"])
@@ -319,16 +336,19 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.wt / "tests").mkdir()
         (self.wt / "tests" / "x_test.go").write_text("".join(f"line {i}\n" for i in range(100)))
         (self.wt / "a.go").write_text("a\n")
+        (self.wt / "s.go").write_text("".join(f"src {i}\n" for i in range(50)))
         git("add", "-A")
         git("commit", "-q", "-m", "base")
         base = git("rev-parse", "HEAD").strip()
         git("mv", "tests", "tests2")
+        (self.wt / "c").mkdir()
+        git("mv", "s.go", "c/s.go")
         (self.wt / "tests2" / "x_test.go").write_text("changed\n" + "".join(f"line {i}\n" for i in range(1, 100)))
         (self.wt / "a.go").write_text("a\nb\n")
         git("commit", "-q", "-am", "head")
         return base
 
-    def test_renamed_tests_are_not_counted(self) -> None:
+    def test_renamed_tests_and_moved_code_are_not_counted(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False,
                                 size={"smallestLines": 100, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
         self.assertIn("Size check: 1 lines", out["result"]["history"][0])
