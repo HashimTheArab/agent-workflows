@@ -24,6 +24,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - Whoever wrote a step never judges it.
 - Review bots are advisory and start no round. On the final head, wait a bounded time for them and settle each open thread; a silent bot does not block "ready".
 - An owed device check blocks the release.
+- A PR body ends with a line naming the agent and model that built it, such as "Built by Claude Opus 5.5" or "Built by Codex GPT-6.2 Sol". Name each one when several built it.
 <!-- agents-block:end -->
 
 ## Scale
