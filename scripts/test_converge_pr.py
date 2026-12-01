@@ -202,7 +202,7 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True)
         self.assertNotIn("bot fixer", out["calls"])
         self.assertTrue(out["result"]["ready"])
-        self.assertTrue(any("Rename x" in f for f in out["result"]["noted"]))
+        self.assertTrue(any("Rename x" in f for f in out["result"]["followUps"]))
 
     def test_rate_limited_bot_is_reported(self) -> None:
         out = self.run_workflow([[]], contexts=[{**CODERABBIT, "description": "Review rate limited"}])
@@ -250,7 +250,7 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[thread(1, "**A**")], [thread(2, "_🧹 Nitpick_\n\n**Rename y**")]],
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertTrue(any("Rename y" in f for f in out["result"]["noted"]))
+        self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
 
     def test_missing_jq_fails_before_any_review_round(self) -> None:
         nojq = self.tmp / "nojq"
@@ -287,9 +287,9 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertTrue(text.startswith("Intro\n") and "old" not in text, text)
             self.assertEqual("Outro" in text, "Outro" in before)
             self.assertIn(r["review"], text)
-            for want in ("Round 1 at aaaaaaaaaaaa: Codex 0, Opus 3 findings; 2 to fix; 0 open after the fixes",
-                         "Rounds used: 2 of 3. Ready.", "- D1.1 [P1] a.go:3: bug: fixed D1.1 (test: t)",
-                         "- D1.3 [P3] a.go: nit", "- D1.2 [P2] a.go: b: rejected D1.2"):
+            for want in ("Size check: skipped.\nRound 1 at aaaaaaaaaaaa: Codex 0, Opus 3, 2 to fix: D1.1 P1",
+                         "Rounds used: 2 of 3. Ready.", "- D1.1 P1 a.go:3: bug (test: t)",
+                         "- D1.3 P3 a.go: nit", "- D1.2 P2 a.go: b: rejected D1.2"):
                 self.assertIn(want, text)
         out = self.run_workflow([[]], body=text)
         self.assertEqual(body.read_text(), text)
@@ -366,7 +366,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                                   {"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [
                                     disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}})
-        self.assertIn("D1.2 [P2] a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
+        self.assertIn("D1.2 P2 a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
 
     def size_repo(self) -> str:
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
