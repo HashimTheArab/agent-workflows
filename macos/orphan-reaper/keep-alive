@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs a command that orphan-reaper must leave alone, e.g. keep-alive wrangler dev.
+"$@" <&0 & child=$!
+trap 'kill -TERM $child 2>/dev/null' TERM INT HUP
+wait $child
