@@ -117,9 +117,9 @@ if (USED > 0) return usedUp(USED)
 
 // Fetch once so the size check and both reviewers compare against the same base.
 // The bot phase needs jq; a missing one must fail before any round is used.
-// It also reads the rounds an earlier run recorded in the PR body's marked section (else anywhere in it).
+// It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count.
-const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && s="$(sed -n '/^${START}$/,/^${END}$/p' <<<"$b")" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"\${s:-$b}" | tail -1)"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 if (fetched.exitCode !== 0) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 if (prior > 0) return usedUp(prior) // the earlier run's section stays as written
@@ -220,17 +220,17 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
   }
 
   // Verify fixes and reverts, and arbitrate disputed P0/P1s and must-fix findings; the rest carries over.
-  // stale: findings with no fix claimed that round 3 still judges against HEAD, since no round follows it.
+  // Checks the commit the last gate passed on. stale: findings with no fix claimed that round 3 still judges, since no round follows it.
   async function verify(r, open, by, stale, phase = 'Review') {
     const claims = open.filter((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))
     const disputed = open.filter((f) => by.get(f.id).action === 'rejected' && (f.severity <= 'P1' || f.mustFix))
     const [checked, ...verdicts] = await parallel([
       () => claims.length || stale.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
-Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...HEAD\`.
+Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...${gatedHead}\`.
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
-For each id decide from the code at HEAD whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> HEAD\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at HEAD, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
+For each id decide from the code at ${gatedHead} whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
-For each, closed=true only when the code it targets no longer exists at HEAD or no longer behaves as described; the reason must cite the evidence (file:line at HEAD, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
+For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),
     ])
     const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
@@ -289,9 +289,9 @@ For each, closed=true only when the code it targets no longer exists at HEAD or 
     carried = [...(await verify(r, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
     if (last) {
-      // The closure check above is round 3: it verifies the round-2 fixes, judges every other open finding at HEAD, and starts no fix cycle.
+      // The closure check above is round 3: it verifies the round-2 fixes, judges every other open finding at the gated commit, and starts no fix cycle.
       roundsUsed = MAX_ROUNDS
-      reviewedHead = await headSha('Review')
+      reviewedHead = gatedHead
       history.push(`Round 3 (verify only) at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
     }
   }

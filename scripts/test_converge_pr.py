@@ -30,6 +30,7 @@ const shell = (cmd) => {
 async function agent(prompt, { label }) {
   calls.push(label)
   prompts[label] = prompt
+  if ((S.moves || []).includes(label)) head = 'f'.repeat(40) // HEAD advances under this step
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
   if (/^(fetch base|bot wait|read bot threads|reply to bot threads|write PR body|count (lines|after rewrite)$)/.test(label)) {
@@ -134,7 +135,7 @@ class ConvergeBotsTest(unittest.TestCase):
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
-                     nulls: list | None = None, body: str = "", **args) -> dict:
+                     nulls: list | None = None, moves: list | None = None, body: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -142,7 +143,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "size": size, "nulls": nulls or [],
+            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [],
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -323,6 +324,22 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertEqual(body.read_bytes(), text.encode())
         self.assertIn("already used 3", out["result"]["handBack"])
         self.assertFalse(any(c.startswith(("codex review", "deep review", "write PR body")) for c in out["calls"]))
+        # A legacy count outside a marked section that holds none still stops the run.
+        out = self.run_workflow([[]], body="Rounds used: 3 of 3\n\n<!-- converge-pr:review:start -->\npending\n<!-- converge-pr:review:end -->\n")
+        self.assertIn("already used 3", out["result"].get("handBack", ""))
+        self.assertFalse(any(c.startswith(("codex review", "deep review")) for c in out["calls"]))
+
+    def test_round_three_records_the_gated_commit_it_checked(self) -> None:
+        out = self.run_workflow([[]], moves=["closure r2"],
+                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}],
+                                      "2": [{"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
+                                        "fixer r2": {"commit": True, "dispositions": [disp("D2.1", "fixed", test="t")]}})
+        r = out["result"]
+        self.assertIn("worktree add --detach <tmp> " + "2" * 40, out["prompts"]["closure r2"])
+        self.assertEqual(r["reviewedHead"], "2" * 40)
+        self.assertIn("Round 3 (verify only) at 222222222222", r["review"])
+        self.assertIn("HEAD moved to " + "f" * 40, r["handBack"])
 
     def test_failed_closure_keeps_a_reopened_finding_open(self) -> None:
         out = self.run_workflow([[]], nulls=["closure r2"],
