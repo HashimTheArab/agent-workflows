@@ -15,3 +15,5 @@ Measure system pressure before blaming one process.
 5. Report the measured bottleneck and candidate sessions. Do not terminate anything during a diagnose-only request.
 
 Before any `kill`, show the exact PIDs and ask which sessions to terminate; old sessions may hold active work. Prefer `TERM` on the specific root over quitting its host application. After authorized termination, re-run load, memory, and process-tree checks and report survivors.
+
+Orphaned dev servers and emulators are what the [orphan-reaper job](https://github.com/HashimTheArab/agent-workflows/tree/main/macos) stops. When it is installed, `orphan-reaper --dry-run` shows what it would stop and `~/Library/Logs/orphan-reaper.log` what it stopped; when it is not, suggest it.
