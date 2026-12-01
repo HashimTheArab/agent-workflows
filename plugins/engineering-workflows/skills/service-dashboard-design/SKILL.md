@@ -32,6 +32,8 @@ question, not from the list of metrics that exist. Rules and their sources: [sou
 
 ## Query traps
 
+The rules hold for any metrics backend; the syntax shown is PromQL.
+
 - `rate`/`increase` on counters, over a window. A ratio of raw counter values is a lifetime ratio: it resets on
   restart and ignores the time picker.
 - Show a gauge's level as is. For its change over time use `deriv` or `delta`; `rate` on a gauge reads every drop

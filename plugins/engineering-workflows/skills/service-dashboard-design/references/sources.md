@@ -1,6 +1,6 @@
 # Sources
 
-Each rule in the skill, with the published source it comes from. Quotes are short and verbatim.
+The published source behind each sourced rule in the skill. Quotes are short and verbatim. Rules not listed here (for example some query traps, low-traffic display and the done checks) are the skill's own reasoning from running these queries.
 
 ## Question, audience, layout
 
