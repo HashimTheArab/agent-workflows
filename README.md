@@ -72,6 +72,11 @@ and compare the result with the recorded hash.
 A repo keeps its copy current by running [`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml)
 on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests.
 
+## macOS jobs
+
+[`macos/`](macos/README.md) holds launchd jobs for a Mac that runs many agent sessions. They are not part of the
+plugin: one stops dev servers left behind by exited sessions, and one trims the Go build cache.
+
 ## Credits
 
 Earlier versions adapted ideas from [Superpowers](https://github.com/obra/superpowers) and

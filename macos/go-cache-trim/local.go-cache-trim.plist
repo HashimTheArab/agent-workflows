@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.go-cache-trim</string>
+	<!-- Go refreshes an entry's mtime at most hourly when used, so 6h unused is safe for running builds. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>exec >>"$HOME/Library/Logs/go-cache-trim.log" 2>&amp;1; C="$HOME/Library/Caches/go-build"; [ -d "$C" ] || exit 0; b=$(du -sk "$C" | cut -f1); find "$C" -mindepth 2 -type f -mmin +360 -delete; a=$(du -sk "$C" | cut -f1); echo "$(date '+%F %T') trimmed $(( (b-a)/1024 )) MB, now $(( a/1024 )) MB"</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>3600</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>10</integer>
+</dict>
+</plist>

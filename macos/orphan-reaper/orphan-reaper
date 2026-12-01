@@ -1,0 +1,83 @@
+#!/bin/zsh
+# Stops dev servers and emulators left behind by exited agent sessions.
+# Target: a process tree whose root has parent launchd (orphaned) and is older than MAX_HOURS,
+# containing a dev-server process, with no terminal, agent or keep-alive in it, and no live
+# claude/codex session working in, above or below any of its directories. Stops the whole tree.
+# Usage: orphan-reaper [--dry-run]
+
+MAX_HOURS=${ORPHAN_REAPER_MAX_HOURS:-12}
+LOG=~/Library/Logs/orphan-reaper.log
+# Matched against the executable path plus its first two non-flag arguments (flags kept for non-interpreters).
+PATTERN='qemu-system-|/emulator/emulator|wrangler\.js|wrangler-dist/cli\.js|workerd serve|/\.bin/vite|vite/bin/vite|next-server|next/dist/bin/next|/\.bin/next dev|esbuild --service|webpack(-dev-server| serve)|/\.bin/astro dev|storybook dev|nodemon|/tsx watch|chrome-headless-shell|headless_shell|Chrome for Testing'
+dry=0; [[ $1 == --dry-run ]] && dry=1
+(( dry )) || exec 2>>~/Library/Logs/orphan-reaper.err
+
+secs() { # etime [[dd-]hh:]mm:ss -> seconds
+  local d=0 rest=$1 h=0 m s
+  [[ $rest == *-* ]] && { d=${rest%%-*}; rest=${rest#*-}; }
+  local -a p=(${(s.:.)rest})
+  (( ${#p} == 3 )) && { h=$p[1]; m=$p[2]; s=$p[3]; } || { m=$p[1]; s=$p[2]; }
+  echo $(( 10#$d*86400 + 10#$h*3600 + 10#$m*60 + 10#$s ))
+}
+cwd_of() { lsof -a -p $1 -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; }
+related() { [[ $1 == $2 || $1 == $2/* || $2 == $1/* ]]; }
+
+typeset -A PPID_OF PGID_OF ETIME_OF ARGS_OF TTY_OF COMM_OF KIDS
+ps -U $UID -o pid=,ppid=,pgid=,etime=,args= | while read -r pid ppid pgid etime args; do
+  PPID_OF[$pid]=$ppid; PGID_OF[$pid]=$pgid; ETIME_OF[$pid]=$etime; ARGS_OF[$pid]=$args
+  KIDS[$ppid]+=" $pid"
+done
+ps -U $UID -o pid=,tty=,comm= | while read -r pid tty comm; do TTY_OF[$pid]=$tty; COMM_OF[$pid]=$comm; done
+
+head_of() { # executable path + first two arguments; interpreters skip their own flags
+  local comm=${COMM_OF[$1]} args=${ARGS_OF[$1]} rest
+  [[ $args == "$comm"* ]] && rest=${args#"$comm"} || rest=$args
+  local -a w=(${=rest})
+  [[ ${comm:t} == (node|bun|deno) ]] && w=(${w:#-*})
+  echo "$comm ${w[1,2]}"
+}
+
+agent_cwds=()
+for a in $(pgrep -x claude; pgrep -x codex); do
+  c=$(cwd_of $a); [[ -n $c && $c != / && $c != $HOME ]] && agent_cwds+=$c
+done
+
+stopped=()
+for root in ${(k)PPID_OF}; do
+  [[ ${PPID_OF[$root]} == 1 ]] || continue
+  (( $(secs ${ETIME_OF[$root]}) >= MAX_HOURS*3600 )) || continue
+  # walk the tree with a visited set
+  typeset -A seen=(); tree=($root); i=1
+  while (( i <= ${#tree} )); do
+    for k in ${=KIDS[$tree[i]]}; do [[ -z ${seen[$k]} ]] && { seen[$k]=1; tree+=$k; }; done
+    (( i++ ))
+  done
+  hits=(); keep=0
+  for p in $tree; do
+    # a terminal or an agent in the tree means someone may still be using it (tmux, herdr, an app)
+    [[ ${TTY_OF[$p]} != '??' || ${COMM_OF[$p]:t} == (claude|codex) || ${ARGS_OF[$p]} == *bin/keep-alive* ]] && keep=1
+    h=$(head_of $p)
+    [[ $h =~ $PATTERN || ( ${COMM_OF[$p]} == */Chromium && ${ARGS_OF[$p]} == *--headless* ) ]] && hits+=$p
+  done
+  (( ${#hits} && !keep )) || continue
+  busy=0
+  for p in $root $hits; do
+    d=$(cwd_of $p)
+    [[ -z $d || $d == / ]] && { busy=1; break; }  # unknown directory: leave it alone
+    for c in $agent_cwds; do related $c $d && busy=1; done
+  done
+  (( busy )) && continue
+  label=$(head_of $hits[1]); label=${label:t}
+  line="$(date '+%F %T') root=$root age=${ETIME_OF[$root]} cwd=$(cwd_of $root) tree=${(j:,:)tree} cmd=${ARGS_OF[$root][1,200]}"
+  if (( dry )); then echo "would stop: $line"; continue; fi
+  # signal the process group only when it holds nothing outside this tree
+  group=(${(k)PGID_OF[(R)$root]}); outside=(${group:|tree})
+  if [[ ${PGID_OF[$root]} == $root ]] && (( ${#outside} == 0 )); then kill -TERM -- -$root 2>/dev/null
+  else kill -TERM $tree 2>/dev/null; fi
+  echo "stopped: $line" >> $LOG; stopped+="${label[1,40]} (${ETIME_OF[$root]})"
+done
+
+if (( ${#stopped} )); then
+  osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Orphan reaper" subtitle "Log: ~/Library/Logs/orphan-reaper.log"' -e 'end run' \
+    "Stopped ${#stopped} orphaned: ${(j:, :)stopped}"
+fi
