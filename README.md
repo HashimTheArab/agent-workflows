@@ -10,6 +10,7 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 - `simplify-diff`: find the smallest correct version of an overgrown diff; the method behind the size check.
 - `best-practice-research`: answer version-sensitive or external-standard questions from primary sources.
 - `design-product-identity`: design and ship a product logo or app-icon family.
+- `service-dashboard-design`: lay out and check an operational dashboard for a live service, with sourced rules.
 - `macos-resource-triage`: find what is making a Mac hot or slow.
 
 ## Workflows (Claude Code)
