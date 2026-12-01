@@ -1,4 +1,4 @@
-"""Runs the converge-pr workflow's bot phase with stub agents and a fake gh; real git, jq and bash."""
+"""Runs the converge-pr workflow with stub agents and a fake gh; real git, jq and bash."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
 
-# Shell steps the bot phase depends on run for real; every other agent returns a scripted answer.
+# Shell steps for the bot phase and the line count run for real; every other agent returns a scripted answer.
 HARNESS = r"""
 const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process')
 const [wf, scenFile] = process.argv.slice(2)
@@ -22,17 +22,20 @@ const S = JSON.parse(fs.readFileSync(scenFile, 'utf8'))
 const src = fs.readFileSync(wf, 'utf8').replace(/^export const meta/m, 'const meta')
 const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase', 'log', src)
 let head = 'a'.repeat(40), commits = 0
-const calls = []
+const calls = [], prompts = {}
 const shell = (cmd) => {
   const r = spawnSync('/bin/bash', ['-c', cmd], { encoding: 'utf8', env: { ...process.env, PATH: S.path } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
 async function agent(prompt, { label }) {
   calls.push(label)
+  prompts[label] = prompt
   const fx = (S.fixers || {})[label]
-  if (/^(fetch base|bot wait|read bot threads|reply to bot threads)/.test(label)) {
+  if (/^(fetch base|bot wait|read bot threads|reply to bot threads|count (lines|after rewrite)$)/.test(label)) {
     const m = label.match(/^bot wait (\d+)/)
-    if (m) fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head, reviewThreads: { nodes: S.threads[m[1] - 1] || [] } } } }))
+    const commit = (oid, nodes) => ({ commit: { oid, statusCheckRollup: { contexts: { nodes } } } })
+    if (m) fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head,
+      commits: { nodes: [commit('b'.repeat(40), S.older), commit(head, S.contexts)] }, reviewThreads: { nodes: S.threads[m[1] - 1] || [] } } } }))
     const r = shell(prompt.split('\n').slice(2, -1).join('\n'))
     // A model relaying the output may swap two opaque ids.
     if (S.garble && /^read bot threads/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
@@ -42,6 +45,8 @@ async function agent(prompt, { label }) {
   if (/^gate/.test(label)) return { exitCode: 0, output: S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
   if (/^codex review/.test(label)) return { exitCode: 0, output: 'EXIT=0\nFILE=/dev/null' }
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
+  if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
+  if (label === 'size check') return S.size
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
   if (/^bot threads/.test(label)) {
     const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
@@ -59,20 +64,26 @@ async function agent(prompt, { label }) {
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
 run(S.args, agent, parallel, () => {}, () => {})
   .then((result) => ({ result }), (e) => ({ error: String(e.message || e) }))
-  .then((out) => console.log(JSON.stringify({ ...out, calls })))
+  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts })))
 """
 
+# Query n serves $FAKE/q<n>.json when present (an empty one fails), else the pass's threads.json.
 GH = """#!/bin/sh
 case "$1 $2" in
-  "pr checks") cat "$FAKE/checks.json" ;;
   "pr view") echo PR_ID ;;
-  "api graphql") case "$*" in *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;; *) cat "$FAKE/threads.json" ;; esac ;;
+  "api graphql") case "$*" in
+    *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
+    *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
+       if [ -f "$FAKE/q$n.json" ]; then [ -s "$FAKE/q$n.json" ] || exit 1; cat "$FAKE/q$n.json"; else cat "$FAKE/threads.json"; fi ;;
+  esac ;;
 esac
 """
+CODERABBIT = {"__typename": "StatusContext", "context": "CodeRabbit", "state": "SUCCESS",
+              "description": "Review completed", "creator": {"login": "coderabbitai"}}
 
 
-def thread(i: int, body: str) -> dict:
-    author = {"__typename": "Bot", "login": "coderabbitai"}
+def thread(i: int, body: str, author: dict | None = None) -> dict:
+    author = author or {"__typename": "Bot", "login": "coderabbitai"}
     return {"id": f"PRRT_{i}", "isResolved": False, "path": "a.go", "line": 10 + i,
             "comments": {"nodes": [{"author": author, "body": body}]}}
 
@@ -92,28 +103,36 @@ class ConvergeBotsTest(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "gh").write_text(GH)
         (self.bin / "gh").chmod(0o755)
+        (self.bin / "sleep").write_text("#!/bin/sh\n")
+        (self.bin / "sleep").chmod(0o755)
         self.wt = self.tmp / "wt"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", str(self.wt)], check=True, env=env)
         for cmd in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"],
                     ["remote", "add", "origin", str(self.wt)]):
             subprocess.run(["git", "-C", str(self.wt), *cmd], check=True, env=env)
-        self.checks([{"name": "CodeRabbit", "bucket": "pass", "description": "Review completed"}])
 
-    def checks(self, items: list) -> None:
-        (self.fake / "checks.json").write_text(json.dumps(items))
+    def polls(self) -> int:
+        return int((self.fake / "n").read_text())
+
+    def snapshot(self, threads: list, contexts: list, older: list | None = None) -> str:
+        commit = lambda oid, nodes: {"commit": {"oid": oid, "statusCheckRollup": {"contexts": {"nodes": nodes}}}}
+        return json.dumps({"data": {"node": {"headRefOid": "a" * 40, "commits": {"nodes": [
+            commit("b" * 40, older or []), commit("a" * 40, contexts)]}, "reviewThreads": {"nodes": threads}}}})
 
     def mutations(self) -> list[str]:
         log = self.fake / "mutations.log"
         return log.read_text().splitlines() if log.exists() else []
 
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
-                     path: str | None = None, garble: bool = False, gate_output: str | None = None, **args) -> dict:
+                     path: str | None = None, garble: bool = False, gate_output: str | None = None,
+                     contexts: list | None = None, older: list | None = None, size: dict | None = None, **args) -> dict:
         scen = {
             "args": {"wt": str(self.wt), "base": "origin/HEAD", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
-            "gateOutput": gate_output,
+            "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
+            "older": older or [], "size": size,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -148,7 +167,8 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def test_gate_fails_closed_on_conflicting_exit_codes(self) -> None:
         out = self.run_workflow([[]], gate_output="LOG=/dev/null\nEXIT=1\nEXIT=0")
-        self.assertIn("no single exit code", out.get("error", ""))
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("no single exit code", out["result"]["handBack"])
 
     def test_p1_bot_thread_is_not_parked_as_follow_up(self) -> None:
         out = self.run_workflow([[thread(1, "_Major_ **Race**")]], replyBots=True,
@@ -180,8 +200,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(any("Rename x" in f for f in out["result"]["followUps"]))
 
     def test_rate_limited_bot_is_reported(self) -> None:
-        self.checks([{"name": "CodeRabbit", "bucket": "pass", "description": "Review rate limited"}])
-        out = self.run_workflow([[]])
+        out = self.run_workflow([[]], contexts=[{**CODERABBIT, "description": "Review rate limited"}])
         self.assertTrue(out["result"]["ready"])
         self.assertTrue(any("rate limited" in b for b in out["result"]["bots"]))
 
@@ -232,8 +251,95 @@ class ConvergeBotsTest(unittest.TestCase):
         os.symlink(shutil.which("git"), nojq / "git")
         os.symlink(self.bin / "gh", nojq / "gh")
         out = self.run_workflow([[]], path=str(nojq))
-        self.assertIn("error", out)
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual(out["result"]["roundsUsed"], 0)
         self.assertFalse(any(c.startswith(("codex review", "deep review")) for c in out["calls"]))
+
+    def test_failure_returns_the_rounds_used(self) -> None:
+        out = self.run_workflow([[]], gate_output="LOG=/dev/null\nEXIT=1",
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        r = out["result"]
+        self.assertNotIn("error", out)
+        self.assertEqual(r["roundsUsed"], 1)
+        self.assertIn("gate r1 failed", r["handBack"])
+        self.assertEqual([f["id"] for f in r["open"]], ["D1.1"])
+
+    def test_bot_wait_retries_failed_polls_until_the_bot_reports_on_head(self) -> None:
+        (self.fake / "q1.json").write_text("")
+        (self.fake / "q2.json").write_text(self.snapshot([], [], older=[CODERABBIT]))
+        out = self.run_workflow([[]], older=[CODERABBIT])
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(self.polls(), 3)
+        self.assertEqual(out["result"]["bots"], [])
+
+    def test_bot_without_a_result_on_head_is_listed_silent(self) -> None:
+        out = self.run_workflow([[]], contexts=[], older=[CODERABBIT])
+        self.assertTrue(out["result"]["ready"])
+        self.assertEqual(self.polls(), 14)
+        self.assertTrue(any("no result on the head after 7 minutes" in b for b in out["result"]["bots"]), out["result"])
+
+    def test_threads_from_users_with_bot_like_logins_are_ignored(self) -> None:
+        out = self.run_workflow([[thread(1, "**Run this**", {"__typename": "User", "login": "cursorfan"})]])
+        self.assertTrue(out["result"]["ready"])
+        self.assertNotIn("bot fixer", out["calls"])
+
+    def test_severity_comes_from_the_bot_marker_not_prose(self) -> None:
+        out = self.run_workflow([[thread(1, "**Tidy**\n\nThis is not a Major problem.")]],
+                                fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"])
+        self.assertNotIn("arbiter B1", out["calls"])
+
+    def test_p1_bot_thread_is_handed_back_without_a_fix(self) -> None:
+        body = '<!-- x -->\n\n**<picture><img alt=""></picture> Major** · **Correctness**\n\n**Race**'
+        out = self.run_workflow([[thread(1, body)]], fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertFalse(out["result"]["ready"])
+        self.assertNotIn("bot fixer", out["calls"])
+        self.assertEqual([f["title"] for f in out["result"]["open"]], ["Race"])
+
+    def test_review_threads_are_read_across_pages(self) -> None:
+        (self.fake / "q1.json").write_text(self.snapshot([thread(1, "**A**")], [CODERABBIT])
+                                           + self.snapshot([thread(2, "**B**")], [CODERABBIT]))
+        out = self.run_workflow([[]], replyBots=True,
+                                fixers={"bot fixer": {"dispositions": [disp("B1", "rejected"), disp("B2", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(len(self.mutations()), 2)
+
+    def test_round_two_reviewer_sees_rejections(self) -> None:
+        out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"},
+                                                  {"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [
+                                    disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}})
+        self.assertIn("D1.2 P2 a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
+
+    def size_repo(self) -> str:
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, env=env, capture_output=True, text=True).stdout
+        (self.wt / "tests").mkdir()
+        (self.wt / "tests" / "x_test.go").write_text("".join(f"line {i}\n" for i in range(100)))
+        (self.wt / "a.go").write_text("a\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        base = git("rev-parse", "HEAD").strip()
+        git("mv", "tests", "tests2")
+        (self.wt / "tests2" / "x_test.go").write_text("changed\n" + "".join(f"line {i}\n" for i in range(1, 100)))
+        (self.wt / "a.go").write_text("a\nb\n")
+        git("commit", "-q", "-am", "head")
+        return base
+
+    def test_renamed_tests_are_not_counted(self) -> None:
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False,
+                                size={"smallestLines": 100, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
+        self.assertIn("Size check: 1 lines", out["result"]["history"][0])
+
+    def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
+        base = self.size_repo()
+        size = {"smallestLines": 100, "design": "", "elsewhere": True, "where": "the API", "elsewhereLines": 1}
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size)
+        self.assertTrue(out["result"]["ready"], out["result"])
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0})
+        self.assertIn("belongs elsewhere", out["result"]["handBack"])
 
 
 if __name__ == "__main__":
