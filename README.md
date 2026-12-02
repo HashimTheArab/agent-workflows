@@ -18,7 +18,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 - `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
   and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. On every ending after
   its start-up checks, hand-backs and failures included, it writes a Review section into the PR body (size check, each
-  round's findings, what it fixed, what remains, what it did not count, bots, rounds used) and returns it as `review`;
+  round's findings, what it fixed, what remains, what it did not count, bots, rounds used, and `Clean head:` with the
+  ready head SHA or `none yet`) and returns it as `review`;
   if that write fails it hands back, and the caller saves `review` in the body. Rounds never resume: a run reads the
   rounds used from the PR body and hands back a PR that already used any, or a failed start-up (fetch, `jq`), with the
   body untouched, so a saved count is never overwritten. Before it reports ready, it waits up to 7 minutes for each review
@@ -74,6 +75,15 @@ and compare the result with the recorded hash.
 
 A repo keeps its copy current by running [`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml)
 on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests.
+
+## Review record check
+
+[`.github/workflows/review-record.yml`](.github/workflows/review-record.yml) is a reusable workflow a repo calls on
+`pull_request` (opened, synchronize, reopened, edited, ready_for_review), pinned by commit SHA, with `contents: read` and
+`pull-requests: read`. It passes when a `Clean head:` line in the PR body names the head (converge-pr writes it), names
+it as `owner-accepted <SHA>`, or names a reviewed commit that the head only merges the base branch into, with the exact
+tree git computes for that merge. Rules-block sync PRs that touch only `AGENTS.md` files pass too. The logic is
+[`scripts/review_record.py`](scripts/review_record.py).
 
 ## macOS jobs
 

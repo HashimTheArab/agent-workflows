@@ -1,0 +1,38 @@
+name: Review record
+
+# Called on pull_request events: fails unless the PR body's `Clean head:` line covers the current head.
+# The rules live in scripts/review_record.py, checked out at the commit the caller pinned.
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: JSON list of runner labels.
+        type: string
+        default: '["ubuntu-24.04"]'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Review record
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .review-record
+          persist-credentials: false
+      - env:
+          BODY: ${{ github.event.pull_request.body }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: origin/${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: python3 -I .review-record/scripts/review_record.py
