@@ -79,11 +79,9 @@ on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to creat
 ## Review record check
 
 [`.github/workflows/review-record.yml`](.github/workflows/review-record.yml) is a reusable workflow a repo calls on
-`pull_request` (opened, synchronize, reopened, edited, ready_for_review), pinned by commit SHA, with `contents: read` and
-`pull-requests: read`. It passes when a `Clean head:` line in the PR body names the head (converge-pr writes it), names
-it as `owner-accepted <SHA>`, or names a reviewed commit that the head only merges the base branch into, with the exact
-tree git computes for that merge. Rules-block sync PRs that touch only `AGENTS.md` files pass too. The logic is
-[`scripts/review_record.py`](scripts/review_record.py).
+`pull_request` (opened, synchronize, reopened, edited, ready_for_review), pinned by commit SHA, with `contents: read`
+and `pull-requests: read`. It fails unless the PR body's `Clean head:` line covers the current head, plain merges of the
+base branch included; the rules are in [`scripts/review_record.py`](scripts/review_record.py).
 
 ## macOS jobs
 

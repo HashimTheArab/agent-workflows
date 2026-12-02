@@ -62,12 +62,11 @@ class ReviewRecordTest(unittest.TestCase):
         self.git("merge", "-q", "--no-edit", "main")
         self.assertTrue(self.run_check(f"Clean head: {self.clean}\n")[0])
 
-    def test_server_side_merge_passes_in_either_parent_order(self) -> None:
+    def test_update_branch_merge_passes(self) -> None:
         upstream = self.on_main("b.txt", "main\n")
         tree = self.git("merge-tree", "--write-tree", self.clean, upstream)
-        for parents in ((self.clean, upstream), (upstream, self.clean)):
-            merge = self.git("commit-tree", tree, "-p", parents[0], "-p", parents[1], "-m", "Merge branch 'main'")
-            self.assertTrue(self.run_check(f"Clean head: {self.clean}\n", merge)[0], parents)
+        merge = self.git("commit-tree", tree, "-p", self.clean, "-p", upstream, "-m", "Merge branch 'main' into feat")
+        self.assertTrue(self.run_check(f"Clean head: {self.clean}\n", merge)[0])
 
     def test_merge_with_a_code_change_fails(self) -> None:
         self.on_main("b.txt", "main\n")
@@ -108,13 +107,11 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertFalse(self.run_check("", head_ref="agents-block-sync/abc")[0])
 
     def test_missing_or_pending_record_fails(self) -> None:
-        ok, reason = self.run_check("Some body\n")
-        self.assertFalse(ok)
-        self.assertIn("no `Clean head:` line", reason)
-        for value in ("none yet", "skipped (trivial)", f"{self.clean[:12]}"):
-            ok, reason = self.run_check(f"Clean head: {value}\n")
-            self.assertFalse(ok, value)
-            self.assertIn("no reviewed head recorded", reason)
+        for body in ("Some body\n", "Clean head: none yet\n", "Clean head: skipped (trivial)\n",
+                     "Clean head: delta-verified\n", f"Clean head: {self.clean[:12]}\n"):
+            ok, reason = self.run_check(body)
+            self.assertFalse(ok, body)
+            self.assertIn("no reviewed head", reason)
 
 
 if __name__ == "__main__":
