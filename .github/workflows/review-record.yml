@@ -34,6 +34,6 @@ jobs:
       - env:
           BODY: ${{ github.event.pull_request.body }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          BASE: origin/${{ github.event.pull_request.base.ref }}
+          BASE: origin/${{ github.event.repository.default_branch }} # not the PR's base: a stacked PR's parent is unreviewed
         working-directory: pr
         run: python3 -I ../checker/scripts/review_record.py

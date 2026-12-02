@@ -122,6 +122,11 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertEqual(len(paths), wf.count("uses: actions/checkout@"), "every checkout names its own directory")
         self.assertFalse(any(a != b and b.startswith(a) for a in paths for b in paths), paths)
 
+    def test_merges_are_judged_against_the_default_branch(self) -> None:
+        wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
+        self.assertIn("BASE: origin/${{ github.event.repository.default_branch }}", wf)
+        self.assertNotIn("pull_request.base.ref", wf, "a stacked PR's parent branch is not reviewed")
+
     def test_missing_or_pending_record_fails(self) -> None:
         for body in ("Some body\n", "Clean head: none yet\n", "Clean head: skipped (trivial)\n",
                      "Clean head: delta-verified\n", f"Clean head: {self.clean[:12]}\n"):

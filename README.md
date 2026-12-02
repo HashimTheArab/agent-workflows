@@ -81,7 +81,8 @@ on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to creat
 [`.github/workflows/review-record.yml`](.github/workflows/review-record.yml) is a reusable workflow a repo calls on
 `pull_request` (opened, synchronize, reopened, edited, ready_for_review), pinned by commit SHA, with `contents: read`
 and `pull-requests: read`. It fails unless the PR body's `Clean head:` line covers the current head, plain merges of the
-base branch included; the rules are in [`scripts/review_record.py`](scripts/review_record.py).
+repo's default branch included, so callers need no branch filter: a stacked PR that merges its unreviewed parent
+branch turns red. The rules are in [`scripts/review_record.py`](scripts/review_record.py).
 
 ## macOS jobs
 
