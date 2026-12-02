@@ -43,8 +43,8 @@ class ReviewRecordTest(unittest.TestCase):
         self.git("switch", "-q", "feat")
         return sha
 
-    def run_check(self, body: str, head: str | None = None) -> tuple[bool, str]:
-        return check(body, head or self.git("rev-parse", "HEAD"), "main", self.repo)
+    def run_check(self, body: str, head: str | None = None, bases: tuple[str, ...] = ("main",)) -> tuple[bool, str]:
+        return check(body, head or self.git("rev-parse", "HEAD"), list(bases), self.repo)
 
     def test_exact_match_passes(self) -> None:
         self.assertTrue(self.run_check(f"x\r\nClean head: {self.clean}\r\n")[0])
@@ -95,6 +95,19 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("not on main", reason)
 
+    def test_merge_of_main_into_a_release_pr_fails(self) -> None:
+        # A backport into release must not pick up main-only changes under an old review.
+        self.git("switch", "-q", "-c", "release", "main")
+        self.git("switch", "-q", "-c", "backport")
+        clean = self.commit("a.txt", "1\n2 fix\n3\n")
+        self.git("switch", "-q", "main")
+        self.commit("b.txt", "main only\n")
+        self.git("switch", "-q", "backport")
+        self.git("merge", "-q", "--no-edit", "main")
+        ok, reason = self.run_check(f"Clean head: {clean}\n", bases=("main", "release"))
+        self.assertFalse(ok)
+        self.assertIn("not on main and release", reason)
+
     def test_owner_accepted_head_passes(self) -> None:
         head = self.commit("a.txt", "changed\n")
         self.assertTrue(self.run_check(f"Clean head: owner-accepted {head}\n")[0])
@@ -122,10 +135,10 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertEqual(len(paths), wf.count("uses: actions/checkout@"), "every checkout names its own directory")
         self.assertFalse(any(a != b and b.startswith(a) for a in paths for b in paths), paths)
 
-    def test_merges_are_judged_against_the_default_branch(self) -> None:
+    def test_merges_are_judged_against_the_default_branch_and_the_target(self) -> None:
         wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
-        self.assertIn("BASE: origin/${{ github.event.repository.default_branch }}", wf)
-        self.assertNotIn("pull_request.base.ref", wf, "a stacked PR's parent branch is not reviewed")
+        self.assertIn("BASE: origin/${{ github.event.repository.default_branch }} "
+                      "origin/${{ github.event.pull_request.base.ref }}\n", wf)
 
     def test_missing_or_pending_record_fails(self) -> None:
         for body in ("Some body\n", "Clean head: none yet\n", "Clean head: skipped (trivial)\n",
