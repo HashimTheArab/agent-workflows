@@ -257,6 +257,17 @@ class ConvergeBotsTest(unittest.TestCase):
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
+        # The record names the head the bot fix moved to, which the closure check verified.
+        self.assertIn("Clean head: " + "1" * 40 + "\n", (self.fake / "body.md").read_text())
+
+    def test_bot_commit_without_a_checked_fix_is_not_recorded_clean(self) -> None:
+        out = self.run_workflow([[thread(1, "**A**")]], replyBots=True,
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "rejected")]}})
+        self.assertFalse(out["result"]["ready"], out["result"])
+        self.assertIn("Clean head: none yet\n", (self.fake / "body.md").read_text())
+        # A rejection on the unchecked head stays open: no reply, no resolve.
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual([f["id"] for f in out["result"]["open"]], ["B1"])
 
     def test_missing_jq_fails_before_any_review_round(self) -> None:
         nojq = self.tmp / "nojq"
@@ -281,7 +292,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("gate r1 failed", r["handBack"])
         self.assertEqual([f["id"] for f in r["open"]], ["D1.1"])
         posted = (self.fake / "body.md").read_text()
-        self.assertIn("Handed back: failed: gate r1 failed (exit 1)\n", posted)
+        self.assertIn("Handed back: failed: gate r1 failed (exit 1)\nClean head: none yet\n", posted)
         self.assertIn("- D1.1 P1 a.go: bug\n", posted)
         self.assertIn("secret-dsn", r["handBack"])
         for private in ("secret-dsn", "/dev/null", "exploit-steps"):
@@ -315,7 +326,7 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertIn(r["review"], text)
             for want in ("Size check: skipped.\nRound 1 at aaaaaaaaaaaa: Codex 0, Opus 3, 2 to fix: D1.1 P1",
                          "Round 3 (verify only) at 222222222222: nothing open.",
-                         "Rounds used: 3 of 3. Ready.", "- D1.1 P1 a.go:3: bug (test: t)",
+                         "Rounds used: 3 of 3. Ready.\nClean head: " + "2" * 40, "- D1.1 P1 a.go:3: bug (test: t)",
                          "- D1.3 P3 a.go: nit", "- D1.2 P2 a.go: b: rejected D1.2"):
                 self.assertIn(want, text)
         # A count pasted after the section, and a body GitHub saved with CRLF, do not override the section's.

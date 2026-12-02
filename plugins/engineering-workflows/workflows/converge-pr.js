@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -87,6 +87,7 @@ const section = (r) => `${START}
 
 ${history.map((l) => `${oneLine(l)}.`).join('\n')}
 Rounds used: ${r.roundsUsed} of ${MAX_ROUNDS}. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack.split('\n')[0])}`}
+Clean head: ${r.ready ? r.reviewedHead : 'none yet'}
 
 **Fixed:**
 ${bullets(r.fixed)}
@@ -366,6 +367,8 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
       sha = await headSha('Bots')
       if (sha !== gatedHead) return result({ handBack: `HEAD moved to ${sha} after the bot gate passed on ${gatedHead}` })
     }
+    // Only claimed fixes are closure-checked, so a commit with none was never reviewed; hand back before settling any thread on it.
+    if (sha !== before && !work.some((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))) return result({ handBack: `the bot fixer moved HEAD to ${sha} without a fix to check` })
     for (const f of nits) by.set(f.id, { action: 'listed', reason: 'a nit, listed in the PR report only' })
     const settled = open.filter((f) => !left.some((l) => l.id === f.id))
     settled.forEach((f) => seen.add(f.thread))
@@ -374,6 +377,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
     if (rp && rp.exitCode !== 0) throw new Error(`bot thread replies failed\n${rp.output.slice(-800)}`)
     carried = left
     if (left.length) return result({ handBack: 'findings still open after the bot fixes' })
+    reviewedHead = sha // bot fixes are closure-checked like round 3; the record names the head that is ready
     if (sha === before) break // nothing changed, so the bots have no new head to review
   }
   bots.push(...silent)

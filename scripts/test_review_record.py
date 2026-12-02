@@ -1,0 +1,134 @@
+"""Runs the Review record check against real git histories."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from review_record import check
+
+
+ENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+class ReviewRecordTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo)
+        self.git("init", "-q", "-b", "main")
+        self.commit("a.txt", "1\n2\n3\n")
+        self.git("switch", "-q", "-c", "feat")
+        self.clean = self.commit("a.txt", "1\n2 feat\n3\n")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True, text=True, env=ENV).stdout.strip()
+
+    def commit(self, path: str, text: str) -> str:
+        (Path(self.repo) / path).parent.mkdir(parents=True, exist_ok=True)
+        (Path(self.repo) / path).write_text(text)
+        self.git("add", path)
+        self.git("commit", "-q", "-m", path)
+        return self.git("rev-parse", "HEAD")
+
+    def on_main(self, path: str, text: str) -> str:
+        self.git("switch", "-q", "main")
+        sha = self.commit(path, text)
+        self.git("switch", "-q", "feat")
+        return sha
+
+    def run_check(self, body: str, head: str | None = None) -> tuple[bool, str]:
+        return check(body, head or self.git("rev-parse", "HEAD"), "main", self.repo)
+
+    def test_exact_match_passes(self) -> None:
+        self.assertTrue(self.run_check(f"x\r\nClean head: {self.clean}\r\n")[0])
+
+    def test_older_head_fails(self) -> None:
+        self.commit("a.txt", "changed\n")
+        ok, reason = self.run_check(f"Clean head: {self.clean}\n")
+        self.assertFalse(ok)
+        self.assertIn(f"Clean head names {self.clean[:12]}", reason)
+
+    def test_plain_merge_of_main_passes(self) -> None:
+        self.on_main("b.txt", "main\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.assertEqual(self.run_check(f"Clean head: {self.clean}\n")[0], True)
+        # A second update from main stacks on the first.
+        self.on_main("c.txt", "main\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.assertTrue(self.run_check(f"Clean head: {self.clean}\n")[0])
+
+    def test_update_branch_merge_passes(self) -> None:
+        upstream = self.on_main("b.txt", "main\n")
+        tree = self.git("merge-tree", "--write-tree", self.clean, upstream)
+        merge = self.git("commit-tree", tree, "-p", self.clean, "-p", upstream, "-m", "Merge branch 'main' into feat")
+        self.assertTrue(self.run_check(f"Clean head: {self.clean}\n", merge)[0])
+
+    def test_merge_with_a_code_change_fails(self) -> None:
+        self.on_main("b.txt", "main\n")
+        self.git("merge", "-q", "--no-commit", "main")
+        (Path(self.repo) / "a.txt").write_text("1\n2 feat\n3 sneaked\n")
+        self.git("commit", "-q", "-am", "merge")
+        ok, reason = self.run_check(f"Clean head: {self.clean}\n")
+        self.assertFalse(ok)
+        self.assertIn("changed code beyond a plain merge", reason)
+
+    def test_conflict_resolution_fails(self) -> None:
+        self.on_main("a.txt", "1\n2 main\n3\n")
+        self.git("merge", "-q", "-s", "ours", "--no-edit", "main")  # resolved by keeping our side
+        ok, reason = self.run_check(f"Clean head: {self.clean}\n")
+        self.assertFalse(ok)
+        self.assertIn("resolved conflicts", reason)
+
+    def test_merge_of_a_branch_not_on_main_fails(self) -> None:
+        self.git("switch", "-q", "-c", "other", "main")
+        self.commit("b.txt", "other\n")
+        self.git("switch", "-q", "feat")
+        self.git("merge", "-q", "--no-edit", "other")
+        ok, reason = self.run_check(f"Clean head: {self.clean}\n")
+        self.assertFalse(ok)
+        self.assertIn("not on main", reason)
+
+    def test_owner_accepted_head_passes(self) -> None:
+        head = self.commit("a.txt", "changed\n")
+        self.assertTrue(self.run_check(f"Clean head: owner-accepted {head}\n")[0])
+        self.assertFalse(self.run_check(f"Clean head: owner-accepted {self.clean}\n")[0])
+
+    def test_sync_branch_name_needs_a_review(self) -> None:
+        # Sync PRs come from GITHUB_TOKEN and start no run, so a branch named like one is an ordinary PR.
+        self.git("switch", "-q", "-c", "agents-block-sync/abc", "main")
+        head = self.commit("AGENTS.md", "rules\n")
+        env = {**ENV, "BODY": "", "HEAD": head, "BASE": "main", "HEAD_REF": "agents-block-sync/abc"}
+        script = Path(__file__).resolve().parent / "review_record.py"
+        run = subprocess.run([sys.executable, "-I", str(script)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stdout)
+
+    def test_git_failure_is_an_annotation(self) -> None:
+        env = {**ENV, "BODY": f"Clean head: {self.clean}\n", "HEAD": "f" * 40, "BASE": "main"}
+        script = Path(__file__).resolve().parent / "review_record.py"
+        run = subprocess.run([sys.executable, "-I", str(script)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertRegex(run.stdout, r"^::error title=Review record::git rev-list .*\n$")
+
+    def test_checker_is_not_checked_out_inside_the_pr(self) -> None:
+        wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
+        paths = [p.rstrip("/") + "/" for p in re.findall(r"^\s+path: (\S+)", wf, re.M)]
+        self.assertEqual(len(paths), wf.count("uses: actions/checkout@"), "every checkout names its own directory")
+        self.assertFalse(any(a != b and b.startswith(a) for a in paths for b in paths), paths)
+
+    def test_missing_or_pending_record_fails(self) -> None:
+        for body in ("Some body\n", "Clean head: none yet\n", "Clean head: skipped (trivial)\n",
+                     "Clean head: delta-verified\n", f"Clean head: {self.clean[:12]}\n"):
+            ok, reason = self.run_check(body)
+            self.assertFalse(ok, body)
+            self.assertIn("no reviewed head", reason)
+
+
+if __name__ == "__main__":
+    unittest.main()
