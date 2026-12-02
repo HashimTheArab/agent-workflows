@@ -30,8 +30,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 ## Scale
 
 A small, low-risk change (a few dozen non-test lines, no state, concurrency, persistence, protocol, security or
-public-contract change) keeps the done lines inline, skips the design note and the size check, and gets one review
-round. A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
+public-contract change) keeps the done lines inline, skips the design note and the size check, and gets one review round. A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
 
 ## Cut
 
