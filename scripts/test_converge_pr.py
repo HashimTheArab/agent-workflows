@@ -260,6 +260,12 @@ class ConvergeBotsTest(unittest.TestCase):
         # The record names the head the bot fix moved to, which the closure check verified.
         self.assertIn("Clean head: " + "1" * 40 + "\n", (self.fake / "body.md").read_text())
 
+    def test_bot_commit_without_a_checked_fix_is_not_recorded_clean(self) -> None:
+        out = self.run_workflow([[thread(1, "**A**")]],
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "rejected")]}})
+        self.assertFalse(out["result"]["ready"], out["result"])
+        self.assertIn("Clean head: none yet\n", (self.fake / "body.md").read_text())
+
     def test_missing_jq_fails_before_any_review_round(self) -> None:
         nojq = self.tmp / "nojq"
         nojq.mkdir()

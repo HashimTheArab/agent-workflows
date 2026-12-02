@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pass a PR only when its body records a review of its current head.
 
-Run in a full clone of the PR with BODY, HEAD (SHA), BASE (e.g. origin/main) and HEAD_REF set.
+Run in a full clone of the PR with BODY, HEAD (SHA) and BASE (e.g. origin/main) set.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import sys
 
 
 SHA = re.compile(r"[0-9a-f]{40}")
-SYNC_BRANCH = "agents-block-sync/"  # branches the AGENTS block sync action opens
 
 
 def git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
@@ -42,11 +41,7 @@ def trace(repo: str, commit: str, clean: set[str], base: str) -> str | None:
     return None
 
 
-def check(body: str, head: str, base: str, head_ref: str, repo: str = ".") -> tuple[bool, str]:
-    if head_ref.startswith(SYNC_BRANCH):
-        files = git(repo, "diff", "--name-only", f"{base}...{head}").stdout.splitlines()
-        if all(f.rsplit("/", 1)[-1] == "AGENTS.md" for f in files):
-            return True, "rules-block sync PR that changes only AGENTS.md files"
+def check(body: str, head: str, base: str, repo: str = ".") -> tuple[bool, str]:
     values = re.findall(r"^Clean head:[ \t]*(.*?)[ \t]*$", body.replace("\r", ""), re.M)
     if f"owner-accepted {head}" in values:
         return True, f"the owner accepted {head[:12]}"
@@ -59,7 +54,7 @@ def check(body: str, head: str, base: str, head_ref: str, repo: str = ".") -> tu
 
 def main() -> None:
     env = os.environ
-    ok, reason = check(env.get("BODY", ""), env["HEAD"], env["BASE"], env.get("HEAD_REF", ""))
+    ok, reason = check(env.get("BODY", ""), env["HEAD"], env["BASE"])
     print(f"Review record: {reason}" if ok else f"::error title=Review record::{reason}")
     sys.exit(0 if ok else 1)
 

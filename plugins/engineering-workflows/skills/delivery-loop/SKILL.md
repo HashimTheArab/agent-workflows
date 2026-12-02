@@ -23,7 +23,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - A finding needs a realistic trigger and a material effect. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Review bots are advisory and start no round. On the final head, wait a bounded time for them and settle each open thread; a silent bot does not block "ready".
 - An owed device check blocks the release.
-- Never report a PR ready or merge it while its Review record check is not green on the current head. Never hand-type a `Clean head` SHA: converge-pr writes it, and only the owner writes `owner-accepted <SHA>`.
+- Where the repo runs the Review record check, never report a PR ready or merge it while that check is not green on the current head. Never hand-type a `Clean head` SHA: converge-pr writes it, and only the owner writes `owner-accepted <SHA>`.
 - A PR body ends with a line naming the agent and model that built it, such as "Built by Claude Opus 5.5" or "Built by Codex GPT-6.2 Sol". Name each one when several built it.
 <!-- agents-block:end -->
 

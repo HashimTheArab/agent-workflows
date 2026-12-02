@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,8 +43,8 @@ class ReviewRecordTest(unittest.TestCase):
         self.git("switch", "-q", "feat")
         return sha
 
-    def run_check(self, body: str, head: str | None = None, head_ref: str = "feat") -> tuple[bool, str]:
-        return check(body, head or self.git("rev-parse", "HEAD"), "main", head_ref, self.repo)
+    def run_check(self, body: str, head: str | None = None) -> tuple[bool, str]:
+        return check(body, head or self.git("rev-parse", "HEAD"), "main", self.repo)
 
     def test_exact_match_passes(self) -> None:
         self.assertTrue(self.run_check(f"x\r\nClean head: {self.clean}\r\n")[0])
@@ -98,13 +100,20 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertTrue(self.run_check(f"Clean head: owner-accepted {head}\n")[0])
         self.assertFalse(self.run_check(f"Clean head: owner-accepted {self.clean}\n")[0])
 
-    def test_sync_pr_passes_only_for_agents_files(self) -> None:
+    def test_sync_branch_name_needs_a_review(self) -> None:
+        # Sync PRs come from GITHUB_TOKEN and start no run, so a branch named like one is an ordinary PR.
         self.git("switch", "-q", "-c", "agents-block-sync/abc", "main")
-        self.commit("AGENTS.md", "rules\n")
-        self.commit("docs/AGENTS.md", "rules\n")
-        self.assertTrue(self.run_check("", head_ref="agents-block-sync/abc")[0])
-        self.commit("a.txt", "x\n")
-        self.assertFalse(self.run_check("", head_ref="agents-block-sync/abc")[0])
+        head = self.commit("AGENTS.md", "rules\n")
+        env = {**ENV, "BODY": "", "HEAD": head, "BASE": "main", "HEAD_REF": "agents-block-sync/abc"}
+        script = Path(__file__).resolve().parent / "review_record.py"
+        run = subprocess.run([sys.executable, "-I", str(script)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stdout)
+
+    def test_checker_is_not_checked_out_inside_the_pr(self) -> None:
+        wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
+        paths = [p.rstrip("/") + "/" for p in re.findall(r"^\s+path: (\S+)", wf, re.M)]
+        self.assertEqual(len(paths), wf.count("uses: actions/checkout@"), "every checkout names its own directory")
+        self.assertFalse(any(a != b and b.startswith(a) for a in paths for b in paths), paths)
 
     def test_missing_or_pending_record_fails(self) -> None:
         for body in ("Some body\n", "Clean head: none yet\n", "Clean head: skipped (trivial)\n",
