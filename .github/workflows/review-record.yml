@@ -34,6 +34,7 @@ jobs:
       - env:
           BODY: ${{ github.event.pull_request.body }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          BASE: origin/${{ github.event.pull_request.base.ref }}
+          # Merged-in commits must be on the default branch too: a stacked PR's parent branch is unreviewed.
+          BASE: refs/remotes/origin/${{ github.event.repository.default_branch }} refs/remotes/origin/${{ github.event.pull_request.base.ref }}
         working-directory: pr
         run: python3 -I ../checker/scripts/review_record.py

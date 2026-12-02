@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pass a PR only when its body records a review of its current head.
 
-Run in a full clone of the PR with BODY, HEAD (SHA) and BASE (e.g. origin/main) set.
+Run in a full clone of the PR with BODY, HEAD (SHA) and BASE set. BASE lists the refs, space-separated, that a
+merged-in commit must already be on (e.g. "refs/remotes/origin/main").
 """
 
 from __future__ import annotations
@@ -23,14 +24,15 @@ def git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.Complet
     return r
 
 
-def trace(repo: str, commit: str, clean: set[str], base: str) -> str | None:
-    """Returns None when commit is a clean head with only plain merges of base on top, else why not."""
+def trace(repo: str, commit: str, clean: set[str], bases: list[str]) -> str | None:
+    """Returns None when commit is a clean head with only plain merges of commits on every base on top, else why not."""
+    base = " and ".join(bases)
     while commit not in clean:
         parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()[1:]
         if len(parents) != 2:
             return f"{commit[:12]} has no review: Clean head names {', '.join(c[:12] for c in sorted(clean))}"
         side, upstream = parents  # CLI merges and GitHub's Update branch both put the PR branch first
-        if git(repo, "merge-base", "--is-ancestor", upstream, base, ok=(0, 1)).returncode:
+        if any(git(repo, "merge-base", "--is-ancestor", upstream, b, ok=(0, 1)).returncode for b in bases):
             return f"merge {commit[:12]} brings in commits that are not on {base}"
         # A plain merge has exactly the tree git computes; a conflict or any hand edit does not.
         merged = git(repo, "merge-tree", "--write-tree", side, upstream, ok=(0, 1))
@@ -42,20 +44,20 @@ def trace(repo: str, commit: str, clean: set[str], base: str) -> str | None:
     return None
 
 
-def check(body: str, head: str, base: str, repo: str = ".") -> tuple[bool, str]:
+def check(body: str, head: str, bases: list[str], repo: str = ".") -> tuple[bool, str]:
     values = re.findall(r"^Clean head:[ \t]*(.*?)[ \t]*$", body.replace("\r", ""), re.M)
     if f"owner-accepted {head}" in values:
         return True, f"the owner accepted {head[:12]}"
     clean = {v for v in values if SHA.fullmatch(v)}
     if not clean:
         return False, "no reviewed head in a `Clean head:` line of the PR body; run converge-pr"
-    reason = trace(repo, head, clean, base)
+    reason = trace(repo, head, clean, bases)
     return (True, f"review covers {head[:12]}") if reason is None else (False, reason)
 
 
 def main() -> None:
     env = os.environ
-    ok, reason = check(env.get("BODY", ""), env["HEAD"], env["BASE"])
+    ok, reason = check(env.get("BODY", ""), env["HEAD"], env["BASE"].split())
     print(f"Review record: {reason}" if ok else f"::error title=Review record::{reason}")
     sys.exit(0 if ok else 1)
 
