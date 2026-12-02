@@ -16,9 +16,12 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 ## Workflows (Claude Code)
 
 - `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
-  and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. Rounds never resume:
-  record the returned `roundsUsed` (and any "Over budget" line from its history) in the PR body, and a run given a PR that already used rounds hands it back. A run
-  that fails hands the PR back with the rounds it used. Before it reports ready, it waits up to 7 minutes for each review
+  and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. On every ending after
+  its start-up checks, hand-backs and failures included, it writes a Review section into the PR body (size check, each
+  round's findings, what it fixed, what remains, what it did not count, bots, rounds used) and returns it as `review`;
+  if that write fails it hands back, and the caller saves `review` in the body. Rounds never resume: a run reads the
+  rounds used from the PR body and hands back a PR that already used any, or a failed start-up (fetch, `jq`), with the
+  body untouched, so a saved count is never overwritten. Before it reports ready, it waits up to 7 minutes for each review
   bot to report on the final head, and lists any that did not, with the reason; a silent bot does not block. It then fixes, rejects or lists each open bot thread, handing back a P0/P1 one; with `replyBots` it
   also replies and resolves it. Needs the `codex` CLI, `gh` and `jq`.
 
