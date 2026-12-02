@@ -2,7 +2,7 @@
 """Pass a PR only when its body records a review of its current head.
 
 Run in a full clone of the PR with BODY, HEAD (SHA) and BASE set. BASE lists the refs, space-separated, that a
-merged-in commit must already be on (e.g. "origin/main origin/release").
+merged-in commit must already be on (e.g. "refs/remotes/origin/main").
 """
 
 from __future__ import annotations

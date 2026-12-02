@@ -135,10 +135,21 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertEqual(len(paths), wf.count("uses: actions/checkout@"), "every checkout names its own directory")
         self.assertFalse(any(a != b and b.startswith(a) for a in paths for b in paths), paths)
 
-    def test_merges_are_judged_against_the_default_branch_and_the_target(self) -> None:
+    def test_workflow_bases_are_the_remote_default_branch_and_target(self) -> None:
+        # A tag named like the remote branch must not stand in for it.
         wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
-        self.assertIn("BASE: origin/${{ github.event.repository.default_branch }} "
-                      "origin/${{ github.event.pull_request.base.ref }}\n", wf)
+        base = re.search(r"^\s+BASE: (.*)$", wf, re.M).group(1)
+        for expr in ("${{ github.event.repository.default_branch }}", "${{ github.event.pull_request.base.ref }}"):
+            self.assertIn(expr, base)
+            base = base.replace(expr, "main")
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("switch", "-q", "-c", "other", "main")
+        self.git("tag", "origin/main", self.commit("b.txt", "other\n"))
+        self.git("switch", "-q", "feat")
+        self.git("merge", "-q", "--no-edit", "other")
+        ok, reason = self.run_check(f"Clean head: {self.clean}\n", bases=tuple(base.split()))
+        self.assertFalse(ok)
+        self.assertIn("not on", reason)
 
     def test_missing_or_pending_record_fails(self) -> None:
         for body in ("Some body\n", "Clean head: none yet\n", "Clean head: skipped (trivial)\n",
