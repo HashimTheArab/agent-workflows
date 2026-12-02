@@ -109,6 +109,13 @@ class ReviewRecordTest(unittest.TestCase):
         run = subprocess.run([sys.executable, "-I", str(script)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(run.returncode, 1, run.stdout)
 
+    def test_git_failure_is_an_annotation(self) -> None:
+        env = {**ENV, "BODY": f"Clean head: {self.clean}\n", "HEAD": "f" * 40, "BASE": "main"}
+        script = Path(__file__).resolve().parent / "review_record.py"
+        run = subprocess.run([sys.executable, "-I", str(script)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertRegex(run.stdout, r"^::error title=Review record::git rev-list .*\n$")
+
     def test_checker_is_not_checked_out_inside_the_pr(self) -> None:
         wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
         paths = [p.rstrip("/") + "/" for p in re.findall(r"^\s+path: (\S+)", wf, re.M)]

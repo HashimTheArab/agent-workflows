@@ -18,7 +18,8 @@ SHA = re.compile(r"[0-9a-f]{40}")
 def git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
     r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
     if r.returncode not in ok:
-        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+        print(f"::error title=Review record::git {' '.join(args)}: {' '.join(r.stderr.split())}")
+        sys.exit(1)
     return r
 
 
