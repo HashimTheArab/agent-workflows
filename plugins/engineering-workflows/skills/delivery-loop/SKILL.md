@@ -19,7 +19,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - Risky change, including one that re-derives data another component already serves or adds a heavy runtime dependency: two blind design sketches across the workspace; build the smaller one that meets the done lines.
 - A fix's test fails on the old code. The change deletes what it replaces.
 - Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: rewrite once. Still over budget: the budget was low; note it and go on.
-- At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options. Whoever wrote a step never judges it.
+- At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options. The agent session that wrote a step never judges it; a fresh agent judges it, and it may run the same model.
 - A finding needs a realistic trigger and a material effect. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Review bots are advisory and start no round. On the final head, wait a bounded time for them and settle each open thread; a silent bot does not block "ready".
 - An owed device check blocks the release.
