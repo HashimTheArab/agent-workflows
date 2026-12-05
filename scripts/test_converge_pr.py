@@ -49,6 +49,7 @@ async function agent(prompt, { label }) {
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
   if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
   if (label === 'size check') return S.size
+  if (label === 'risk check') return S.risk || { risky: true, reason: 'changes state' }
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
   if (/^bot threads/.test(label)) {
     const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
@@ -135,15 +136,16 @@ class ConvergeBotsTest(unittest.TestCase):
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
-                     nulls: list | None = None, moves: list | None = None, body: str = "", **args) -> dict:
+                     nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
+                     **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
-            "args": {"wt": str(self.wt), "base": "origin/HEAD", "pr": "1", "gate": "true", "done": "x",
+            "args": {"wt": str(self.wt), "base": "HEAD", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [],
+            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -446,7 +448,7 @@ class ConvergeBotsTest(unittest.TestCase):
     def test_renamed_tests_and_moved_code_are_not_counted(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False,
                                 size={"smallestLines": 100, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
-        self.assertIn("Size check: 1 lines", out["result"]["history"][0])
+        self.assertIn("Size check: 1 lines", out["result"]["history"][1])
 
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
@@ -455,6 +457,27 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(out["result"]["ready"], out["result"])
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0})
         self.assertIn("belongs elsewhere", out["result"]["handBack"])
+
+    def test_small_low_risk_change_gets_one_round(self) -> None:
+        base = self.size_repo()
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        r = out["result"]
+        self.assertTrue(r["ready"], r)
+        self.assertIn("adds or changes a dependency, copies or re-derives data", out["prompts"]["risk check"])
+        self.assertNotIn("size check", out["calls"])
+        self.assertNotIn("deep review r2", out["calls"])
+        self.assertIn("closure r1", out["calls"])
+        for want in ("Small change: 1 non-test lines, low risk (none); size check skipped, one review round.",
+                     "Verify (not counted) at 111111111111: nothing open.",
+                     "Rounds used: 1 of 3. Ready.\nClean head: " + "1" * 40):
+            self.assertIn(want, r["review"])
+        # A risky change of the same size keeps the size check and the full rounds, and says why.
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False,
+                                size={"smallestLines": 1, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
+        self.assertIn("size check", out["calls"])
+        self.assertIn("Not small: 1 non-test lines, changes state.\nSize check: 1 lines", out["result"]["review"])
 
 
 if __name__ == "__main__":
