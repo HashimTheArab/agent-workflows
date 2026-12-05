@@ -49,8 +49,7 @@ async function agent(prompt, { label }) {
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
   if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
   if (label === 'size check') return S.size
-  if (label === 'risk check') return S.risk || { risky: true, reason: 'changes state' }
-  if (label === 'risk check after r1') return S.riskAfter || S.risk
+  if (/^risk check/.test(label)) return S.risk || { risky: true, reason: 'changes state' }
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
   if (/^bot threads/.test(label)) {
     const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
@@ -59,6 +58,7 @@ async function agent(prompt, { label }) {
   }
   if (fx) {
     if (fx.commit) head = String(++commits).repeat(40)
+    if (fx.grow) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow} >> a.go && git -c user.name=t -c user.email=t@t commit -qam grow`) // real non-test lines
     return { outcome: 'done', reason: '', dispositions: fx.dispositions }
   }
   if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
@@ -138,7 +138,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     risk_after: dict | None = None, **args) -> dict:
+                     **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -146,7 +146,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk, "riskAfter": risk_after,
+            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -490,21 +490,12 @@ class ConvergeBotsTest(unittest.TestCase):
     def test_small_change_that_grows_gets_round_two(self) -> None:
         p2 = {"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
-                                risk_after={"risky": True, "reason": "over 50"}, deep={"1": [p2]},
-                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+                                deep={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 50, "dispositions": [disp("D1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertNotIn("risk check after r1", out["calls"])
         self.assertIn("deep review r2", out["calls"])
-        self.assertIn("No longer small after round 1 fixes: 1 non-test lines, over 50.", out["result"]["review"])
+        self.assertIn("No longer small after round 1 fixes: 51 non-test lines, over 50.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
-
-    def test_small_change_commit_with_no_fix_is_handed_back(self) -> None:
-        p2 = {"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}
-        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
-                                deep={"1": [p2]}, fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "rejected")]}})
-        r = out["result"]
-        self.assertFalse(r["ready"], r)
-        self.assertIn("fixer r1 moved HEAD to " + "1" * 40 + " without a fix to check", r["handBack"])
-        self.assertIn("Clean head: none yet", r["review"])
 
 
 if __name__ == "__main__":

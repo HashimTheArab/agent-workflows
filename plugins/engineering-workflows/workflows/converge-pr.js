@@ -305,8 +305,6 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     if (last) {
       // The closure check above verifies the last fixes and judges every other open finding at the gated commit; round 3, or uncounted for a small change.
       const counted = r === MAX_ROUNDS - 1
-      // Only claimed fixes are checked, so a small change's commit with none was never reviewed.
-      if (!counted && gatedHead !== head && !open.some((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))) return result({ handBack: `fixer r${r} moved HEAD to ${gatedHead} without a fix to check` })
       if (counted) roundsUsed = MAX_ROUNDS
       reviewedHead = gatedHead
       history.push(`${counted ? 'Round 3 (verify only)' : 'Verify (not counted)'} at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
