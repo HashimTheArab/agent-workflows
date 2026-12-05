@@ -60,7 +60,7 @@ async function agent(prompt, { label }) {
     if (fx.commit) head = String(++commits).repeat(40)
     return { outcome: 'done', reason: '', dispositions: fx.dispositions }
   }
-  if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
+  if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: !(S.keep || []).includes(id), reason: 'ok' })) }
   if (/^arbiter/.test(label)) return { verdict: 'rejection-valid', reason: 'ok' }
   throw new Error(`unexpected agent ${label}`)
 }
@@ -72,6 +72,7 @@ run(S.args, agent, parallel, () => {}, () => {})
 
 # Query n serves $FAKE/q<n>.json when present (an empty one fails), else the pass's threads.json; later pages only when paginated.
 # Body read n fails when $FAKE/view.fail holds n; an edit fails when $FAKE/edit.fail exists.
+# The default branch is $FAKE/default when present, else the checked-out branch.
 GH = """#!/bin/sh
 case "$1 $2" in
   "pr view") case "$*" in
@@ -79,6 +80,7 @@ case "$1 $2" in
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
   "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md" ;;
+  "repo view") cat "$FAKE/default" 2>/dev/null || git symbolic-ref --short HEAD ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
@@ -137,7 +139,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     head: str | None = None, **args) -> dict:
+                     head: str | None = None, keep: list | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -145,7 +147,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk, "head": head,
+            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk, "head": head, "keep": keep or [],
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -467,6 +469,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
         r = out["result"]
         self.assertTrue(r["ready"], r)
+        self.assertIn("heavy runtime dependency, copies or re-derives data", out["prompts"]["risk check"])
         self.assertNotIn("size check", out["calls"])
         self.assertNotIn("deep review r2", out["calls"])
         self.assertIn("closure r1", out["calls"])
@@ -480,8 +483,10 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("size check", out["calls"])
         self.assertIn("Not small: 1 non-test lines, changes state", out["result"]["history"][0])
 
-    def resume_repo(self, conflict: bool = False, edit: bool = True) -> tuple[str, str]:
-        """Clean head C on a branch, the base moved on and merged in, then an optional edit. Returns (clean, head)."""
+    def resume_repo(self, conflict: str = "", edit: bool = True) -> tuple[str, str]:
+        """Clean head C on a branch, the base moved on and merged in, then an optional edit. Returns (clean, head).
+
+        conflict "edit": both sides edit a.go; "delete": the base deletes it and the merge keeps the PR's copy."""
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         git = lambda *a, ok=False: subprocess.run(["git", "-C", str(self.wt), *a], check=not ok, env=env,
@@ -490,20 +495,26 @@ class ConvergeBotsTest(unittest.TestCase):
         git("add", "-A")
         git("commit", "-q", "-m", "base")
         git("branch", "basebr")
+        git("branch", "trunk")
         (self.wt / "a.go").write_text("pr\n" if conflict else "a\n")
         (self.wt / "c.go").write_text("c\n")
         git("add", "-A")
         git("commit", "-q", "-m", "clean")
         clean = git("rev-parse", "HEAD")
         git("checkout", "-q", "basebr")
-        (self.wt / ("a.go" if conflict else "x.go")).write_text("upstream\n")
+        if conflict == "delete":
+            git("rm", "-q", "a.go")
+        else:
+            (self.wt / ("a.go" if conflict else "x.go")).write_text("upstream\n")
         git("add", "-A")
         git("commit", "-q", "-m", "upstream")
         git("checkout", "-q", "-")
-        git("merge", "-q", "--no-edit", "basebr", ok=conflict)
+        git("merge", "-q", "--no-edit", "basebr", ok=bool(conflict))
         if conflict:
-            (self.wt / "a.go").write_text("resolved\n")
-            git("commit", "-q", "-am", "merge")
+            if conflict == "edit":
+                (self.wt / "a.go").write_text("resolved\n")
+            git("add", "a.go")
+            git("commit", "-q", "--no-edit")
         if edit:
             (self.wt / "f.go").write_text("f\n")
             git("add", "-A")
@@ -526,12 +537,59 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(r["ready"], r)
         self.assertEqual(self.delta_files(out, 4), ["f.go"])
         self.assertIn("Rounds used: 3 of 3. Ready.\nClean head: " + head, (self.fake / "body.md").read_text())
-        # A merge that resolved conflicts is reviewed: the resolution is the change.
-        self.setUp()
-        clean, head = self.resume_repo(conflict=True, edit=False)
+        # A merge that resolved conflicts gets the whole head reviewed, even one that kept a file the base deleted.
+        for conflict in ("edit", "delete"):
+            self.setUp()
+            clean, head = self.resume_repo(conflict=conflict, edit=False)
+            out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(3, clean))
+            self.assertTrue(out["result"]["ready"], out["result"])
+            self.assertIn("codex review --base basebr", out["prompts"]["codex review r4"])
+
+    def test_rerun_reviews_merged_commits_that_are_not_on_the_default_branch(self) -> None:
+        clean, head = self.resume_repo(edit=False)
+        (self.fake / "default").write_text("trunk\n")
         out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(3, clean))
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertEqual(self.delta_files(out, 4), ["a.go"])
+        self.assertEqual(self.delta_files(out, 4), ["x.go"])
+
+    def test_rerun_hands_back_when_head_moves_after_the_delta(self) -> None:
+        clean, head = self.resume_repo(edit=False)
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(3, clean), moves=["changes since clean head"])
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("HEAD moved to " + "f" * 40, out["result"]["handBack"])
+        self.assertIn("Clean head: " + clean, (self.fake / "body.md").read_text())
+
+    def test_rerun_with_an_unreachable_clean_head_reviews_the_whole_head(self) -> None:
+        clean, head = self.resume_repo()
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(1, "e" * 40))
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("codex review --base basebr", out["prompts"]["codex review r2"])
+
+    def test_rerun_carries_findings_an_earlier_run_left_open(self) -> None:
+        clean, head = self.resume_repo()
+        body = ("<!-- converge-pr:review:start -->\nRounds used: 2 of 3. Handed back: fixer r2 blocked\nClean head: none yet\n\n"
+                "**Remaining, not fixed here:**\n- D2.1 P1 a.go:3: bug: with a colon\n- D1.2 P2 a.go: tidy\n\n"
+                "**Not counted (follow-ups, nits, rejections):**\n- D1.3 P3 a.go: nit\n<!-- converge-pr:review:end -->\n")
+        out = self.run_workflow([[]], base="basebr", head=head, body=body, keep=["R1"])
+        r = out["result"]
+        self.assertFalse(r["ready"], r)
+        self.assertEqual([(f["id"], f["line"], f["title"]) for f in r["open"]], [("R1", 3, "bug: with a colon")])
+        self.assertIn("- R1 P1 a.go:3: bug: with a colon\n", (self.fake / "body.md").read_text())
+        # It closes only when the closure check finds evidence at the gated head.
+        out = self.run_workflow([[]], base="basebr", head=head, body=body)
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertTrue(any(h.startswith("R1 closed at HEAD") for h in out["result"]["history"]))
+
+    def test_rerun_round_three_reviews_without_fixing(self) -> None:
+        clean, head = self.resume_repo()
+        bug = [{"severity": "P1", "file": "f.go", "title": "bug", "scenario": "s"}]
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(2, clean), deep={"3": bug},
+                                fixers={"fixer r3": {"commit": True, "dispositions": [disp("D3.1", "fixed", test="t")]}})
+        r = out["result"]
+        self.assertFalse(r["ready"], r)
+        self.assertNotIn("fixer r3", out["calls"])
+        self.assertEqual((r["roundsUsed"], [f["id"] for f in r["open"]]), (3, ["D3.1"]))
+        self.assertIn("Round 3 (verify only) at", r["review"])
 
     def test_rerun_after_a_plain_merge_needs_no_review(self) -> None:
         clean, head = self.resume_repo(edit=False)
