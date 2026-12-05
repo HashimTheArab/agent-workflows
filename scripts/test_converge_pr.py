@@ -497,12 +497,33 @@ class ConvergeBotsTest(unittest.TestCase):
         git("branch", "-f", "base", "HEAD~2")  # weeks behind origin
         git("tag", "origin/base")  # shadows refs/remotes/origin/base
         git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")  # single-branch clone
-        out = self.run_workflow([[]], base="base", skipSizeCheck=False, risk={"risky": False, "reason": "none"})
+        # Every fetch is followed by another one rewriting FETCH_HEAD; with net.fail, network calls after the first fail.
+        wrap = self.tmp / "gitbin"
+        wrap.mkdir()
+        (wrap / "git").write_text(f"""#!/bin/bash
+for a; do case "$a" in fetch|ls-remote)
+  n=$(( $(cat "$FAKE/net" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/net"
+  [ ! -f "$FAKE/net.fail" ] || [ $n = 1 ] || exit 128
+  {shutil.which("git")} "$@"; s=$?; echo {git("rev-parse", "HEAD~2")} > {self.wt}/.git/FETCH_HEAD; exit $s;; esac; done
+exec {shutil.which("git")} "$@"
+""")
+        (wrap / "git").chmod(0o755)
+        path = f"{wrap}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+        out = self.run_workflow([[]], base="base", skipSizeCheck=False, risk={"risky": False, "reason": "none"}, path=path)
         self.assertIn("Small change: 1 non-test lines", out["result"]["review"])
         self.assertIn(f"--base {sha} ", out["prompts"]["codex review r1"])
         git("update-ref", "refs/remotes/origin/gone", "HEAD")  # cached after its deletion on origin
-        out = self.run_workflow([[]], base="gone", body="Intro\n")
-        self.assertIn("base gone is not a branch on origin", out["result"]["handBack"])
+        subprocess.run(["git", "-C", str(up), "tag", "refs/heads/tagged", sha], check=True)  # a tag, not a branch
+        for base in ("gone", "tagged", "main:refs/heads/topic"):
+            out = self.run_workflow([[]], base=base, body="Intro\n", path=path)
+            self.assertIn(f"base {base} is not a branch on origin", out["result"]["handBack"])
+            self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
+        self.assertEqual(git("branch", "--list", "topic"), "")
+        git("tag", "v1", sha)
+        (self.fake / "net").unlink()
+        (self.fake / "net.fail").touch()
+        out = self.run_workflow([[]], base="v1", body="Intro\n", path=path)
+        self.assertIn("failed: fetch base failed", out["result"]["handBack"])
         self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
 
     def test_small_change_fixer_commit_with_no_fix_gets_round_two(self) -> None:
