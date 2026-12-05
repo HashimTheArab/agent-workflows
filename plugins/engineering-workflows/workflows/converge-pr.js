@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round while its fixed head still qualifies. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -17,7 +17,7 @@ const WTQ = q(WT)
 if (!WT || !BASE || !PR || !GATE || !DONE || !BUDGET?.lines) throw new Error('args.wt, base, pr, gate, done and budget.lines are required')
 // Only the owner's quoted words settle a decision; builder notes stay open to challenge.
 const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them like any other claim, and treat one as the owner's decision only where it quotes the owner): ${A.notes}` : ''
-const MAX_ROUNDS = 3
+const MAX_ROUNDS = 3, SMALL_LINES = 50
 // The round count belongs to the PR. Rounds never resume: a PR that already used any goes back to the owner.
 const USED = A.roundsUsed || 0
 const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
@@ -128,10 +128,20 @@ if (prior > 0) return usedUp(prior) // the earlier run's section stays as writte
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${NOTES}`
 
+  // ---- Small and low-risk: no size check and one review round; the PR body records why.
+  const smallCheck = async (when, phase) => {
+    const lines = await nonTestLines(`count lines${when}`, phase)
+    const risk = lines <= SMALL_LINES ? must(await opus(`You judge one diff in fresh context, read-only: never edit, commit or push. The change is \`git -C ${WTQ} diff ${BASE}...HEAD\`.
+risky=true if it changes state, concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a dependency, copies or re-derives data another component already serves, or if you are unsure; reason: which, in a few words. Otherwise risky=false and reason "none". No other findings.`, `risk check${when}`, obj({ risky: bool, reason: str }), phase), 'risk check') : { risky: true, reason: `over ${SMALL_LINES}` }
+    return { lines, ...risk }
+  }
+  phase('Size check')
+  const { lines: before, ...risk } = await smallCheck('', 'Size check')
+  const small = !risk.risky
+  history.push(small ? `Small change: ${before} non-test lines, low risk (${risk.reason}); size check skipped, one review round` : `Not small: ${before} non-test lines, ${risk.reason}`)
+
   // ---- Size check: blind to the design and the author's case. Runs once, before round 1.
-  if (!A.skipSizeCheck) {
-    phase('Size check')
-    const before = await nonTestLines('count lines', 'Size check')
+  if (!A.skipSizeCheck && !small) {
     const est = must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}\nBudget: ${JSON.stringify(BUDGET)}
 The change is \`git -C ${WTQ} diff ${BASE}...HEAD\` (${before} non-test lines). If the simplify-diff skill (engineering-workflows) is available, apply it.
@@ -154,7 +164,7 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
     }
     // Over budget with no smaller correct version means the budget was low, not that the owner must decide.
     if (lines > BUDGET.lines) history.push(`Over budget before review: ${lines} lines against ${BUDGET.lines} (smallest correct about ${est.smallestLines})`)
-  } else history.push('Size check: skipped')
+  } else if (!small) history.push('Size check: skipped')
 
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
   phase('Review')
@@ -285,15 +295,20 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     await gate(`gate r${r}`, 'Review')
 
     const reopened = triage(open, by)
-    const last = r === MAX_ROUNDS - 1
+    // A small change keeps its one round only while the fixed head still qualifies; otherwise round 2 reviews the fixes.
+    const still = small && r === 1 && (gatedHead === head ? { lines: before, ...risk } : await smallCheck(' after r1', 'Review'))
+    if (still?.risky) history.push(`No longer small after round 1 fixes: ${still.lines} non-test lines, ${still.reason}`)
+    const last = r === MAX_ROUNDS - 1 || (still && !still.risky)
     carried = [...open, ...reopened] // what a failed check below hands back
     carried = [...(await verify(r, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
     if (last) {
-      // The closure check above is round 3: it verifies the round-2 fixes, judges every other open finding at the gated commit, and starts no fix cycle.
-      roundsUsed = MAX_ROUNDS
+      // The closure check above verifies the last fixes and judges every other open finding at the gated commit; round 3, or uncounted for a small change.
+      const counted = r === MAX_ROUNDS - 1
+      if (counted) roundsUsed = MAX_ROUNDS
       reviewedHead = gatedHead
-      history.push(`Round 3 (verify only) at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
+      history.push(`${counted ? 'Round 3 (verify only)' : 'Verify (not counted)'} at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
+      break
     }
   }
 
