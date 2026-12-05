@@ -21,7 +21,7 @@ const [wf, scenFile] = process.argv.slice(2)
 const S = JSON.parse(fs.readFileSync(scenFile, 'utf8'))
 const src = fs.readFileSync(wf, 'utf8').replace(/^export const meta/m, 'const meta')
 const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase', 'log', src)
-let head = 'a'.repeat(40), commits = 0
+let head = S.head || 'a'.repeat(40), commits = 0
 const calls = [], prompts = {}
 const shell = (cmd) => {
   const r = spawnSync('/bin/bash', ['-c', cmd], { encoding: 'utf8', env: { ...process.env, PATH: S.path } })
@@ -33,7 +33,7 @@ async function agent(prompt, { label }) {
   if ((S.moves || []).includes(label)) head = 'f'.repeat(40) // HEAD advances under this step
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
-  if (/^(fetch base|bot wait|read bot threads|reply to bot threads|write PR body|count (lines|after rewrite)$)/.test(label)) {
+  if (/^(fetch base|changes since clean head|bot wait|read bot threads|reply to bot threads|write PR body|count (lines|after rewrite)$)/.test(label)) {
     const m = label.match(/^bot wait (\d+)/)
     const commit = (oid, nodes) => ({ commit: { oid, statusCheckRollup: { contexts: { nodes } } } })
     if (m) fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head,
@@ -49,6 +49,7 @@ async function agent(prompt, { label }) {
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
   if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
   if (label === 'size check') return S.size
+  if (label === 'risk check') return S.risk || { risky: true, reason: 'changes state' }
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
   if (/^bot threads/.test(label)) {
     const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
@@ -135,15 +136,16 @@ class ConvergeBotsTest(unittest.TestCase):
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
-                     nulls: list | None = None, moves: list | None = None, body: str = "", **args) -> dict:
+                     nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
+                     head: str | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
-            "args": {"wt": str(self.wt), "base": "origin/HEAD", "pr": "1", "gate": "true", "done": "x",
+            "args": {"wt": str(self.wt), "base": "HEAD", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [],
+            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk, "head": head,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -329,12 +331,13 @@ class ConvergeBotsTest(unittest.TestCase):
                          "Rounds used: 3 of 3. Ready.\nClean head: " + "2" * 40, "- D1.1 P1 a.go:3: bug (test: t)",
                          "- D1.3 P3 a.go: nit", "- D1.2 P2 a.go: b: rejected D1.2"):
                 self.assertIn(want, text)
-        # A count pasted after the section, and a body GitHub saved with CRLF, do not override the section's.
-        text = (text + "Rounds used: 0 of 3\n").replace("\n", "\r\n")
-        out = self.run_workflow([[]], body=text)
-        self.assertEqual(body.read_bytes(), text.encode())
-        self.assertIn("already used 3", out["result"]["handBack"])
-        self.assertFalse(any(c.startswith(("codex review", "deep review", "write PR body")) for c in out["calls"]))
+        # A count pasted after the section, and a body GitHub saved with CRLF, do not lower the section's on a rerun.
+        head = subprocess.run(["git", "-C", str(self.wt), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        text = (text.replace("2" * 40, head) + "Rounds used: 0 of 3\n").replace("\n", "\r\n")
+        out = self.run_workflow([[]], body=text, head=head)
+        self.assertEqual(out["result"]["roundsUsed"], 3, out["result"])
+        self.assertIn("Rounds used: 3 of 3. Ready.\nClean head: " + head, body.read_text())
+        self.assertFalse(any(c.startswith(("codex review", "deep review")) for c in out["calls"]))
         # A legacy count outside a marked section that holds none still stops the run.
         out = self.run_workflow([[]], body="Rounds used: 3 of 3\n\n<!-- converge-pr:review:start -->\npending\n<!-- converge-pr:review:end -->\n")
         self.assertIn("already used 3", out["result"].get("handBack", ""))
@@ -446,7 +449,7 @@ class ConvergeBotsTest(unittest.TestCase):
     def test_renamed_tests_and_moved_code_are_not_counted(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False,
                                 size={"smallestLines": 100, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
-        self.assertIn("Size check: 1 lines", out["result"]["history"][0])
+        self.assertIn("Size check: 1 lines", out["result"]["history"][1])
 
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
@@ -456,6 +459,103 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0})
         self.assertIn("belongs elsewhere", out["result"]["handBack"])
 
+
+    def test_small_low_risk_change_gets_one_round(self) -> None:
+        base = self.size_repo()
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        r = out["result"]
+        self.assertTrue(r["ready"], r)
+        self.assertNotIn("size check", out["calls"])
+        self.assertNotIn("deep review r2", out["calls"])
+        self.assertIn("closure r1", out["calls"])
+        for want in ("Small change: 1 non-test lines, low risk (none); size check skipped, one review round.",
+                     "Verify (not counted) at 111111111111: nothing open.",
+                     "Rounds used: 1 of 3. Ready.\nClean head: " + "1" * 40):
+            self.assertIn(want, r["review"])
+        # A risky change of the same size keeps the size check and the full rounds.
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False,
+                                size={"smallestLines": 1, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
+        self.assertIn("size check", out["calls"])
+        self.assertIn("Not small: 1 non-test lines, changes state", out["result"]["history"][0])
+
+    def resume_repo(self, conflict: bool = False, edit: bool = True) -> tuple[str, str]:
+        """Clean head C on a branch, the base moved on and merged in, then an optional edit. Returns (clean, head)."""
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        git = lambda *a, ok=False: subprocess.run(["git", "-C", str(self.wt), *a], check=not ok, env=env,
+                                                  capture_output=True, text=True).stdout.strip()
+        (self.wt / "a.go").write_text("a\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        git("branch", "basebr")
+        (self.wt / "a.go").write_text("pr\n" if conflict else "a\n")
+        (self.wt / "c.go").write_text("c\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "clean")
+        clean = git("rev-parse", "HEAD")
+        git("checkout", "-q", "basebr")
+        (self.wt / ("a.go" if conflict else "x.go")).write_text("upstream\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "upstream")
+        git("checkout", "-q", "-")
+        git("merge", "-q", "--no-edit", "basebr", ok=conflict)
+        if conflict:
+            (self.wt / "a.go").write_text("resolved\n")
+            git("commit", "-q", "-am", "merge")
+        if edit:
+            (self.wt / "f.go").write_text("f\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "after review")
+        return clean, git("rev-parse", "HEAD")
+
+    def saved(self, used: int, clean: str) -> str:
+        return ("Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+                f"Rounds used: {used} of 3. Ready.\nClean head: {clean}\n<!-- converge-pr:review:end -->\n")
+
+    def delta_files(self, out: dict, r: int) -> str:
+        sha = out["prompts"][f"codex review r{r}"].split("--commit ")[1].split()[0]
+        return subprocess.run(["git", "-C", str(self.wt), "show", "--format=", "--name-only", sha],
+                              check=True, capture_output=True, text=True).stdout.split()
+
+    def test_rerun_reviews_only_what_changed_since_the_clean_head(self) -> None:
+        clean, head = self.resume_repo()
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(3, clean))
+        r = out["result"]
+        self.assertTrue(r["ready"], r)
+        self.assertEqual(self.delta_files(out, 4), ["f.go"])
+        self.assertIn("Rounds used: 3 of 3. Ready.\nClean head: " + head, (self.fake / "body.md").read_text())
+        # A merge that resolved conflicts is reviewed: the resolution is the change.
+        self.setUp()
+        clean, head = self.resume_repo(conflict=True, edit=False)
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(3, clean))
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(self.delta_files(out, 4), ["a.go"])
+
+    def test_rerun_after_a_plain_merge_needs_no_review(self) -> None:
+        clean, head = self.resume_repo(edit=False)
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(3, clean))
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertFalse(any(c.startswith(("codex review", "deep review")) for c in out["calls"]))
+        self.assertIn("Rounds used: 3 of 3. Ready.\nClean head: " + head, (self.fake / "body.md").read_text())
+
+    def test_rerun_finding_is_fixed_only_while_rounds_remain(self) -> None:
+        clean, head = self.resume_repo()
+        bug = [{"severity": "P1", "file": "f.go", "title": "bug", "scenario": "s"}]
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(1, clean), deep={"2": bug},
+                                fixers={"fixer r2": {"commit": True, "dispositions": [disp("D2.1", "fixed", test="t")]}})
+        r = out["result"]
+        self.assertTrue(r["ready"], r)
+        self.assertEqual(r["roundsUsed"], 3)
+        self.assertEqual(self.delta_files(out, 2), ["f.go"])
+        out = self.run_workflow([[]], base="basebr", head=head, body=self.saved(3, clean), deep={"4": bug})
+        r = out["result"]
+        self.assertFalse(r["ready"])
+        self.assertEqual(r["roundsUsed"], 3)
+        self.assertNotIn("fixer r4", out["calls"])
+        self.assertEqual([f["id"] for f in r["open"]], ["D4.1"])
+        self.assertIn("Rounds used: 3 of 3. Handed back", (self.fake / "body.md").read_text())
 
 if __name__ == "__main__":
     unittest.main()
