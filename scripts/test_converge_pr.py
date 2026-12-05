@@ -492,10 +492,15 @@ class ConvergeBotsTest(unittest.TestCase):
         up = self.tmp / "up"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
         subprocess.run(["git", "-C", str(self.wt), "remote", "set-url", "origin", str(up)], check=True)
-        subprocess.run(["git", "-C", str(self.wt), "branch", "-f", "base", "HEAD~2"], check=True)  # weeks behind origin
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
+        sha = git("rev-parse", "base")
+        git("branch", "-f", "base", "HEAD~2")  # weeks behind origin
+        git("tag", "origin/base")  # shadows refs/remotes/origin/base
+        git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")  # single-branch clone
         out = self.run_workflow([[]], base="base", skipSizeCheck=False, risk={"risky": False, "reason": "none"})
         self.assertIn("Small change: 1 non-test lines", out["result"]["review"])
-        self.assertIn("--base origin/base ", out["prompts"]["codex review r1"])
+        self.assertIn(f"--base {sha} ", out["prompts"]["codex review r1"])
+        git("update-ref", "refs/remotes/origin/gone", "HEAD")  # cached after its deletion on origin
         out = self.run_workflow([[]], base="gone", body="Intro\n")
         self.assertIn("base gone is not a branch on origin", out["result"]["handBack"])
         self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))

@@ -116,11 +116,12 @@ const result = async (extra) => {
 }
 if (USED > 0) return usedUp(USED)
 
-// Fetch once so the size check and both reviewers compare against the same base: a branch name means origin's copy, never a stale local one.
+// Fetch once so the size check and both reviewers compare against the same base: a branch name means the commit origin serves for it now,
+// passed as a SHA so no local branch or tag of the same name can shadow it.
 // The bot phase needs jq; a missing one must fail before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count.
-const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && cd ${WTQ} && B=${q(BASE_ARG)} && if git rev-parse -q --verify "refs/remotes/origin/$B" > /dev/null; then echo "BASE=origin/$B"; elif git show-ref -q --verify "refs/heads/$B" || ! git rev-parse -q --verify "$B^{commit}" > /dev/null; then echo "base $B is not a branch on origin"; exit 1; else echo "BASE=$B"; fi && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && cd ${WTQ} && B=${q(BASE_ARG)} && if git fetch -q origin "refs/heads/$B" && h="$(git rev-parse -q --verify FETCH_HEAD)"; then echo "BASE=$h"; elif git show-ref -q --verify "refs/heads/$B" || ! git rev-parse -q --verify "$B^{commit}" > /dev/null; then echo "base $B is not a branch on origin"; exit 1; else echo "BASE=$B"; fi && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const BASE = fetched.output.match(/^BASE=(\S+)\s*$/m)?.[1]
 if (fetched.exitCode !== 0 || !BASE) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
