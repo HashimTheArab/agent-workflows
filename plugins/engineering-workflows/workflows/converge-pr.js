@@ -74,15 +74,14 @@ async function pushedHead(label, phase) {
   return c.output.trim().split('\n').pop()
 }
 const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
-// git marks moved blocks of at least 20 alphanumeric characters, so a lone "}" or "return nil" is not a move; awk counts
-// lines by the colour git gives them (31 deleted, 32 added, 33 moved out, 34 moved in) and pairs moved lines one to one.
-const MOVED_DIFF = '-c color.diff.old=red -c color.diff.new=green -c color.diff.oldMoved=yellow -c color.diff.newMoved=blue -c color.diff.meta=normal diff --no-renames --no-ext-diff --color=always --color-moved=blocks --color-moved-ws=no --ws-error-highlight=none -U0'
-const MOVED = String.raw`/^\033\[3[1-4]m[-+]/ { c[substr($0, 4, 1)]++ } END { m = c[3] < c[4] ? c[3] : c[4]; print c[2] + c[4] - m, c[1] + c[3] - m, m + 0 }`
+// Pairs each added line with a deleted one of exactly the same text, anywhere in the diff, and prints added, deleted and moved.
+// A "\ No newline" marker is part of its line's text, so an end-of-file newline edit is not a move.
+const MOVED = String.raw`function f() { if (p == "") return; k = substr(p, 2); s = (substr(p, 1, 1) == "+") ? 1 : -1; if (n[k] * s < 0) m++; n[k] += s; if (s > 0) a++; else d++; p = "" } /^diff --git / { f(); h = 1; next } /^@@/ { f(); h = 0; next } h { next } /^\\/ { p = p "\n\\"; next } /^[-+]/ { f(); p = $0 } END { f(); print a - m, d - m, m + 0 }`
 // An agent only names the excluded paths (both sides of a rename); git and awk do the count, so a renamed or moved line is not added code.
 const nonTestLines = async (label, phase) => {
   const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
   const paths = `${BASE}...HEAD -- . ${skip.map((p) => q(`:(exclude,literal)${p}`)).join(' ')}`
-  const run = await sh(label, `set -o pipefail; cd ${WTQ} && c="$(git -c core.quotePath=false ${MOVED_DIFF} ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "$c $n"`, phase)
+  const run = await sh(label, `set -o pipefail; cd ${WTQ} && c="$(git -c core.quotePath=false diff --no-renames --no-color --no-ext-diff -U0 ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "$c $n"`, phase)
   const [added, deleted, moved, files] = run.output.trim().split('\n').pop().split(' ').map(Number)
   if (run.exitCode !== 0 || ![added, deleted, moved, files].every(Number.isFinite)) throw new Error(`${label} failed\n${run.output.slice(-800)}`)
   return { lines: added + deleted, added, deleted, moved, files }
@@ -218,7 +217,7 @@ Check the code yourself. Default "finding-stands"; return "rejection-valid" only
 ${intro}
 ${JSON.stringify(open, null, 1)}
 For each id, verify it against the code yourself, then pick one action:
-- fixed: real; fix it in scope with a test that fails on the old code (revert the fix, see the test fail, restore it). A P2 fix may only change, narrow or delete code.
+- fixed: real; fix it in scope with a test that fails on the old code (revert the fix, see the test fail, restore it); a "Needless complexity" fix keeps behavior, so name the existing tests that cover what it keeps instead. A P2 fix may only change, narrow or delete code.
 - follow-up: a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for P0/P1.
 - reverted: the finding is caused by one of this run's earlier fixes (${fixed.map((f) => f.id).join(', ') || 'none yet'}; a reviewer may have set causedBy). Set causedBy to that fix's id and revert it instead of patching it.
 - rejected: not real; give concrete evidence.
@@ -264,7 +263,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       () => claims.length || stale.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
 Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...${gatedHead}\`.
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
-For each id decide from the code at ${gatedHead} whether the finding is resolved. A "Needless complexity" finding keeps behavior: for it, "fixed" means that complexity is gone, nothing its scenario says to keep was dropped, and its named tests pass at ${gatedHead}; no old-code failure is expected. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
+For each id decide from the code at ${gatedHead} whether the finding is resolved. A "Needless complexity" finding keeps behavior: for it, "fixed" means that complexity is gone, nothing its scenario says to keep was dropped, and its named tests pass at ${gatedHead}; no old-code failure is expected. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For any other "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
 For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),

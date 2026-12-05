@@ -460,18 +460,21 @@ class ConvergeBotsTest(unittest.TestCase):
         self.git("commit", "-q", "-am", "eol")
         out = self.run_workflow([[]], base="base", skipSizeCheck=False, size=SIZE)
         self.assertIn("Not small: 3 non-test lines (2 added, 1 deleted, 50 moved; 3 files)", out["result"]["review"])
-        # Boilerplate shared by two unrelated functions ("}", "return nil") is not a move.
-        fn = lambda name, cond: f"\nfunc {name}() error {{\n\tif {cond} {{\n\t\treturn nil\n\t}}\n\treturn err\n}}\n"
-        (self.wt / "f.go").write_text("package f\n" + fn("A", "x"))
-        (self.wt / "g.go").write_text("package g\n")
+        # Moves pair one to one by exact text: 27 copies of A and one B becoming one A and 27 Bs is 52 edits,
+        # and an exact rename of a short file is a move.
+        A, B = "aaaaaaaaaaaaaaaaaaaaaaaaaa line A\n", "bbbbbbbbbbbbbbbbbbbbbbbbbb line B\n"
+        (self.wt / "x.go").write_text(A * 27 + B)
+        (self.wt / "p.go").write_text("package p\n")
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", "fn")
+        self.git("commit", "-q", "-m", "dup")
         self.git("branch", "base2")
-        (self.wt / "f.go").write_text("package f\n")
-        (self.wt / "g.go").write_text("package g\n" + fn("B", "y"))
-        self.git("commit", "-q", "-am", "swap")
+        self.git("rm", "-q", "x.go")
+        (self.wt / "y.go").write_text(A + B * 27)
+        self.git("mv", "p.go", "q.go")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "swap")
         out = self.run_workflow([[]], base="base2", skipSizeCheck=False, size=SIZE)
-        self.assertIn("Not small: 14 non-test lines (7 added, 7 deleted, 0 moved; 2 files)", out["result"]["review"])
+        self.assertIn("Not small: 52 non-test lines (26 added, 26 deleted, 3 moved; 3 files)", out["result"]["review"])
 
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
@@ -531,6 +534,9 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("gives up nothing these done lines (buyers see the price) or the PR body's required items name", judged)
         self.assertIn("the existing tests pass", judged)
         self.assertIn("no old-code failure is expected", out["prompts"]["closure r1"])
+        # Neither prompt also demands an old-code failure for a cut.
+        self.assertIn("a \"Needless complexity\" fix keeps behavior, so name the existing tests", judged)
+        self.assertIn('For any other \"fixed\", run its named test on both versions', out["prompts"]["closure r1"])
         self.assertIn("- S1 P2 a.go: Needless complexity: drop x (test: go test ./...)", out["result"]["review"])
 
     def test_small_low_risk_change_gets_one_round(self) -> None:
