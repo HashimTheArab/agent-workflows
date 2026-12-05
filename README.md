@@ -5,8 +5,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 
 ## Skills
 
-- `delivery-loop`: cut a change to done lines and a size budget, build the smallest version, run a blind size check,
-  then at most three review rounds. Loads on ordinary coding tasks.
+- `delivery-loop`: cut a change to done lines and an optional size budget, build the smallest version, run a blind size
+  check, then at most three review rounds. Loads on ordinary coding tasks.
 - `simplify-diff`: find the smallest correct version of an overgrown diff; the method behind the size check.
 - `best-practice-research`: answer version-sensitive or external-standard questions from primary sources.
 - `design-product-identity`: design and ship a product logo or app-icon family.
@@ -16,9 +16,12 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 ## Workflows (Claude Code)
 
 - `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
-  and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. A change of at most 50
-  non-test lines judged low-risk skips the size check and gets one round, plus an uncounted verify, while its fixed head
-  still qualifies. On every ending after
+  and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. Before round 1 a blind
+  reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder rewrites once, and
+  a refused rewrite or a smaller cut goes to round 1 as a P2 finding. Size never hands back, only a much smaller home
+  elsewhere does; an optional budget is shown against the non-test lines added, deleted and moved, and the files
+  changed. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round, plus an
+  uncounted verify, while its fixed head still qualifies. On every ending after
   its start-up checks, hand-backs and failures included, it writes a Review section into the PR body (size check, each
   round's findings, what it fixed, what remains, what it did not count, bots, rounds used, and `Clean head:` with the
   ready head SHA or `none yet`) and returns it as `review`;
@@ -30,7 +33,7 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 
 ## Principles
 
-- Cut before code: at most five done lines and a size budget. Only the owner settles product decisions.
+- Cut before code: at most five done lines and an optional size budget. Only the owner settles product decisions.
 - A PR under review takes no new behavior; new decisions become new PRs.
 - Review is capped at three rounds. A P2 fix may only change, narrow or delete code.
 - Review bots are advisory. Repo rules add gates, device checks and rollout.

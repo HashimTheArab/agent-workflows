@@ -44,7 +44,7 @@ async function agent(prompt, { label }) {
     return r
   }
   if (label === 'head' || /pushed$/.test(label)) return { exitCode: 0, output: head }
-  if (/^gate/.test(label)) return { exitCode: 0, output: S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
+  if (/^gate/.test(label)) return { exitCode: 0, output: (S.failGates || []).includes(label) ? 'LOG=/dev/null\nEXIT=1' : S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
   if (/^codex review/.test(label)) return { exitCode: 0, output: 'EXIT=0\nFILE=/dev/null' }
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
   if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
@@ -59,7 +59,7 @@ async function agent(prompt, { label }) {
   if (fx) {
     if (fx.commit) head = String(++commits).repeat(40)
     if (fx.grow) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow} >> a.go && git -c user.name=t -c user.email=t@t commit -qam grow`) // real non-test lines
-    return { outcome: 'done', reason: '', dispositions: fx.dispositions }
+    return { outcome: fx.outcome || 'done', reason: fx.reason || '', dispositions: fx.dispositions || [] }
   }
   if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
   if (/^arbiter/.test(label)) return { verdict: 'rejection-valid', reason: 'ok' }
@@ -88,6 +88,7 @@ case "$1 $2" in
   esac ;;
 esac
 """
+SIZE = {"smallestLines": 100, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0, "cuts": []}
 CODERABBIT = {"__typename": "StatusContext", "context": "CodeRabbit", "state": "SUCCESS",
               "description": "Review completed", "creator": {"login": "coderabbitai"}}
 
@@ -138,15 +139,16 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     **args) -> dict:
+                     fail_gates: list | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
             "args": {"wt": str(self.wt), "base": "main", "pr": "1", "gate": "true", "done": "x",
-                     "budget": {"lines": 100}, "skipSizeCheck": True, **args},
+                     "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
+            "failGates": fail_gates or [],
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -435,29 +437,107 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.wt / "tests" / "x_test.go").write_text("".join(f"line {i}\n" for i in range(100)))
         (self.wt / "a.go").write_text("a\n")
         (self.wt / "s.go").write_text("".join(f"src {i}\n" for i in range(50)))
+        (self.wt / "e.go").write_text("last()")
         git("add", "-A")
         git("commit", "-q", "-m", "base")
         git("branch", "base")
         git("mv", "tests", "tests2")
         (self.wt / "c").mkdir()
         git("mv", "s.go", "c/s.go")
+        (self.wt / "c" / "s.go").write_text("".join(f"src {i}\n" for i in range(10, 50)))
         (self.wt / "tests2" / "x_test.go").write_text("changed\n" + "".join(f"line {i}\n" for i in range(1, 100)))
-        (self.wt / "a.go").write_text("a\nb\n" + "".join(f"x {i}\n" for i in range(extra)))
+        (self.wt / "a.go").write_text("a\nb\n" + "".join(f"src {i}\n" for i in range(10)) + "".join(f"x {i}\n" for i in range(extra)))
         git("commit", "-q", "-am", "head")
+        self.git = git
         return "base"
 
-    def test_renamed_tests_and_moved_code_are_not_counted(self) -> None:
-        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False,
-                                size={"smallestLines": 100, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
-        self.assertIn("Size check: 1 lines", out["result"]["history"][1])
+    def test_renamed_and_moved_lines_are_counted_as_moved(self) -> None:
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, size=SIZE)
+        self.assertEqual(out["result"]["history"][:2], ["Not small: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), changes state",
+                                                        "Size check: 1 lines, smallest 100"])
+        # A dropped "No newline at end of file" marker is an edit, not a move.
+        (self.wt / "e.go").write_text("last()\n")
+        self.git("commit", "-q", "-am", "eol")
+        out = self.run_workflow([[]], base="base", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 3 non-test lines (2 added, 1 deleted, 50 moved; 3 files)", out["result"]["review"])
+        # Moves pair one to one by exact text: 27 copies of A and one B becoming one A and 27 Bs is 52 edits,
+        # and an exact rename of a short file is a move.
+        A, B = "aaaaaaaaaaaaaaaaaaaaaaaaaa line A\n", "bbbbbbbbbbbbbbbbbbbbbbbbbb line B\n"
+        (self.wt / "x.go").write_text(A * 27 + B)
+        (self.wt / "p.go").write_text("package p\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "dup")
+        self.git("branch", "base2")
+        self.git("rm", "-q", "x.go")
+        (self.wt / "y.go").write_text(A + B * 27)
+        self.git("mv", "p.go", "q.go")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "swap")
+        out = self.run_workflow([[]], base="base2", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 52 non-test lines (26 added, 26 deleted, 3 moved; 3 files)", out["result"]["review"])
 
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
-        size = {"smallestLines": 100, "design": "", "elsewhere": True, "where": "the API", "elsewhereLines": 1}
+        size = {**SIZE, "elsewhere": True, "where": "the API", "elsewhereLines": 1}
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size)
         self.assertTrue(out["result"]["ready"], out["result"])
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0})
         self.assertIn("belongs elsewhere", out["result"]["handBack"])
+
+    def test_budget_is_optional_and_never_stops_the_run(self) -> None:
+        base = self.size_repo(extra=50)
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**SIZE, "smallestLines": 40})
+        self.assertTrue(out["result"]["ready"], out)
+        self.assertNotIn("Budget:", out["result"]["review"])
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**SIZE, "smallestLines": 40}, budget={"lines": 10, "files": 1})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("Budget: 10 lines, 1 files planned; 51 lines, 2 files at review; size check's estimate 40 lines.", out["result"]["review"])
+        self.assertNotIn("Over budget", out["result"]["review"])
+
+    def test_size_rewrite_runs_once_and_a_refusal_goes_to_round_one(self) -> None:
+        base = self.size_repo(extra=50)
+        size = {**SIZE, "smallestLines": 20, "design": "inline the helper",
+                "cuts": [{"file": "a.go", "title": "drop x", "scenario": "s"}]}
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size,
+                                fixers={"size rewrite": {"commit": True, "dispositions": [disp("size", "fixed")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertLess(out["calls"].index("size rewrite"), out["calls"].index("codex review r1"))
+        self.assertNotIn("fixer r1", out["calls"])  # the rewrite replaces the cuts
+        # A refusal that leaves HEAD alone skips the failing post-rewrite gate; anything short of one confirmed,
+        # committed rewrite sends the proposal and every separate cut to round 1.
+        r1 = {"dispositions": [disp("S1", "rejected"), disp("S2", "rejected")]}
+        for refusal, why in (({"dispositions": [disp("size", "rejected")]}, "rejected: rejected size"),
+                             ({"outcome": "blocked", "reason": "drops done line 2"}, "blocked: drops done line 2"),
+                             ({"dispositions": [disp("size", "fixed")]}, "fixed: fixed size"),
+                             ({"commit": True, "dispositions": []}, "no disposition"),
+                             ({"commit": True, "dispositions": [disp("other", "fixed")]}, "fixed: fixed other")):
+            out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size, fail_gates=["gate after size rewrite"] * (not refusal.get("commit")),
+                                    fixers={"size rewrite": refusal, "fixer r1": r1})
+            self.assertTrue(out["result"]["ready"], (why, out["result"]))
+            self.assertIn("fixer r1", out["calls"], why)
+            judged = out["prompts"]["fixer r1"]
+            self.assertIn('"id": "S1"', judged)
+            self.assertIn('"severity": "P2"', judged)
+            self.assertIn(f"inline the helper [rewrite refused: {why}]", judged)
+            self.assertIn('"title": "Needless complexity: drop x"', judged)
+
+    def test_smaller_cuts_reach_round_one_as_p2_findings(self) -> None:
+        size = {**SIZE, "smallestLines": 40, "cuts": [{"file": "a.go", "title": "drop x", "scenario": "done line 1 holds"}]}
+        out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size=size, done="buyers see the price",
+                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("S1", "fixed", test="go test ./..."), disp("D1.1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertNotIn("size rewrite", out["calls"])
+        judged = out["prompts"]["fixer r1"]
+        self.assertIn('"title": "Needless complexity: drop x"', judged)
+        # The judge checks the done lines and the PR body's required items, and proves a cut by the existing tests.
+        self.assertIn("gives up nothing these done lines (buyers see the price) or the PR body's required items name", judged)
+        self.assertIn("the existing tests pass", judged)
+        self.assertIn("no old-code failure is expected", out["prompts"]["closure r1"])
+        # Neither prompt also demands an old-code failure for a cut.
+        self.assertIn("a \"Needless complexity\" fix keeps behavior, so name the existing tests", judged)
+        self.assertIn('For any other \"fixed\", run its named test on both versions', out["prompts"]["closure r1"])
+        self.assertIn("- S1 P2 a.go: Needless complexity: drop x (test: go test ./...)", out["result"]["review"])
 
     def test_small_low_risk_change_gets_one_round(self) -> None:
         base = self.size_repo()
@@ -470,22 +550,22 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertNotIn("size check", out["calls"])
         self.assertNotIn("deep review r2", out["calls"])
         self.assertIn("closure r1", out["calls"])
-        for want in ("Small change: 1 non-test lines, low risk (none); size check skipped, one review round.",
+        for want in ("Small change: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), low risk (none); size check skipped, one review round.",
                      "Verify (not counted) at 111111111111: nothing open.",
                      "Rounds used: 1 of 3. Ready.\nClean head: " + "1" * 40):
             self.assertIn(want, r["review"])
         # A risky change of the same size keeps the size check and the full rounds, and says why.
         out = self.run_workflow([[]], base=base, skipSizeCheck=False,
-                                size={"smallestLines": 1, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
+                                size={**SIZE, "smallestLines": 1})
         self.assertIn("size check", out["calls"])
-        self.assertIn("Not small: 1 non-test lines, changes state.\nSize check: 1 lines", out["result"]["review"])
+        self.assertIn("Not small: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), changes state.\nSize check: 1 lines", out["result"]["review"])
 
     def test_over_50_lines_skips_the_risk_check(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
-                                size={"smallestLines": 51, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
+                                size={**SIZE, "smallestLines": 51})
         self.assertNotIn("risk check", out["calls"])
         self.assertIn("size check", out["calls"])
-        self.assertIn("Not small: 51 non-test lines, over 50.", out["result"]["review"])
+        self.assertIn("Not small: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50.", out["result"]["review"])
 
     def test_base_is_the_fetched_remote_branch(self) -> None:
         self.size_repo()
@@ -542,7 +622,7 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertNotIn("risk check after r1", out["calls"])
         self.assertIn("deep review r2", out["calls"])
-        self.assertIn("No longer small after round 1 fixes: 51 non-test lines, over 50.", out["result"]["review"])
+        self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
 
 

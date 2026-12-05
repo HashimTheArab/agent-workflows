@@ -15,11 +15,11 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 <!-- agents-block:start -->
 - Every code PR goes through the `converge-pr` workflow (the `delivery-loop` skill, engineering-workflows) before anyone calls it ready or merges it; a review by hand or a lone Codex pass is not it, and a brief to another agent names `converge-pr`. Claude cannot start it unasked and Codex cannot run it: with the PR open, end with "PR <url> is open; say `review` to run converge-pr", and the owner starts it from Claude Code. This repo's own rules add gates, device checks and rollout.
 - Only the owner's explicit words skip it ("hurry" does not), recorded in the PR body as "Loop skipped by owner:" followed by their words, quoted. A failed run is fixed and rerun, else handed back, never finished by hand. A taken-over or stacked PR, or a merge that resolved conflicts, needs a review of that head: converge-pr if no round was used, otherwise hand it back to the owner.
-- Before code: decide where the change belongs: the component that already owns the data it needs, in any repo. Then at most 5 done lines that state outcomes, never mechanisms, and a size budget (lines, files, new concepts). Only the owner's own words settle a product decision; decide the rest yourself and report it.
+- Before code: decide where the change belongs: the component that already owns the data it needs, in any repo. Then at most 5 done lines that state outcomes, never mechanisms, and optionally a size budget (lines, files, new concepts), never a gate. Only the owner's own words settle a product decision; decide the rest yourself and report it.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
 - Risky change, including one that re-derives data another component already serves or adds a heavy runtime dependency: two blind design sketches across the workspace; build the smaller one that meets the done lines.
 - A fix's test fails on the old code. The change deletes what it replaces.
-- Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: rewrite once. Still over budget: the budget was low; note it and go on.
+- Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: a fresh builder rewrites once; a refusal and smaller cuts go to round 1 as P2 findings. Only a much smaller home elsewhere hands back.
 - At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options. The agent session that wrote a step never judges it; a fresh agent judges it, and it may run the same model.
 - A finding needs a realistic trigger and a material effect. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Review bots are advisory and start no round. On the final head, wait a bounded time for them and settle each open thread; a silent bot does not block "ready".
@@ -42,15 +42,15 @@ public-contract change; the PR body says so) keeps the done lines inline, skips 
   A done line states the outcome a player, buyer or operator sees, never the mechanism: no file, script, library,
   route or repo names. A mechanism in a done line locks the design in before anyone has judged it.
 - A brief to another agent carries the done lines and where the change belongs, not a chosen mechanism.
-- Set a budget before code: added plus removed lines (leaving out tests, fixtures, snapshots, lockfiles and generated
-  files), files, and new concepts (types, state, locks, layers, options).
+- A budget is optional, set only before code: added plus removed lines (leaving out tests, fixtures, snapshots,
+  lockfiles, generated files and moved lines), files, and new concepts (types, state, locks, layers). Never a gate.
 - Only the owner's own words in the issue, a comment or an answered question settle a product decision. Agent notes,
   earlier run output and defaults you picked are placeholders; mark them so. Reviewers get them as context they may
   challenge, never as decisions.
 - Decide everything else yourself. When you would recommend one option, take it and list it with the reason in the
   PR body under "Decided without the owner", so the owner can reverse it later. Ask the owner only when the options
   give players or the owner different results, or for a merge, deploy or spend.
-- Put the done lines and budget in the issue and the PR body. Keep the plan inline unless a file is asked for.
+- Put the done lines and any budget in the issue and the PR body. Keep the plan inline unless a file is asked for.
 
 ## Design note (risky changes only)
 
@@ -78,9 +78,9 @@ public-contract change; the PR body says so) keeps the done lines inline, skips 
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
   `simplify-diff` method and estimates the smallest correct version in the same units as the budget, anywhere in the
   workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
-- At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, rewrite once. If the
-  change is still over budget after that, the budget was low: put the budget, the size and the estimate in the PR body
-  and go on to review.
+- At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, a fresh builder
+  rewrites once. A refused rewrite goes to the round-1 judge with the proposal; smaller cuts go there as P2 "needless
+  complexity" findings. Only placement elsewhere hands back. The PR body shows the budget against actual and estimate.
 
 ## Review
 
