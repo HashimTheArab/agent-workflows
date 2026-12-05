@@ -24,9 +24,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
   judged low-risk skips the size check and gets one round. Rounds count across runs: a rerun reviews only what changed
   since the clean head, leaving out plain merges of commits on both the base and the default branch (after a conflicted
   merge, the whole head). Fixes stop at round 2: a later rerun reviews without fixing, hands back a P0/P1 and lists the
-  rest. Findings an earlier run left open carry over and close only with evidence. With all rounds used and no
-  reachable clean head, or after a failed start-up (fetch, `jq`), it hands back with the body untouched, so a saved
-  count is never lowered. Before it reports ready, it waits up to 7 minutes for each review
+  rest. With all rounds used and no reachable clean head, or after a failed start-up (fetch, `jq`), it hands back
+  with the body untouched, so a saved count is never lowered. Before it reports ready, it waits up to 7 minutes for each review
   bot to report on the final head, and lists any that did not, with the reason; a silent bot does not block. It then fixes, rejects or lists each open bot thread, handing back a P0/P1 one; with `replyBots` it
   also replies and resolves it. Needs the `codex` CLI, `gh` and `jq`.
 

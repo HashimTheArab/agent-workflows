@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch; one round for a small low-risk change',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. A rerun continues the rounds the body or roundsUsed arg records (3 in all, fixes through round 2), carries the findings it left open, and reviews only what changed since the clean head; a PR with all 3 used and no clean head, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. A rerun continues the rounds the body or roundsUsed arg records (3 in all, fixes through round 2) and reviews only what changed since the clean head; a PR with all 3 used and no clean head, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
   phases: [
     { title: 'Size check', detail: 'a small low-risk change skips it; else a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head (on a rerun, the changes since the clean head), round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -116,18 +116,12 @@ const result = async (extra) => {
 }
 // Fetch once so the size check and both reviewers compare against the same base.
 // The bot phase needs jq; a missing one must fail before any round is used.
-// It also reads the rounds, clean head and open findings an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
-// A clean head no fetch can reach is dropped, so the head is reviewed whole. Counts print last: the step keeps only the output's tail.
+// It also reads the rounds and clean head an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
+// A clean head no fetch can reach is dropped, so the head is reviewed whole.
 // A failure here returns before the body is written, so it cannot overwrite a saved count.
-const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && o="$(sed -n '/^\\*\\*Remaining, not fixed here:\\*\\*$/,/^$/s/^- //p' <<<"$b")" && c="$(sed -n 's/^Clean head: \\([0-9a-f]\\{40\\}\\)$/\\1/p' <<<"$b" | tail -1)" && { [ -z "$c" ] || git -C ${WTQ} cat-file -e "$c^{commit}" 2> /dev/null || git -C ${WTQ} fetch -q origin "$c" 2> /dev/null || c=''; } && { [ -z "$o" ] || sed 's/^/OPEN=/' <<<"$o"; } && echo "OPENS=$(grep -c . <<<"$o")" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && echo "CLEAN=$c"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
-// Findings an earlier run handed back stay open until a fix or the code shows them closed; the body keeps only their titles.
-const prior = [...fetched.output.matchAll(/^OPEN=(\S+) (P[0-3]) (.+?)(?::(\d+))?: (.*?)\s*$/gm)].map((m, i) => ({
-  id: `R${i + 1}`, severity: m[2], file: m[3], ...(m[4] ? { line: Number(m[4]) } : {}), title: m[5], mustFix: m[2] <= 'P1',
-  scenario: `handed back open by an earlier run as ${m[1]}; the PR body keeps only its title`,
-}))
-if (fetched.exitCode !== 0 || prior.length !== Number(fetched.output.match(/OPENS=(\d+)/)?.[1])) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
+const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && c="$(sed -n 's/^Clean head: \\([0-9a-f]\\{40\\}\\)$/\\1/p' <<<"$b" | tail -1)" && { [ -z "$c" ] || git -C ${WTQ} cat-file -e "$c^{commit}" 2> /dev/null || git -C ${WTQ} fetch -q origin "$c" 2> /dev/null || c=''; } && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && echo "CLEAN=$c"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+if (fetched.exitCode !== 0) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 roundsUsed = Math.max(USED, Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0))
-carried = prior
 if (roundsUsed > 0) clean = fetched.output.match(/CLEAN=([0-9a-f]{40})/)?.[1] || null
 // The earlier run's section stays as written.
 if (roundsUsed >= MAX_ROUNDS && !clean) return { ready: false, roundsUsed, handBack: `this PR already used ${roundsUsed} review round(s) and has no clean head; the owner decides what runs next` }
@@ -283,7 +277,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
   }
 
   // The last round that may start fixes: round 2 (round 3 verifies them), or round 1 for a small change. A rerun past it
-  // reviews once and fixes nothing: as round 3 if that is left, else uncounted. Findings an earlier run left open close there only with evidence.
+  // reviews once and fixes nothing: as round 3 if that is left, else uncounted.
   const lastFix = small ? 1 : MAX_ROUNDS - 1
   const moved = (h) => result({ handBack: `HEAD moved to ${h} after the changes since the clean head were read at ${deltaHead}` })
   if (delta === 'none') {
@@ -291,7 +285,6 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     history.push(`No review needed: ${reviewedHead.slice(0, 12)} adds only plain merges of ${BASE} to the clean head`)
     await gate('gate on the clean head', 'Review')
     if (gatedHead !== deltaHead) return moved(gatedHead)
-    carried = await verify('rerun', [], new Map(), carried)
   }
   for (let r = roundsUsed + 1; delta !== 'none'; r++) {
     const counted = r <= MAX_ROUNDS, fixing = r <= lastFix
@@ -315,9 +308,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
     history.push(`${counted ? `Round ${r}${fixing ? '' : ' (verify only)'}` : 'Review (not counted)'} at ${head.slice(0, 12)}: Codex ${cx.length}, Opus ${dp.length}, ${open.length} ${fixing ? 'to fix' : 'open'}: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
-    const stale = fixing ? [] : open.filter((f) => prior.includes(f))
-    if (!gatedHead && (!open.length || stale.length)) await gate('gate on the clean head', 'Review') // later clean heads were gated after their fixes
-    if (!fixing) carried = [...(await verify(r, [], new Map(), stale)), ...open.filter((f) => !stale.includes(f))]
+    if (!open.length && !gatedHead) await gate('gate on the clean head', 'Review') // later clean heads were gated after their fixes
     if (!open.length || !fixing) break
 
     const fx = await fixer(`fixer r${r}`, `Review round ${r} left these findings:`, open, 'Review')

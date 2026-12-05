@@ -565,21 +565,6 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertIn("codex review --base basebr", out["prompts"]["codex review r2"])
 
-    def test_rerun_carries_findings_an_earlier_run_left_open(self) -> None:
-        clean, head = self.resume_repo()
-        body = ("<!-- converge-pr:review:start -->\nRounds used: 2 of 3. Handed back: fixer r2 blocked\nClean head: none yet\n\n"
-                "**Remaining, not fixed here:**\n- D2.1 P1 a.go:3: bug: with a colon\n- D1.2 P2 a.go: tidy\n\n"
-                "**Not counted (follow-ups, nits, rejections):**\n- D1.3 P3 a.go: nit\n<!-- converge-pr:review:end -->\n")
-        out = self.run_workflow([[]], base="basebr", head=head, body=body, keep=["R1"])
-        r = out["result"]
-        self.assertFalse(r["ready"], r)
-        self.assertEqual([(f["id"], f["line"], f["title"]) for f in r["open"]], [("R1", 3, "bug: with a colon")])
-        self.assertIn("- R1 P1 a.go:3: bug: with a colon\n", (self.fake / "body.md").read_text())
-        # It closes only when the closure check finds evidence at the gated head.
-        out = self.run_workflow([[]], base="basebr", head=head, body=body)
-        self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertTrue(any(h.startswith("R1 closed at HEAD") for h in out["result"]["history"]))
-
     def test_rerun_round_three_reviews_without_fixing(self) -> None:
         clean, head = self.resume_repo()
         bug = [{"severity": "P1", "file": "f.go", "title": "bug", "scenario": "s"}]
