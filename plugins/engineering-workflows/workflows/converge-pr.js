@@ -20,7 +20,6 @@ const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them l
 const MAX_ROUNDS = 3, SMALL_LINES = 50
 // The round count belongs to the PR: a rerun continues it and never lowers it.
 const USED = A.roundsUsed || 0
-const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s) and has no clean head; the owner decides what runs next` })
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
@@ -123,35 +122,32 @@ const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq 
 if (fetched.exitCode !== 0) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 roundsUsed = Math.max(USED, Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0))
 if (roundsUsed > 0) clean = fetched.output.match(/CLEAN=([0-9a-f]{40})/)?.[1] || null
-if (roundsUsed >= MAX_ROUNDS && !clean) return usedUp(roundsUsed) // the earlier run's section stays as written
+// The earlier run's section stays as written.
+if (roundsUsed >= MAX_ROUNDS && !clean) return { ready: false, roundsUsed, handBack: `this PR already used ${roundsUsed} review round(s) and has no clean head; the owner decides what runs next` }
 
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}.${NOTES}`
 
-  // ---- A rerun reviews only what changed since the clean head, leaving out plain merges of the base.
-  // P is the clean head with the merged-in base merged plainly; delta is HEAD's tree on top of P, so its own diff is the change.
-  let delta = null, small = false, measured = 0
+  // ---- A rerun reviews only delta: HEAD's tree on top of the clean head plainly merged with the base HEAD has merged in.
+  let delta = null, small = false, before = 0
   if (clean) {
     const ct = 'git -c user.name=converge-pr -c user.email=converge-pr@localhost commit-tree'
     const d = await sh('changes since clean head', `cd ${WTQ} && git cat-file -e ${clean}^{commit} && mb="$(git merge-base HEAD ${q(BASE)})" && t="$(git merge-tree --write-tree ${clean} "$mb" | head -1)" && if [ "$t" = "$(git rev-parse 'HEAD^{tree}')" ]; then echo DELTA=none; else p="$(${ct} "$t" -p ${clean} -p "$mb" -m 'clean head with plain merges of the base')" && echo "DELTA=$(${ct} 'HEAD^{tree}' -p "$p" -m 'changes since the clean head')"; fi`, 'Review')
     delta = d.output.match(/^DELTA=(none|[0-9a-f]{40})\s*$/m)?.[1]
     if (d.exitCode !== 0 || !delta) throw new Error(`changes since clean head ${clean} failed\n${d.output.slice(-800)}`)
     history.push(`Rerun after ${roundsUsed} round(s); clean head ${clean.slice(0, 12)}`)
-  } else if (roundsUsed > 0) history.push(`Rerun after ${roundsUsed} round(s); no clean head, so the whole head is reviewed`)
-  else {
+  } else if (!roundsUsed) {
     // ---- Small and low-risk: no size check and one review round; the PR body records why.
     phase('Size check')
-    const lines = await nonTestLines('count lines', 'Size check')
-    const risk = lines <= SMALL_LINES ? must(await opus(`You judge one diff in fresh context, read-only: never edit, commit or push. The change is \`git -C ${WTQ} diff ${BASE}...HEAD\`.
+    before = await nonTestLines('count lines', 'Size check')
+    const risk = before <= SMALL_LINES ? must(await opus(`You judge one diff in fresh context, read-only: never edit, commit or push. The change is \`git -C ${WTQ} diff ${BASE}...HEAD\`.
 risky=true if it changes state, concurrency, persistence, a protocol, security or a public contract (an API, schema, CLI, config key or file format others rely on), or if you are unsure; reason: which, in a few words. Otherwise risky=false and reason "none". No other findings.`, 'risk check', RISK, 'Size check'), 'risk check') : { risky: true, reason: `over ${SMALL_LINES}` }
     small = !risk.risky
-    history.push(small ? `Small change: ${lines} non-test lines, low risk (${risk.reason}); size check skipped, one review round` : `Not small: ${lines} non-test lines, ${risk.reason}`)
-    measured = lines
+    history.push(small ? `Small change: ${before} non-test lines, low risk (${risk.reason}); size check skipped, one review round` : `Not small: ${before} non-test lines, ${risk.reason}`)
   }
 
   // ---- Size check: blind to the design and the author's case. Runs once, before round 1.
   if (!A.skipSizeCheck && !small && !roundsUsed) {
-    const before = measured
     const est = must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}\nBudget: ${JSON.stringify(BUDGET)}
 The change is \`git -C ${WTQ} diff ${BASE}...HEAD\` (${before} non-test lines). If the simplify-diff skill (engineering-workflows) is available, apply it.
@@ -298,18 +294,14 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     ]
     // The round counts once both reviews of this head are in. Uncounted, only a P0/P1 stays open, and it is handed back.
     if (counted) roundsUsed = r
-    const what = `${counted ? `Round ${r}` : 'Review (not counted)'} at ${head.slice(0, 12)}${!reviewedHead && delta ? ` of the changes since ${clean.slice(0, 12)}` : ''}`
     reviewedHead = head
     const open = found.filter((f) => f.mustFix || (counted ? f.severity !== 'P3' : f.severity <= 'P1'))
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
-    history.push(`${what}: Codex ${cx.length}, Opus ${dp.length}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
+    history.push(`${counted ? `Round ${r}` : 'Review (not counted)'} at ${head.slice(0, 12)}: Codex ${cx.length}, Opus ${dp.length}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
-    if (!open.length) {
-      if (!gatedHead) await gate('gate on the clean head', 'Review') // later clean heads were gated after their fixes
-      break
-    }
-    if (!counted) break
+    if (!open.length && !gatedHead) await gate('gate on the clean head', 'Review') // later clean heads were gated after their fixes
+    if (!open.length || !counted) break
 
     const fx = await fixer(`fixer r${r}`, `Review round ${r} left these findings:`, open, 'Review')
     if (fx.handBack) return result(fx)
@@ -325,9 +317,8 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
       // The closure check above verifies the last fixes, judges every other open finding at the gated commit, and starts no fix cycle.
       // It is round 3 after a round-2 fix; after a small change's round or a round-3 fix it counts no round.
       reviewedHead = gatedHead
-      const counts = !small && r < MAX_ROUNDS
-      if (counts) roundsUsed = r + 1
-      history.push(`${counts ? `Round ${roundsUsed} (verify only)` : 'Verify (not counted)'} at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
+      if (r === MAX_ROUNDS - 1) roundsUsed = MAX_ROUNDS
+      history.push(`${roundsUsed > r ? `Round ${roundsUsed} (verify only)` : 'Verify (not counted)'} at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
     }
   }
 
