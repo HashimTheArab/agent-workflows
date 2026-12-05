@@ -117,7 +117,7 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.bin / "sleep").chmod(0o755)
         self.wt = self.tmp / "wt"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
-        subprocess.run(["git", "init", "-q", str(self.wt)], check=True, env=env)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
         for cmd in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"],
                     ["remote", "add", "origin", str(self.wt)]):
             subprocess.run(["git", "-C", str(self.wt), *cmd], check=True, env=env)
@@ -142,7 +142,7 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
-            "args": {"wt": str(self.wt), "base": "HEAD", "pr": "1", "gate": "true", "done": "x",
+            "args": {"wt": str(self.wt), "base": "main", "pr": "1", "gate": "true", "done": "x",
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
@@ -437,14 +437,14 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.wt / "s.go").write_text("".join(f"src {i}\n" for i in range(50)))
         git("add", "-A")
         git("commit", "-q", "-m", "base")
-        base = git("rev-parse", "HEAD").strip()
+        git("branch", "base")
         git("mv", "tests", "tests2")
         (self.wt / "c").mkdir()
         git("mv", "s.go", "c/s.go")
         (self.wt / "tests2" / "x_test.go").write_text("changed\n" + "".join(f"line {i}\n" for i in range(1, 100)))
         (self.wt / "a.go").write_text("a\nb\n" + "".join(f"x {i}\n" for i in range(extra)))
         git("commit", "-q", "-am", "head")
-        return base
+        return "base"
 
     def test_renamed_tests_and_moved_code_are_not_counted(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False,
@@ -486,6 +486,28 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertNotIn("risk check", out["calls"])
         self.assertIn("size check", out["calls"])
         self.assertIn("Not small: 51 non-test lines, over 50.", out["result"]["review"])
+
+    def test_base_is_the_fetched_remote_branch(self) -> None:
+        self.size_repo()
+        up = self.tmp / "up"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
+        subprocess.run(["git", "-C", str(self.wt), "remote", "set-url", "origin", str(up)], check=True)
+        subprocess.run(["git", "-C", str(self.wt), "branch", "-f", "base", "HEAD~2"], check=True)  # weeks behind origin
+        out = self.run_workflow([[]], base="base", skipSizeCheck=False, risk={"risky": False, "reason": "none"})
+        self.assertIn("Small change: 1 non-test lines", out["result"]["review"])
+        self.assertIn("--base origin/base ", out["prompts"]["codex review r1"])
+        out = self.run_workflow([[]], base="gone", body="Intro\n")
+        self.assertIn("base gone is not a branch on origin", out["result"]["handBack"])
+        self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
+
+    def test_small_change_fixer_commit_with_no_fix_gets_round_two(self) -> None:
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "rejected")]}})
+        r = out["result"]
+        self.assertIn("deep review r2", out["calls"])
+        self.assertIn("Round 2 at 111111111111", r["review"])
+        self.assertIn("Rounds used: 2 of 3. Ready.\nClean head: " + "1" * 40, r["review"])
 
     def test_small_change_that_grows_gets_round_two(self) -> None:
         p2 = {"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}
