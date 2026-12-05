@@ -10,11 +10,11 @@ export const meta = {
 }
 
 const A = args || {}
-const { wt: WT, base: BASE, pr: PR, gate: GATE, done: DONE, budget: BUDGET } = A
+const { wt: WT, base: BASE_ARG, pr: PR, gate: GATE, done: DONE, budget: BUDGET } = A
 const RULES = A.rules || 'AGENTS.md'
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'` // shell-quote
 const WTQ = q(WT)
-if (!WT || !BASE || !PR || !GATE || !DONE || !BUDGET?.lines) throw new Error('args.wt, base, pr, gate, done and budget.lines are required')
+if (!WT || !BASE_ARG || !PR || !GATE || !DONE || !BUDGET?.lines) throw new Error('args.wt, base, pr, gate, done and budget.lines are required')
 // Only the owner's quoted words settle a decision; builder notes stay open to challenge.
 const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them like any other claim, and treat one as the owner's decision only where it quotes the owner): ${A.notes}` : ''
 const MAX_ROUNDS = 3, SMALL_LINES = 50
@@ -116,12 +116,15 @@ const result = async (extra) => {
 }
 if (USED > 0) return usedUp(USED)
 
-// Fetch once so the size check and both reviewers compare against the same base.
+// Fetch once so the size check and both reviewers compare against the same base: a branch name means the commit origin advertises
+// for exactly that branch now, passed as a SHA so no local branch or tag of the same name can shadow it. Only a branch origin
+// lacks falls back to a local revision; a failed lookup hands back.
 // The bot phase needs jq; a missing one must fail before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count.
-const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && b="$(cd ${WTQ} && gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
-if (fetched.exitCode !== 0) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
+const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; git -C ${WTQ} fetch -q origin && cd ${WTQ} && B=${q(BASE_ARG)} && h="$(set -o pipefail; git ls-remote origin "refs/heads/$B" | R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }')" && if [ -n "$h" ]; then git fetch -q origin "$h" && echo "BASE=$h"; elif git show-ref -q --verify "refs/heads/$B" || ! git rev-parse -q --verify "$B^{commit}" > /dev/null; then echo "base $B is not a branch on origin"; exit 1; else echo "BASE=$B"; fi && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)"`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const BASE = fetched.output.match(/^BASE=(\S+)\s*$/m)?.[1]
+if (fetched.exitCode !== 0 || !BASE) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 if (prior > 0) return usedUp(prior) // the earlier run's section stays as written
 
@@ -295,8 +298,11 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     await gate(`gate r${r}`, 'Review')
 
     const reopened = triage(open, by)
-    // A small change keeps its one round only while the fixed head still qualifies; otherwise round 2 reviews the fixes.
-    const still = small && r === 1 && (gatedHead === head ? { lines: before, ...risk } : await smallCheck(' after r1', 'Review'))
+    // A small change keeps its one round only while the fixed head still qualifies, and only when a claimed fix gives
+    // the closure check a reason to read the new commit; otherwise round 2 reviews the fixes.
+    const unread = small && r === 1 && gatedHead !== head && !open.some((f) => by.get(f.id).action === 'fixed')
+    if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
+    const still = small && r === 1 && !unread && (gatedHead === head ? { lines: before, ...risk } : await smallCheck(' after r1', 'Review'))
     if (still?.risky) history.push(`No longer small after round 1 fixes: ${still.lines} non-test lines, ${still.reason}`)
     const last = r === MAX_ROUNDS - 1 || (still && !still.risky)
     carried = [...open, ...reopened] // what a failed check below hands back
