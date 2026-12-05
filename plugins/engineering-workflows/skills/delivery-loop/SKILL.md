@@ -42,15 +42,15 @@ public-contract change; the PR body says so) keeps the done lines inline, skips 
   A done line states the outcome a player, buyer or operator sees, never the mechanism: no file, script, library,
   route or repo names. A mechanism in a done line locks the design in before anyone has judged it.
 - A brief to another agent carries the done lines and where the change belongs, not a chosen mechanism.
-- Set a budget before code: added plus removed lines (leaving out tests, fixtures, snapshots, lockfiles and generated
-  files), files, and new concepts (types, state, locks, layers, options).
+- A budget is optional, set only before code: added plus removed lines (leaving out tests, fixtures, snapshots,
+  lockfiles, generated files and moved lines), files, and new concepts (types, state, locks, layers). Never a gate.
 - Only the owner's own words in the issue, a comment or an answered question settle a product decision. Agent notes,
   earlier run output and defaults you picked are placeholders; mark them so. Reviewers get them as context they may
   challenge, never as decisions.
 - Decide everything else yourself. When you would recommend one option, take it and list it with the reason in the
   PR body under "Decided without the owner", so the owner can reverse it later. Ask the owner only when the options
   give players or the owner different results, or for a merge, deploy or spend.
-- Put the done lines and budget in the issue and the PR body. Keep the plan inline unless a file is asked for.
+- Put the done lines and any budget in the issue and the PR body. Keep the plan inline unless a file is asked for.
 
 ## Design note (risky changes only)
 
@@ -78,9 +78,9 @@ public-contract change; the PR body says so) keeps the done lines inline, skips 
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
   `simplify-diff` method and estimates the smallest correct version in the same units as the budget, anywhere in the
   workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
-- At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, rewrite once. If the
-  change is still over budget after that, the budget was low: put the budget, the size and the estimate in the PR body
-  and go on to review.
+- At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, a fresh builder
+  rewrites once. A refused rewrite goes to the round-1 judge with the proposal; smaller cuts go there as P2 "needless
+  complexity" findings. Only placement elsewhere hands back. The PR body shows the budget against actual and estimate.
 
 ## Review
 
