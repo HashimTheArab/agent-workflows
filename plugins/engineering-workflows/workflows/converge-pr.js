@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round while its fixed head still qualifies. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart, with the files changed. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round while its fixed head still qualifies. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less; a refusal and smaller cuts go to round 1 as P2 findings' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -65,23 +65,29 @@ const gate = async (label, phase) => {
     const t = await sh(`${label} log`, `tail -c 3000 ${q(m[1])}`, phase)
     throw new Error(`${label} failed (exit ${m[2]})\nlog ${m[1]}:\n${t.output.slice(-1500)}`)
   }
+  gatedHead = await pushedHead(label, phase)
+}
+// HEAD, once the worktree is clean and HEAD is pushed.
+async function pushedHead(label, phase) {
   const c = await sh(`${label} pushed`, `cd ${WTQ} && test -z "$(git status --porcelain)" && test "$(git rev-parse HEAD)" = "$(git rev-parse @{u})" && git rev-parse HEAD`, phase)
   if (c.exitCode !== 0) throw new Error(`${label}: the worktree is dirty or HEAD is not pushed`)
-  gatedHead = c.output.trim().split('\n').pop()
+  return c.output.trim().split('\n').pop()
 }
 const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
-// Pairs each added line with a deleted one of exactly the same text, anywhere in the diff, and prints added, deleted and moved.
-// A "\ No newline" marker is part of its line's text, so an end-of-file newline edit is not a move.
-const MOVED = String.raw`function f() { if (p == "") return; k = substr(p, 2); s = (substr(p, 1, 1) == "+") ? 1 : -1; if (n[k] * s < 0) m++; n[k] += s; if (s > 0) a++; else d++; p = "" } /^diff --git / { f(); h = 1; next } /^@@/ { f(); h = 0; next } h { next } /^\\/ { p = p "\n\\"; next } /^[-+]/ { f(); p = $0 } END { f(); print a - m, d - m, m + 0 }`
+// git marks moved blocks of at least 20 alphanumeric characters, so a lone "}" or "return nil" is not a move; awk counts
+// lines by the colour git gives them (31 deleted, 32 added, 33 moved out, 34 moved in) and pairs moved lines one to one.
+const MOVED_DIFF = '-c color.diff.old=red -c color.diff.new=green -c color.diff.oldMoved=yellow -c color.diff.newMoved=blue -c color.diff.meta=normal diff --no-renames --no-ext-diff --color=always --color-moved=blocks --color-moved-ws=no --ws-error-highlight=none -U0'
+const MOVED = String.raw`/^\033\[3[1-4]m[-+]/ { c[substr($0, 4, 1)]++ } END { m = c[3] < c[4] ? c[3] : c[4]; print c[2] + c[4] - m, c[1] + c[3] - m, m + 0 }`
 // An agent only names the excluded paths (both sides of a rename); git and awk do the count, so a renamed or moved line is not added code.
 const nonTestLines = async (label, phase) => {
   const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
-  const run = await sh(label, `set -o pipefail; cd ${WTQ} && git -c core.quotePath=false diff --no-renames --no-color --no-ext-diff -U0 ${BASE}...HEAD -- . ${skip.map((p) => q(`:(exclude,literal)${p}`)).join(' ')} | awk ${q(MOVED)}`, phase)
-  const [added, deleted, moved] = run.output.trim().split('\n').pop().split(' ').map(Number)
-  if (run.exitCode !== 0 || ![added, deleted, moved].every(Number.isFinite)) throw new Error(`${label} failed\n${run.output.slice(-800)}`)
-  return { lines: added + deleted, added, deleted, moved }
+  const paths = `${BASE}...HEAD -- . ${skip.map((p) => q(`:(exclude,literal)${p}`)).join(' ')}`
+  const run = await sh(label, `set -o pipefail; cd ${WTQ} && c="$(git -c core.quotePath=false ${MOVED_DIFF} ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "$c $n"`, phase)
+  const [added, deleted, moved, files] = run.output.trim().split('\n').pop().split(' ').map(Number)
+  if (run.exitCode !== 0 || ![added, deleted, moved, files].every(Number.isFinite)) throw new Error(`${label} failed\n${run.output.slice(-800)}`)
+  return { lines: added + deleted, added, deleted, moved, files }
 }
-const said = (c) => `${c.lines} non-test lines (${c.added} added, ${c.deleted} deleted, ${c.moved} moved)`
+const said = (c) => `${c.lines} non-test lines (${c.added} added, ${c.deleted} deleted, ${c.moved} moved; ${c.files} files)`
 
 let roundsUsed = 0, reviewedHead = null, carried = []
 const fixed = [], rejected = [], followUps = [], history = [], bots = []
@@ -148,7 +154,7 @@ risky=true if it changes state, concurrency, persistence, a protocol, security, 
   history.push(small ? `Small change: ${said(first)}, low risk (${first.reason}); size check skipped, one review round` : `Not small: ${said(first)}, ${first.reason}`)
 
   // ---- Size check: blind to the design and the author's case. Runs once, before round 1; what it finds goes to the round-1 fixer.
-  let lines = before, est = null
+  let at = first, est = null
   if (!A.skipSizeCheck && !small) {
     est = must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}
@@ -160,23 +166,30 @@ cuts: each smaller removal that keeps every done line, including a new concept (
     // A much smaller home in another component is a placement decision for whoever owns the PR, not a rewrite here.
     if (est.elsewhere && est.elsewhereLines <= (before * 2) / 3) return result({ handBack: `belongs elsewhere (about ${est.elsewhereLines} lines against ${before}): ${est.where}` })
     log(`size check: ${before} lines now, smallest correct about ${est.smallestLines}`)
-    const cut = (f) => ({ ...f, severity: 'P2', title: `Needless complexity: ${f.title}`, scenario: `The blind size reviewer proposes: ${f.scenario}` })
+    // The reviewer saw only the done lines; a cut keeps behavior, so its proof is the existing tests, not a new failing one.
+    const cut = (f) => ({ ...f, severity: 'P2', title: `Needless complexity: ${f.title}`, scenario: `The blind size reviewer proposes: ${f.scenario}. Make it only if it gives up nothing these done lines (${oneLine(DONE)}) or the PR body's required items name (\`gh pr view ${PR}\`). Fixed means that complexity is gone and the existing tests pass; name them as the test.` })
     if (est.smallestLines <= (before * 2) / 3) {
+      const h0 = await headSha('Size check')
       const rw = must(await opus(`${rules}
 A blind size check puts a correct version at about ${est.smallestLines} non-test lines against ${before} now. Rewrite the change once to that design, keeping every done line:\n${DONE}\nDesign:\n${est.design}
 The size reviewer saw only these done lines. Read the PR body (\`cd ${WTQ} && gh pr view ${PR}\`) and also keep everything its done lines or any list of required items name.
 Keep the tests that check what you keep; delete code and tests for behavior nothing above needs. Return one disposition with id "size": fixed, or rejected with evidence naming the done line or required item the design drops.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
-      await gate('gate after size rewrite', 'Size check')
-      const now = await nonTestLines('count after rewrite', 'Size check')
-      lines = now.lines
-      const why = rw.outcome === 'done' ? rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ') : `blocked: ${rw.reason}`
-      history.push(`Size rewrite: ${why}; now ${said(now)}`)
-      // A refusal is judged in round 1 with the proposal, like any finding.
-      if (rw.outcome !== 'done' || rw.dispositions.some((d) => d.action !== 'fixed')) carried = [cut({ file: 'whole diff', title: `about ${est.smallestLines} lines against ${before}`, scenario: `${est.design} [rewrite refused: ${why}]` })]
+      // An untouched head goes to round 1, whose gate decides readiness; a changed one must pass the gate now.
+      const changed = (await pushedHead('size rewrite', 'Size check')) !== h0
+      if (changed) {
+        await gate('gate after size rewrite', 'Size check')
+        at = await nonTestLines('count after rewrite', 'Size check')
+      }
+      const why = rw.outcome === 'done' ? rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ') || 'no disposition' : `blocked: ${rw.reason}`
+      history.push(`Size rewrite: ${why}; now ${said(at)}`)
+      const took = changed && rw.outcome === 'done' && rw.dispositions.length === 1 && rw.dispositions[0].id === 'size' && rw.dispositions[0].action === 'fixed'
+      // Anything short of one confirmed rewrite is judged in round 1: the proposal and each separate cut, like any finding.
+      if (!took) carried = [cut({ file: 'whole diff', title: `about ${est.smallestLines} lines against ${before}`, scenario: `${est.design} [rewrite refused: ${why}]` }), ...est.cuts.map(cut)]
     } else carried = est.cuts.map(cut)
     carried = carried.map((f, i) => ({ ...f, id: `S${i + 1}` }))
   } else if (!small) history.push('Size check: skipped')
-  if (A.budget?.lines) history.push(`Budget: ${A.budget.lines} lines planned, ${lines} at review${est ? `, size check's estimate ${est.smallestLines}` : ''}`)
+  const B = A.budget
+  if (B?.lines) history.push(`Budget: ${B.lines} lines${B.files ? `, ${B.files} files` : ''} planned; ${at.lines} lines, ${at.files} files at review${est ? `; size check's estimate ${est.smallestLines} lines` : ''}`)
 
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
   phase('Review')
@@ -251,7 +264,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       () => claims.length || stale.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
 Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...${gatedHead}\`.
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
-For each id decide from the code at ${gatedHead} whether the finding is resolved. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
+For each id decide from the code at ${gatedHead} whether the finding is resolved. A "Needless complexity" finding keeps behavior: for it, "fixed" means that complexity is gone, nothing its scenario says to keep was dropped, and its named tests pass at ${gatedHead}; no old-code failure is expected. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
 For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),

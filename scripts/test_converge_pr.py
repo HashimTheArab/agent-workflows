@@ -44,7 +44,7 @@ async function agent(prompt, { label }) {
     return r
   }
   if (label === 'head' || /pushed$/.test(label)) return { exitCode: 0, output: head }
-  if (/^gate/.test(label)) return { exitCode: 0, output: S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
+  if (/^gate/.test(label)) return { exitCode: 0, output: (S.failGates || []).includes(label) ? 'LOG=/dev/null\nEXIT=1' : S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
   if (/^codex review/.test(label)) return { exitCode: 0, output: 'EXIT=0\nFILE=/dev/null' }
   if (/^convert codex/.test(label)) return { complete: true, findings: [] }
   if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
@@ -139,7 +139,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     **args) -> dict:
+                     fail_gates: list | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -148,6 +148,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
+            "failGates": fail_gates or [],
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -452,13 +453,25 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def test_renamed_and_moved_lines_are_counted_as_moved(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, size=SIZE)
-        self.assertEqual(out["result"]["history"][:2], ["Not small: 1 non-test lines (1 added, 0 deleted, 50 moved), changes state",
+        self.assertEqual(out["result"]["history"][:2], ["Not small: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), changes state",
                                                         "Size check: 1 lines, smallest 100"])
         # A dropped "No newline at end of file" marker is an edit, not a move.
         (self.wt / "e.go").write_text("last()\n")
         self.git("commit", "-q", "-am", "eol")
         out = self.run_workflow([[]], base="base", skipSizeCheck=False, size=SIZE)
-        self.assertIn("Not small: 3 non-test lines (2 added, 1 deleted, 50 moved)", out["result"]["review"])
+        self.assertIn("Not small: 3 non-test lines (2 added, 1 deleted, 50 moved; 3 files)", out["result"]["review"])
+        # Boilerplate shared by two unrelated functions ("}", "return nil") is not a move.
+        fn = lambda name, cond: f"\nfunc {name}() error {{\n\tif {cond} {{\n\t\treturn nil\n\t}}\n\treturn err\n}}\n"
+        (self.wt / "f.go").write_text("package f\n" + fn("A", "x"))
+        (self.wt / "g.go").write_text("package g\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "fn")
+        self.git("branch", "base2")
+        (self.wt / "f.go").write_text("package f\n")
+        (self.wt / "g.go").write_text("package g\n" + fn("B", "y"))
+        self.git("commit", "-q", "-am", "swap")
+        out = self.run_workflow([[]], base="base2", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 14 non-test lines (7 added, 7 deleted, 0 moved; 2 files)", out["result"]["review"])
 
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
@@ -473,9 +486,9 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**SIZE, "smallestLines": 40})
         self.assertTrue(out["result"]["ready"], out)
         self.assertNotIn("Budget:", out["result"]["review"])
-        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**SIZE, "smallestLines": 40}, budget={"lines": 10})
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**SIZE, "smallestLines": 40}, budget={"lines": 10, "files": 1})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertIn("Budget: 10 lines planned, 51 at review, size check's estimate 40.", out["result"]["review"])
+        self.assertIn("Budget: 10 lines, 1 files planned; 51 lines, 2 files at review; size check's estimate 40 lines.", out["result"]["review"])
         self.assertNotIn("Over budget", out["result"]["review"])
 
     def test_size_rewrite_runs_once_and_a_refusal_goes_to_round_one(self) -> None:
@@ -487,24 +500,38 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertLess(out["calls"].index("size rewrite"), out["calls"].index("codex review r1"))
         self.assertNotIn("fixer r1", out["calls"])  # the rewrite replaces the cuts
-        for refusal in ({"dispositions": [disp("size", "rejected")]}, {"outcome": "blocked", "reason": "drops done line 2"}):
-            out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size,
-                                    fixers={"size rewrite": refusal, "fixer r1": {"dispositions": [disp("S1", "rejected")]}})
-            self.assertTrue(out["result"]["ready"], out["result"])
+        # A refusal that leaves HEAD alone skips the failing post-rewrite gate; anything short of one confirmed,
+        # committed rewrite sends the proposal and every separate cut to round 1.
+        r1 = {"dispositions": [disp("S1", "rejected"), disp("S2", "rejected")]}
+        for refusal, why in (({"dispositions": [disp("size", "rejected")]}, "rejected: rejected size"),
+                             ({"outcome": "blocked", "reason": "drops done line 2"}, "blocked: drops done line 2"),
+                             ({"dispositions": [disp("size", "fixed")]}, "fixed: fixed size"),
+                             ({"commit": True, "dispositions": []}, "no disposition"),
+                             ({"commit": True, "dispositions": [disp("other", "fixed")]}, "fixed: fixed other")):
+            out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size, fail_gates=["gate after size rewrite"] * (not refusal.get("commit")),
+                                    fixers={"size rewrite": refusal, "fixer r1": r1})
+            self.assertTrue(out["result"]["ready"], (why, out["result"]))
+            self.assertIn("fixer r1", out["calls"], why)
             judged = out["prompts"]["fixer r1"]
             self.assertIn('"id": "S1"', judged)
             self.assertIn('"severity": "P2"', judged)
-            self.assertIn("inline the helper [rewrite refused: ", judged)
-            self.assertIn(refusal.get("reason", "rejected size"), judged)
+            self.assertIn(f"inline the helper [rewrite refused: {why}]", judged)
+            self.assertIn('"title": "Needless complexity: drop x"', judged)
 
     def test_smaller_cuts_reach_round_one_as_p2_findings(self) -> None:
         size = {**SIZE, "smallestLines": 40, "cuts": [{"file": "a.go", "title": "drop x", "scenario": "done line 1 holds"}]}
-        out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size=size,
-                                fixers={"fixer r1": {"dispositions": [disp("S1", "rejected")]}})
+        out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size=size, done="buyers see the price",
+                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("S1", "fixed", test="go test ./..."), disp("D1.1", "rejected")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertNotIn("size rewrite", out["calls"])
-        self.assertIn('"title": "Needless complexity: drop x"', out["prompts"]["fixer r1"])
-        self.assertIn("- S1 P2 a.go: Needless complexity: drop x: rejected S1", out["result"]["review"])
+        judged = out["prompts"]["fixer r1"]
+        self.assertIn('"title": "Needless complexity: drop x"', judged)
+        # The judge checks the done lines and the PR body's required items, and proves a cut by the existing tests.
+        self.assertIn("gives up nothing these done lines (buyers see the price) or the PR body's required items name", judged)
+        self.assertIn("the existing tests pass", judged)
+        self.assertIn("no old-code failure is expected", out["prompts"]["closure r1"])
+        self.assertIn("- S1 P2 a.go: Needless complexity: drop x (test: go test ./...)", out["result"]["review"])
 
     def test_small_low_risk_change_gets_one_round(self) -> None:
         base = self.size_repo()
@@ -517,7 +544,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertNotIn("size check", out["calls"])
         self.assertNotIn("deep review r2", out["calls"])
         self.assertIn("closure r1", out["calls"])
-        for want in ("Small change: 1 non-test lines (1 added, 0 deleted, 50 moved), low risk (none); size check skipped, one review round.",
+        for want in ("Small change: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), low risk (none); size check skipped, one review round.",
                      "Verify (not counted) at 111111111111: nothing open.",
                      "Rounds used: 1 of 3. Ready.\nClean head: " + "1" * 40):
             self.assertIn(want, r["review"])
@@ -525,14 +552,14 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], base=base, skipSizeCheck=False,
                                 size={**SIZE, "smallestLines": 1})
         self.assertIn("size check", out["calls"])
-        self.assertIn("Not small: 1 non-test lines (1 added, 0 deleted, 50 moved), changes state.\nSize check: 1 lines", out["result"]["review"])
+        self.assertIn("Not small: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), changes state.\nSize check: 1 lines", out["result"]["review"])
 
     def test_over_50_lines_skips_the_risk_check(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
                                 size={**SIZE, "smallestLines": 51})
         self.assertNotIn("risk check", out["calls"])
         self.assertIn("size check", out["calls"])
-        self.assertIn("Not small: 51 non-test lines (51 added, 0 deleted, 50 moved), over 50.", out["result"]["review"])
+        self.assertIn("Not small: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50.", out["result"]["review"])
 
     def test_base_is_the_fetched_remote_branch(self) -> None:
         self.size_repo()
@@ -589,7 +616,7 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertNotIn("risk check after r1", out["calls"])
         self.assertIn("deep review r2", out["calls"])
-        self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved), over 50.", out["result"]["review"])
+        self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
 
 
