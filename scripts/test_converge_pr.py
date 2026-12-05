@@ -33,7 +33,7 @@ async function agent(prompt, { label }) {
   if ((S.moves || []).includes(label)) head = 'f'.repeat(40) // HEAD advances under this step
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
-  if (/^(fetch base|bot wait|read bot threads|reply to bot threads|write PR body|count (lines|after rewrite)$)/.test(label)) {
+  if (/^(fetch base|bot wait|read bot threads|reply to bot threads|write PR body|count (lines( after r1)?|after rewrite)$)/.test(label)) {
     const m = label.match(/^bot wait (\d+)/)
     const commit = (oid, nodes) => ({ commit: { oid, statusCheckRollup: { contexts: { nodes } } } })
     if (m) fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head,
@@ -50,6 +50,7 @@ async function agent(prompt, { label }) {
   if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
   if (label === 'size check') return S.size
   if (label === 'risk check') return S.risk || { risky: true, reason: 'changes state' }
+  if (label === 'risk check after r1') return S.riskAfter || S.risk
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
   if (/^bot threads/.test(label)) {
     const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
@@ -137,7 +138,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     **args) -> dict:
+                     risk_after: dict | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -145,7 +146,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      "budget": {"lines": 100}, "skipSizeCheck": True, **args},
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
+            "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk, "riskAfter": risk_after,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -426,7 +427,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                     disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}})
         self.assertIn("D1.2 P2 a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
 
-    def size_repo(self) -> str:
+    def size_repo(self, extra: int = 0) -> str:
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, env=env, capture_output=True, text=True).stdout
@@ -441,7 +442,7 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.wt / "c").mkdir()
         git("mv", "s.go", "c/s.go")
         (self.wt / "tests2" / "x_test.go").write_text("changed\n" + "".join(f"line {i}\n" for i in range(1, 100)))
-        (self.wt / "a.go").write_text("a\nb\n")
+        (self.wt / "a.go").write_text("a\nb\n" + "".join(f"x {i}\n" for i in range(extra)))
         git("commit", "-q", "-am", "head")
         return base
 
@@ -478,6 +479,32 @@ class ConvergeBotsTest(unittest.TestCase):
                                 size={"smallestLines": 1, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
         self.assertIn("size check", out["calls"])
         self.assertIn("Not small: 1 non-test lines, changes state.\nSize check: 1 lines", out["result"]["review"])
+
+    def test_over_50_lines_skips_the_risk_check(self) -> None:
+        out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                size={"smallestLines": 51, "design": "", "elsewhere": False, "where": "", "elsewhereLines": 0})
+        self.assertNotIn("risk check", out["calls"])
+        self.assertIn("size check", out["calls"])
+        self.assertIn("Not small: 51 non-test lines, over 50.", out["result"]["review"])
+
+    def test_small_change_that_grows_gets_round_two(self) -> None:
+        p2 = {"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                risk_after={"risky": True, "reason": "over 50"}, deep={"1": [p2]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("deep review r2", out["calls"])
+        self.assertIn("No longer small after round 1 fixes: 1 non-test lines, over 50.", out["result"]["review"])
+        self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
+
+    def test_small_change_commit_with_no_fix_is_handed_back(self) -> None:
+        p2 = {"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                deep={"1": [p2]}, fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "rejected")]}})
+        r = out["result"]
+        self.assertFalse(r["ready"], r)
+        self.assertIn("fixer r1 moved HEAD to " + "1" * 40 + " without a fix to check", r["handBack"])
+        self.assertIn("Clean head: none yet", r["review"])
 
 
 if __name__ == "__main__":
