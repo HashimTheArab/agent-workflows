@@ -17,9 +17,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 
 - `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
   and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. A change of at most 50
-  non-test lines judged low-risk skips the size check and gets one round, plus a check of its fixes that counts no
-  round. On every ending after
-  its start-up checks, hand-backs and failures included, it writes a Review section into the PR body (small-change decision, size check, each
+  non-test lines judged low-risk skips the size check and gets one round, plus an uncounted verify. On every ending after
+  its start-up checks, hand-backs and failures included, it writes a Review section into the PR body (size check, each
   round's findings, what it fixed, what remains, what it did not count, bots, rounds used, and `Clean head:` with the
   ready head SHA or `none yet`) and returns it as `review`;
   if that write fails it hands back, and the caller saves `review` in the body. Rounds never resume: a run reads the

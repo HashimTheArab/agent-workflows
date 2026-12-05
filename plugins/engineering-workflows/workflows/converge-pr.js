@@ -1,9 +1,9 @@
 export const meta = {
   name: 'converge-pr',
-  description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch; one round for a small low-risk change',
+  description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
   whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget: {lines, files?, concepts?}, rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
   phases: [
-    { title: 'Size check', detail: 'a small low-risk change skips it; else a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
+    { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
     { title: 'Bots', detail: 'wait for the review bots on the final head; fix (P2 only), reject or list each open bot thread, and hand back a P0/P1; reply and resolve it when replyBots is set' },
   ],
@@ -31,7 +31,6 @@ const FINDINGS = obj({ findings: arr(FINDING) })
 const CODEX = obj({ complete: bool, findings: arr(FINDING) })
 const SH = obj({ exitCode: num, output: str })
 const PATHS = obj({ paths: arr(str) })
-const RISK = obj({ risky: bool, reason: str })
 const SIZE = obj({ smallestLines: num, design: str, elsewhere: bool, where: str, elsewhereLines: num })
 const FIXED = obj({
   outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str,
@@ -133,7 +132,7 @@ try {
   phase('Size check')
   const before = await nonTestLines('count lines', 'Size check')
   const risk = before <= SMALL_LINES ? must(await opus(`You judge one diff in fresh context, read-only: never edit, commit or push. The change is \`git -C ${WTQ} diff ${BASE}...HEAD\`.
-risky=true if it changes state, concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a dependency, copies or re-derives data another component already serves, or if you are unsure; reason: which, in a few words. Otherwise risky=false and reason "none". No other findings.`, 'risk check', RISK, 'Size check'), 'risk check') : { risky: true, reason: `over ${SMALL_LINES}` }
+risky=true if it changes state, concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a dependency, copies or re-derives data another component already serves, or if you are unsure; reason: which, in a few words. Otherwise risky=false and reason "none". No other findings.`, 'risk check', obj({ risky: bool, reason: str }), 'Size check'), 'risk check') : { risky: true, reason: `over ${SMALL_LINES}` }
   const small = !risk.risky
   history.push(small ? `Small change: ${before} non-test lines, low risk (${risk.reason}); size check skipped, one review round` : `Not small: ${before} non-test lines, ${risk.reason}`)
 
@@ -298,8 +297,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     carried = [...(await verify(r, open, by, last ? reopened : [])), ...(last ? [] : reopened)]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
     if (last) {
-      // The closure check above verifies the last fixes, judges every other open finding at the gated commit, and starts no fix cycle.
-      // After round 2 it is round 3; after a small change's one round it counts none.
+      // The closure check above verifies the last fixes and judges every other open finding at the gated commit; round 3, or uncounted for a small change.
       if (!small) roundsUsed = MAX_ROUNDS
       reviewedHead = gatedHead
       history.push(`${small ? 'Verify (not counted)' : 'Round 3 (verify only)'} at ${reviewedHead.slice(0, 12)}: ${carried.map(brief).join('; ') || 'nothing open'}`)
