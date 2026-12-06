@@ -143,10 +143,11 @@ ${bullets([...followUps, ...rejected])}
 **Bots:**
 ${bullets(bots)}
 ${END}`
-// Replaces the marked section of the PR body, or appends it once. With head, writes only while the PR is at that head.
+// Replaces the marked section of the PR body, or appends it once. With head, writes only while the PR is at that head,
+// and reports a move during the write so the caller rewrites it as not ready.
 // A failed write is reported, never thrown.
 async function writeBody(text, head) {
-  const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; } && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null && echo WROTE`
+  const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; } && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null${head ? ` && p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; }` : ''} && echo WROTE`
   try {
     const w = await sh('write PR body', cmd, 'Bots')
     return { ok: w.exitCode === 0 && /WROTE/.test(w.output), moved: w.output.match(/^MOVED=(\w+)\s*$/m)?.[1] }
@@ -209,6 +210,8 @@ try {
     const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))
     const v = i >= 0 && JSON.parse(lines[i])
     if (!v || !/^[0-9a-f]{40}$/.test(v.head) || !(v.n >= 0)) throw new Error(`${label} printed no review\n${out.slice(-800)}`)
+    const g = out.match(/^GATED=([0-9a-f]{40})\s*$/m)?.[1]
+    if (g !== v.head) throw new Error(`${label} reviewed ${v.head}, but the gate passed on ${g}`)
     const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, '{severity, file, line, title: .title[:120]}', 'Review')
     return { ...v, findings, count: count ? counted(out, label) : null }
   }

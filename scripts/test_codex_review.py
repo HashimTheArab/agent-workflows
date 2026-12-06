@@ -136,6 +136,71 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout)["findings"], [])
         self.assertEqual(len(self.calls()), 1)
 
+    def test_concurrent_callers_share_one_review(self) -> None:
+        (self.fake / "sleep").write_text("1")
+        ps = [subprocess.Popen(["node", str(SCRIPT), self.base], cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(6)]
+        outs = [(p.wait(), p.stdout.read(), p.stderr.read()) for p in ps]
+        self.assertEqual([c for c, _, _ in outs], [0] * 6, outs)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len({o for _, o, _ in outs}), 1)
+
+    def test_callers_after_a_crashed_one_still_share_one_review(self) -> None:
+        # A takes over a lock left by a dead caller only after B already has; A must not start a second worker.
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        d = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "codex-review" / f"{self.git('rev-parse', 'HEAD')[:12]}-{self.base[:12]}"
+        d.mkdir(parents=True)
+        (d / "lock").write_text(str(dead.pid))
+        hook = self.tmp / "hook.js"
+        hook.write_text("""const fs = require('fs'), e = process.env, k = process.kill, w = fs.writeFileSync, f = (n) => e.FAKE + '/' + n
+const until = (n, ms) => { for (const t = Date.now() + ms; !fs.existsSync(f(n)) && Date.now() < t;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20) }
+process.kill = function (pid, sig) {
+  if (sig === 0 && pid === Number(e.DEAD)) { if (e.ROLE === 'a') { w(f('a-saw'), ''); until('b-in', 5000) } else until('a-saw', 5000) }
+  return k.apply(this, arguments)
+}
+fs.writeFileSync = function (p, ...a) {
+  if (String(p).endsWith('/key')) { if (e.ROLE === 'b') { w(f('b-in'), ''); until('a-in', 1000) } else w(f('a-in'), '') }
+  return w.call(this, p, ...a)
+}
+""")
+        (self.fake / "sleep").write_text("1")
+        ps = [subprocess.Popen(["node", str(SCRIPT), self.base], cwd=self.wt, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               env={**self.env, "NODE_OPTIONS": f"--require {hook}", "DEAD": str(dead.pid), "ROLE": role}) for role in "ab"]
+        outs = [(p.wait(), p.stdout.read(), p.stderr.read()) for p in ps]
+        self.assertEqual([c for c, _, _ in outs], [0, 0], outs)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_missing_perl_is_named(self) -> None:
+        # Without perl on PATH the lock cannot be taken; the error says why.
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        for name in ("node", "git"):
+            (tools / name).symlink_to(shutil.which(name))
+        r = subprocess.run(["node", str(SCRIPT), self.base], cwd=self.wt, env={**self.env, "PATH": f"{self.tmp / 'bin'}{os.pathsep}{tools}"},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("perl ENOENT", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_worker_reviews_the_head_its_caller_checked(self) -> None:
+        # A commit pushed as the worker starts must not become the reviewed head.
+        real = shutil.which("git")
+        wrapper = Path(self.env["PATH"].split(os.pathsep)[0]) / "git"
+        wrapper.write_text(f"""#!/bin/sh
+if [ -f "$FAKE/move" ] && ps -o args= -p $PPID | grep -q -- --now; then
+  rm "$FAKE/move"; {real} -C "{self.wt}" commit -q --allow-empty -m moved && {real} -C "{self.wt}" push -q origin main
+fi
+exec {real} "$@"
+""")
+        wrapper.chmod(0o755)
+        head = self.git("rev-parse", "HEAD")
+        (self.fake / "move").touch()
+        r = self.review()
+        self.assertFalse((self.fake / "move").exists())
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["head"], head)
+
     def test_an_answer_about_another_commit_is_no_review(self) -> None:
         (self.fake / "wrong").touch()
         r = self.review()

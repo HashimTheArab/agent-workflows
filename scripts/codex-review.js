@@ -29,17 +29,18 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
-  if (['--since', '--pr', '--wait'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
-  else if (a[i] === '--now' || a[i] === '--last') o[a[i].slice(2)] = true
+  if (['--since', '--pr', '--wait', '--now'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
+  else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
 if (o._.length !== 1) die(2, 'usage: codex-review <base> [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 
 const root = git('rev-parse', '--show-toplevel')
-const head = git('rev-parse', 'HEAD')
-if (git('status', '--porcelain')) die(2, 'commit first: the checkout has uncommitted changes')
-if (spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const sha = (r) => git('rev-parse', '--verify', '--end-of-options', `${r}^{commit}`)
+// The worker (--now <head>) reviews the head its caller checked, even if the checkout has moved since.
+const head = o['--now'] ? sha(o['--now']) : git('rev-parse', 'HEAD')
+if (!o['--now'] && git('status', '--porcelain')) die(2, 'commit first: the checkout has uncommitted changes')
+if (!o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
 const dir = path.join(git('rev-parse', '--path-format=absolute', '--git-common-dir'), 'codex-review', [head, base, since].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
 const at = (f) => path.join(dir, f)
@@ -48,8 +49,8 @@ const str = { type: 'string' }
 const FINDING = { type: 'object', additionalProperties: false, required: ['severity', 'file', 'line', 'title', 'scenario'], properties: { severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: { type: 'number' }, title: str, scenario: str } }
 const REVIEW = { type: 'object', additionalProperties: false, required: ['head', 'risky', 'risk', 'findings'], properties: { head: str, risky: { type: 'boolean' }, risk: str, findings: { type: 'array', items: FINDING } } }
 
-if (o.now) {
-  // A detached checkout of HEAD, so edits made while the review runs never reach it.
+if (o['--now']) {
+  // A detached checkout of that head, so edits made while the review runs never reach it.
   const tree = at('tree')
   spawnSync('git', ['worktree', 'remove', '--force', tree])
   git('worktree', 'add', '-q', '--detach', '--force', tree, head)
@@ -87,16 +88,22 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
 const key = `${head} ${base} ${since} ${MODEL}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
+// One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
+// this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
+fs.mkdirSync(dir, { recursive: true })
+const lock = fs.openSync(at('lock'), 'a')
+const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
+if (held.status !== 0) die(2, `could not lock ${at('lock')}${held.error ? `: ${held.error.message}` : ''}`)
 const same = read(at('key')) === key
 if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
-  fs.mkdirSync(dir, { recursive: true })
   for (const f of ['exit', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
+fs.closeSync(lock)
 for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exit')); sleep(2000)) {
   if (!alive()) sleep(1000) // the exit file lands just after the process ends
   if (!alive() && !read(at('exit'))) fs.writeFileSync(at('exit'), '70')
