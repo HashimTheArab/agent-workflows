@@ -170,6 +170,18 @@ fs.writeFileSync = function (p, ...a) {
         self.assertEqual([c for c, _, _ in outs], [0, 0], outs)
         self.assertEqual(len(self.calls()), 1)
 
+    def test_missing_perl_is_named(self) -> None:
+        # Without perl on PATH the lock cannot be taken; the error says why.
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        for name in ("node", "git"):
+            (tools / name).symlink_to(shutil.which(name))
+        r = subprocess.run(["node", str(SCRIPT), self.base], cwd=self.wt, env={**self.env, "PATH": f"{self.tmp / 'bin'}{os.pathsep}{tools}"},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("perl ENOENT", r.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_the_worker_reviews_the_head_its_caller_checked(self) -> None:
         # A commit pushed as the worker starts must not become the reviewed head.
         real = shutil.which("git")

@@ -92,7 +92,8 @@ const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
 fs.mkdirSync(dir, { recursive: true })
 const lock = fs.openSync(at('lock'), 'a')
-if (spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] }).status !== 0) die(2, `could not lock ${at('lock')}`)
+const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
+if (held.status !== 0) die(2, `could not lock ${at('lock')}${held.error ? `: ${held.error.message}` : ''}`)
 const same = read(at('key')) === key
 if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {

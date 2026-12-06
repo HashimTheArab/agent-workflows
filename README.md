@@ -29,7 +29,7 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
   that built it, and the review `converge-pr` runs each round. When Codex is over its usage limit, and only then,
   Claude Opus 5.5 runs the same review, read-only; the output names the reviewer that ran. `--pr <n>` writes the
   result into the PR body, with `Clean head:` naming HEAD only for a small, low-risk change with nothing counted, or,
-  on the one `--last` re-review of a fixed head, with no P0 or P1 left.
+  on the one `--last` re-review of a fixed head, with no P0 or P1 left. Needs `node`, `perl`, `git`, the `codex` CLI and, for `--pr`, `gh`.
 
 ## Principles
 
