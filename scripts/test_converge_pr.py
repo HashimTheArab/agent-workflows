@@ -554,17 +554,18 @@ class ConvergeBotsTest(unittest.TestCase):
         self.git("commit", "-q", "-m", "move")
         out = self.run_workflow([[]], base="base4", skipSizeCheck=False, size=SIZE)
         self.assertIn("Not small: 0 non-test lines (0 added, 0 deleted, 24 moved; 4 files)", out["result"]["review"])
-        # An unchanged row between two short guards keeps them apart even when git joins the hunks.
+        # An unchanged blank row between two short guards keeps them apart, whatever the user's diff settings.
         g1, g2 = "\tif a {\n\t\treturn 1\n\t}\n\tdone()\n", "\tif b {\n\t\treturn 2\n\t}\n\tdone()\n"
-        (self.wt / "f.go").write_text(f"func f() {{\n{g1}\tcallF()\n{g2}}}\n")
-        (self.wt / "g.go").write_text("func g() {\n\tcallG()\n}\n")
+        (self.wt / "f.go").write_text(f"func f() {{\n{g1}\n{g2}}}\n")
+        (self.wt / "g.go").write_text("func g() {\n\n}\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "guards")
         self.git("branch", "base5")
-        (self.wt / "f.go").write_text("func f() {\n\tcallF()\n}\n")
-        (self.wt / "g.go").write_text(f"func g() {{\n{g1}\tcallG()\n{g2}}}\n")
+        (self.wt / "f.go").write_text("func f() {\n\n}\n")
+        (self.wt / "g.go").write_text(f"func g() {{\n{g1}\n{g2}}}\n")
         self.git("commit", "-q", "-am", "swap")
         self.git("config", "diff.interHunkContext", "1")
+        self.git("config", "diff.suppressBlankEmpty", "true")
         out = self.run_workflow([[]], base="base5", skipSizeCheck=False, size=SIZE)
         self.assertIn("Not small: 16 non-test lines (8 added, 8 deleted, 0 moved; 2 files)", out["result"]["review"])
 

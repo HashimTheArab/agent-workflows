@@ -83,8 +83,7 @@ function mark(U, s, n,   k) { for (k = 0; k < n; k++) U[s + k] = 1 }
 h && /^(new|deleted) file mode / { w = 1; next }
 /^@@/ { g++; h = 0; next }
 h { next }
-/^ / { g++; s = ""; next } # a context row (diff.interHunkContext) splits runs like a hunk boundary
-/^\\/ { if (s == "-") D[d] = D[d] "\n\\"; else if (s == "+") A[a] = A[a] "\n\\"; next }
+/^\\/ { if (s == "-") D[d] = D[d] "\n\\"; else A[a] = A[a] "\n\\"; next }
 /^-/ { s = "-"; D[++d] = substr($0, 2); DG[d] = g; if (w) { if (!(g in DS)) DS[g] = d; DN[g]++ } next }
 /^\+/ { s = "+"; A[++a] = substr($0, 2); AG[a] = g; if (w) { if (!(g in AS)) AS[g] = a; AN[g]++ } next }
 END {
@@ -97,8 +96,8 @@ END {
     if (AG[j] != AG[j + K - 1] || used(AU, j, K)) continue
     t = A[j]; for (k = 1; k < K; k++) t = t SUBSEP A[j + k]
     while (W[t] && used(DU, W[t], K)) W[t] = NX[W[t]] # a used start never frees up
-    L = 0 # the candidate that runs longest, so runs sharing a prefix pair with their own continuation
-    for (e = W[t]; e; e = NX[e]) {
+    L = z = 0 # the longest of at most 16 candidates, so runs sharing a prefix pair with their own continuation
+    for (e = W[t]; e && ++z <= 16; e = NX[e]) {
       if (used(DU, e, K)) continue
       for (r = K; j + r <= a && AG[j + r] == AG[j] && DG[e + r] == DG[e] && !AU[j + r] && !DU[e + r] && A[j + r] == D[e + r]; r++);
       if (r > L) { L = r; i = e }
@@ -113,7 +112,7 @@ END {
 const nonTestLines = async (label, phase) => {
   const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
   const paths = `${BASE}...HEAD -- . ${skip.map((p) => q(`:(exclude,literal)${p}`)).join(' ')}`
-  const run = await sh(label, `set -o pipefail; cd ${WTQ} && c="$(git -c core.quotePath=false diff --no-renames --no-color --no-ext-diff -U0 ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "$c $n"`, phase)
+  const run = await sh(label, `set -o pipefail; cd ${WTQ} && c="$(git -c core.quotePath=false diff --no-renames --no-color --no-ext-diff -U0 --inter-hunk-context=0 ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "$c $n"`, phase)
   const [added, deleted, moved, files] = run.output.trim().split('\n').pop().split(' ').map(Number)
   if (run.exitCode !== 0 || ![added, deleted, moved, files].every(Number.isFinite)) throw new Error(`${label} failed\n${run.output.slice(-800)}`)
   return { lines: added + deleted, added, deleted, moved, files }
