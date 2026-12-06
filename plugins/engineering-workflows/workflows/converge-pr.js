@@ -24,6 +24,8 @@ const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The same script a small change's session runs; it ships in the marketplace checkout, beside this plugin.
 const REVIEWER = '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
+// The script names the reviewer that ran: Claude takes over only while Codex is over its usage limit.
+const WHO = { codex: 'Codex', claude: 'Claude Opus (Codex over its limit)' }
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
@@ -180,7 +182,7 @@ try {
   const codex = async (label, { since, gate, count } = {}) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
     const r = await sh(label, `set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"${gate ? ` && ok="$g/converge-gate-$(git rev-parse HEAD).ok" && { [ -f "$ok" ] || { ( ${GATE}
-) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; }` : ''}${count ? ` && ${countCmd(BASE)}` : ''} && node ${REVIEWER} ${BASE} --wait 240${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, risky, risk, out: $f, findings: [.findings[] | {severity, file, line, title: .title[:200]}]}' ${f}`, 'Review')
+) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; }` : ''}${count ? ` && ${countCmd(BASE)}` : ''} && node ${REVIEWER} ${BASE} --wait 240${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, reviewer, risky, risk, out: $f, findings: [.findings[] | {severity, file, line, title: .title[:200]}]}' ${f}`, 'Review')
     if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode})${/GATE FAILED/.test(r.output) ? ': gate failed' : ''}\n${r.output.slice(-1500)}`)
     const line = r.output.split('\n').reverse().find((l) => l.startsWith('{"head"'))
     const v = line && JSON.parse(line)
@@ -343,7 +345,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const r = roundsUsed + 1, head = cx.head
     const found = [
       ...carried.map((f) => ({ before: head, ...f })),
-      ...cx.findings.map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head, scenario: `Codex's full finding is .findings[${i}] in ${cx.out}` })),
+      ...cx.findings.map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head, scenario: `The full finding is .findings[${i}] in ${cx.out}` })),
       ...dp.map((f, i) => ({ ...f, id: `D${r}.${i + 1}`, before: head })),
     ]
     // The round counts once both reviews of this head are in.
@@ -352,7 +354,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const open = found.filter((f) => f.mustFix || f.severity !== 'P3')
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
-    history.push(`Round ${r} at ${head.slice(0, 12)}: Codex ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
+    history.push(`Round ${r} at ${head.slice(0, 12)}: ${WHO[cx.reviewer] || cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) break
 

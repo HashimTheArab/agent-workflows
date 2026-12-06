@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // codex-review <base> [--since <sha>] [--pr <n> [--last]] [--wait <sec>]: one Codex (gpt-6.2-sol, high) review of the
-// pushed, clean HEAD of the checkout it runs in. Prints {head, base, since, risky, risk, counted, findings}; counted
-// leaves out P3. --since reviews only what changed after that commit. --pr writes the result into the PR body's review
+// pushed, clean HEAD of the checkout it runs in; when Codex is over its usage or rate limit, and only then, a fresh
+// Claude Opus 5.5 (high) runs the same review. Prints {head, base, since, reviewer, risky, risk, counted, findings};
+// reviewer is "codex" or "claude", and counted leaves out P3. --since reviews only what changed after that commit. --pr writes the result into the PR body's review
 // section, with a Clean head line naming HEAD only when nothing counts; with --last (the re-review after the one fix
 // round), when no P0 or P1 is left, listing the rest as remaining. Exit 75: still running, run the same command again;
 // 3: no usable review; 2: refused.
@@ -9,7 +10,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 
-const MODEL = 'gpt-6.2-sol'
+const MODEL = 'gpt-6.2-sol', FALLBACK = 'claude-opus-5-5'
+const NAMES = { codex: `Codex (${MODEL}, high)`, claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 const die = (code, msg) => { process.stderr.write(`${msg}\n`); process.exit(code) }
 const run = (cmd, args, opts = {}) => {
@@ -54,18 +56,28 @@ A finding needs a realistic trigger (who or what hits it) and a material effect,
 Return head: the full HEAD SHA you reviewed. findings: severity, file relative to the repository root, line (0 if none), title, and scenario: who hits it, the trigger and the effect. risky: true if the whole change (git diff ${base}...HEAD) changes state, concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a dependency, or re-derives data another component already serves, or if you are unsure; risk: which, in a few words, or "none".`
   fs.writeFileSync(at('prompt.md'), prompt)
   fs.writeFileSync(at('schema.json'), JSON.stringify(REVIEW))
-  let r = null
-  for (let i = 1; i <= 2 && !r; i++) {
+  // An empty, prose or wrong-commit answer is no review.
+  const usable = (v) => v && v.head === head && Array.isArray(v.findings) ? v : null
+  const parse = (text, pick = (v) => v) => { try { return usable(pick(JSON.parse(text))) } catch { return null } }
+  let r = null, reviewer = 'codex', limited = false
+  for (let i = 1; i <= 2 && !r && !limited; i++) {
     fs.rmSync(at('answer.json'), { force: true })
     const c = spawnSync('codex', ['exec', '--sandbox', 'read-only', '-m', MODEL, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', at('answer.json'), '--', prompt],
       { stdio: ['ignore', 'ignore', fs.openSync(at(`codex${i}.log`), 'w')], timeout: 3 * 3600000 })
-    try { r = c.status === 0 ? JSON.parse(read(at('answer.json'))) : null } catch { r = null }
-    // An empty, prose or wrong-commit answer is no review.
-    if (!r || r.head !== head || !Array.isArray(r.findings)) r = null
+    r = c.status === 0 ? parse(read(at('answer.json'))) : null
+    limited = !r && /usage limit|rate.?limit|too many requests|\b429\b/i.test(read(at(`codex${i}.log`)))
+  }
+  // Read-only tools in the same detached copy; it sees nothing of the other reviewer's work.
+  for (let i = 1; i <= 2 && !r && limited; i++) {
+    reviewer = 'claude'
+    const c = spawnSync('claude', ['-p', '--model', FALLBACK, '--effort', 'high', '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
+      '--allowedTools', 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(git status:*)', '--disallowedTools', 'Edit,Write,NotebookEdit', '--', prompt],
+    { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', fs.openSync(at(`claude${i}.log`), 'w')], timeout: 3 * 3600000 })
+    r = c.status === 0 ? parse(c.stdout, (v) => v.structured_output) : null
   }
   spawnSync('git', ['worktree', 'remove', '--force', tree])
-  if (!r) die(3, `no usable review after two tries: ${dir}`)
-  console.log(JSON.stringify({ head, base, since, risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
+  if (!r) die(3, `no usable review after two tries${limited ? ' (Codex was over its usage limit; Claude also failed)' : ''}: ${dir}`)
+  console.log(JSON.stringify({ head, base, since, reviewer, risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
@@ -97,7 +109,7 @@ if (o['--pr']) {
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and only a P0 or P1 keeps the head unclean.
   const blocks = o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
-  const said = `Codex (${MODEL}, high) reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
+  const said = `${NAMES[v.reviewer]} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   const section = [START, '### Review', '', said, ...lines, `Clean head: ${blocks || since ? 'none yet' : head}`, END].join('\n')
   const body = (pr.body || '').replace(/\r/g, '')
   const s = body.split('\n').indexOf(START), e = body.split('\n').indexOf(END)

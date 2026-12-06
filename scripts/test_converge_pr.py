@@ -51,7 +51,7 @@ async function agent(prompt, { label }) {
     if (c) {
       const findings = (S.codex || {})[c[1]] || [], risk = S.risk || { risky: true, reason: 'changes state' }
       fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
-        : { head, base: '', since: '', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
+        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
     }
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
     // A model relaying the output may swap two opaque ids.
@@ -198,7 +198,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, aliases: str = "", zsh: bool = False, **args) -> dict:
+                     codex_fail: list | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "codex", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -207,7 +207,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "codexFail": codex_fail or [], "aliases": aliases, "zsh": zsh, "home": str(self.home),
+            "codexFail": codex_fail or [], "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -685,6 +685,10 @@ class ConvergeBotsTest(unittest.TestCase):
                                 size={**SIZE, "smallestLines": 1}, fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertIn("Not small: 1 non-test lines", out["result"]["review"])
+
+    def test_the_record_names_the_reviewer_that_ran(self) -> None:
+        out = self.run_workflow([[]], reviewer="claude", codex={"1": [{"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}]})
+        self.assertIn("Round 1 at aaaaaaaaaaaa: Claude Opus (Codex over its limit) 1, Opus 0", out["result"]["review"])
 
     def test_small_clean_change_takes_four_agents(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"})

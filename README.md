@@ -34,7 +34,9 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
   the `codex` CLI, `gh`, `jq` and the marketplace checkout at `~/.claude/plugins/marketplaces/hashim-workflows`.
 - [`scripts/codex-review.js`](scripts/codex-review.js): the one Codex review a small change gets from the session
   that built it, and the review `converge-pr` runs each round. It reviews the pushed, clean HEAD in a detached copy and
-  prints the findings as JSON; exit 75 means it is still running, so run it again. `--pr <n>` writes the result into
+  prints the findings as JSON; exit 75 means it is still running, so run it again. When Codex is over its usage or
+  rate limit, and only then, a fresh Claude Opus 5.5 at high effort runs the same review; the output and the PR body
+  name the reviewer that ran. `--pr <n>` writes the result into
   the PR body, with `Clean head:` naming HEAD only when nothing counts.
 
 ## Principles

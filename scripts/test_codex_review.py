@@ -16,9 +16,16 @@ SCRIPT = Path(__file__).resolve().parent / "codex-review.js"
 CODEX = """#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
 echo "$c" >> "$FAKE/calls"
+[ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
 [ ! -f "$FAKE/sleep" ] || sleep "$(cat "$FAKE/sleep")"
 h="$(git -C "$c" rev-parse HEAD)"; [ ! -f "$FAKE/wrong" ] || h=0000
 sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
+"""
+# Answers like `claude -p --output-format json` with the same answer as structured_output, and logs its arguments.
+CLAUDE = """#!/bin/sh
+echo "$*" | tr '\\n' ' ' >> "$FAKE/claude-calls"; echo >> "$FAKE/claude-calls"
+[ ! -f "$FAKE/claude-fails" ] || exit 1
+sed "s/HEAD_SHA/$(git rev-parse HEAD)/" "$FAKE/answer.json" | jq -c '{is_error: false, structured_output: .}'
 """
 GH = """#!/bin/sh
 case "$*" in
@@ -39,7 +46,7 @@ class CodexReviewTest(unittest.TestCase):
         self.fake.mkdir()
         bin_ = self.tmp / "bin"
         bin_.mkdir()
-        for name, text in (("codex", CODEX), ("gh", GH)):
+        for name, text in (("codex", CODEX), ("claude", CLAUDE), ("gh", GH)):
             (bin_ / name).write_text(text)
             (bin_ / name).chmod(0o755)
         self.env = {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "FAKE": str(self.fake),
@@ -82,7 +89,8 @@ class CodexReviewTest(unittest.TestCase):
         r = self.review()
         self.assertEqual(r.returncode, 0, r.stderr)
         v = json.loads(r.stdout)
-        self.assertEqual((v["head"], v["base"], v["counted"], v["risky"]), (self.git("rev-parse", "HEAD"), self.base, 1, True))
+        self.assertEqual((v["head"], v["base"], v["counted"], v["risky"], v["reviewer"]), (self.git("rev-parse", "HEAD"), self.base, 1, True, "codex"))
+        self.assertEqual(self.claude_calls(), [])
         self.assertEqual(v["findings"], [P2, P3])
         # Codex reads a detached checkout, never the worktree, which may change while it runs; the copy is removed.
         self.assertNotEqual(Path(self.calls()[0]).resolve(), self.wt.resolve())
@@ -90,6 +98,27 @@ class CodexReviewTest(unittest.TestCase):
         # The same head and base print the finished review again without another Codex run.
         self.assertEqual(json.loads(self.review().stdout), v)
         self.assertEqual(len(self.calls()), 1)
+
+    def claude_calls(self) -> list[str]:
+        f = self.fake / "claude-calls"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_claude_reviews_only_when_codex_is_over_its_limit(self) -> None:
+        (self.fake / "limit").write_text("You've hit your usage limit. Try again at Dec 11th.")
+        self.answer([P2])
+        r = self.review("--pr", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = json.loads(r.stdout)
+        self.assertEqual((v["reviewer"], v["findings"], v["counted"]), ("claude", [P2], 1))
+        self.assertEqual(len(self.calls()), 1)  # no second Codex try against a limit
+        self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
+        self.assertIn("Claude Opus 5.5 (high; Codex was over its usage limit) reviewed", (self.fake / "body.md").read_text())
+        # Any other Codex failure is no review; Claude does not stand in for it.
+        (self.fake / "limit").write_text("stream disconnected")
+        (self.wt / "a.go").write_text("c\n")
+        self.commit("other")
+        self.assertEqual(self.review().returncode, 3)
+        self.assertEqual(len(self.claude_calls()), 1)
 
     def test_a_long_review_exits_75_and_a_rerun_collects_it(self) -> None:
         (self.fake / "sleep").write_text("3")
