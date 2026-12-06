@@ -112,7 +112,7 @@ even when the owner raises it mid-review, unless the owner explicitly re-scopes 
 
 ## Finish and release
 
-- End at a ready PR, or (Codex only) at an open PR with the line asking the owner to say `review`. Its body holds the done lines, budget against actual size, checks that were weakened or
+- End at a ready PR, at an open PR handed back with why it is not ready, or (Codex only) at an open PR with the line asking the owner to say `review`. Its body holds the done lines, budget against actual size, checks that were weakened or
   skipped, and open findings. Merge and force-push only on the owner's word.
 - The body also states the strongest check the change reached: on a device, by test, by type-check or build only, or
   blocked. Anything short of a device check on something players see means a device check is owed.
