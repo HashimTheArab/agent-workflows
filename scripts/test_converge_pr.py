@@ -55,7 +55,8 @@ async function agent(prompt, { label, agentType }) {
         : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
     }
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
-    if (/^gate /.test(label)) r.output = r.output.replace(/^GATED=\w+$/m, `GATED=${head}`) // the commit the fake PR is at
+    // The commit the fake PR is at, or the one a scenario says the gate saw before HEAD moved.
+    if (/^(gate |codex r)/.test(label)) r.output = r.output.replace(/^GATED=\w+$/m, `GATED=${(S.gatedHead || {})[label] || head}`)
     // A model relaying the output may swap two opaque ids.
     if (S.garble && /^read bot/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
     return r
@@ -95,7 +96,8 @@ case "$1 $2" in
     *body*) n=$(( $(cat "$FAKE/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/views"
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
-  "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md" ;;
+  "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md"
+             [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; } ;;
   "auth git-credential") cat > /dev/null; echo username=x-access-token; echo password=GHTOKEN ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
@@ -200,7 +202,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", **args) -> dict:
+                     codex_fail: list | None = None, gated_head: dict | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -209,7 +211,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "codexFail": codex_fail or [], "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
+            "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -362,6 +364,19 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertIn("Rounds used: 1 of 3. Ready.", r["review"])
             self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
             (self.fake / fail).unlink()
+
+    def test_a_push_during_the_ready_write_is_not_recorded_ready(self) -> None:
+        (self.fake / "edit.moves").touch()
+        r = self.run_workflow([[]])["result"]
+        self.assertFalse(r["ready"], r)
+        self.assertIn("moved to " + "e" * 40, r["handBack"])
+        self.assertIn("Clean head: none yet\n", (self.fake / "body.md").read_text())
+
+    def test_a_review_of_another_commit_than_the_gated_one_is_refused(self) -> None:
+        # HEAD moved between the gate and the review: the reviewed head never passed the gate.
+        r = self.run_workflow([[]], gated_head={"codex r1": "c" * 40})["result"]
+        self.assertFalse(r["ready"], r)
+        self.assertIn("codex r1 reviewed " + "a" * 40 + ", but the gate passed on " + "c" * 40, r["handBack"])
 
     def test_review_section_is_written_to_the_pr_body_and_read_back(self) -> None:
         body = self.fake / "body.md"

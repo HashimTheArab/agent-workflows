@@ -136,6 +136,33 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout)["findings"], [])
         self.assertEqual(len(self.calls()), 1)
 
+    def test_concurrent_callers_share_one_review(self) -> None:
+        (self.fake / "sleep").write_text("1")
+        ps = [subprocess.Popen(["node", str(SCRIPT), self.base], cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(6)]
+        outs = [(p.wait(), p.stdout.read(), p.stderr.read()) for p in ps]
+        self.assertEqual([c for c, _, _ in outs], [0] * 6, outs)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len({o for _, o, _ in outs}), 1)
+
+    def test_the_worker_reviews_the_head_its_caller_checked(self) -> None:
+        # A commit pushed as the worker starts must not become the reviewed head.
+        real = shutil.which("git")
+        wrapper = Path(self.env["PATH"].split(os.pathsep)[0]) / "git"
+        wrapper.write_text(f"""#!/bin/sh
+if [ -f "$FAKE/move" ] && ps -o args= -p $PPID | grep -q -- --now; then
+  rm "$FAKE/move"; {real} -C "{self.wt}" commit -q --allow-empty -m moved && {real} -C "{self.wt}" push -q origin main
+fi
+exec {real} "$@"
+""")
+        wrapper.chmod(0o755)
+        head = self.git("rev-parse", "HEAD")
+        (self.fake / "move").touch()
+        r = self.review()
+        self.assertFalse((self.fake / "move").exists())
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["head"], head)
+
     def test_an_answer_about_another_commit_is_no_review(self) -> None:
         (self.fake / "wrong").touch()
         r = self.review()
