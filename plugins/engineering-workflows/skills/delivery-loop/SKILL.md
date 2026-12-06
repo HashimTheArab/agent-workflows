@@ -13,7 +13,7 @@ rollout, merge rights) and the owner's global rules win where they say more.
 These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`. Edit them only here.
 
 <!-- agents-block:start -->
-- Every code PR goes through the `converge-pr` workflow (the `delivery-loop` skill, engineering-workflows) before anyone calls it ready or merges it; a review by hand or a lone Codex pass is not it, and a brief to another agent names `converge-pr`. Being asked for the work is the go-ahead: Claude runs it itself and never waits for the owner to start it. An agent that cannot run it (Codex, or a Claude session where it will not start) ends with the PR open and "PR <url> is open; say `review` to run converge-pr". This repo's own rules add gates, device checks and rollout.
+- A small change (at most 50 non-test lines; no state, concurrency, persistence, protocol, security, dependency or public-contract change) runs no workflow: the session asked for it builds it, opens the PR and runs one Codex review of the pushed head, `node ~/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js <base> --pr <number>` (exit 75: run it again). It fixes each counted finding and reruns it on the new head; the PR's final head has that review with nothing counted, at most 3 runs, else hand back. Every other code PR goes through the `converge-pr` workflow (the `delivery-loop` skill, engineering-workflows) before anyone calls it ready or merges it; a review by hand is not it, and a brief to another agent names `converge-pr`. Being asked for the work is the go-ahead: Claude runs either itself and never waits for the owner. An agent that cannot run converge-pr (Codex, or a Claude session where it will not start) ends with the PR open and "PR <url> is open; say `review` to run converge-pr". This repo's own rules add gates, device checks and rollout.
 - Only the owner's explicit words skip it ("hurry" does not), recorded in the PR body as "Loop skipped by owner:" followed by their words, quoted. A failed run is fixed and rerun, else handed back, never finished by hand. A taken-over or stacked PR, or a merge that resolved conflicts, needs a review of that head: converge-pr if no round was used, otherwise hand it back to the owner.
 - Before code: decide where the change belongs: the component that already owns the data it needs, in any repo. Then at most 5 done lines that state outcomes, never mechanisms, and optionally a size budget (lines, files, new concepts), never a gate. Only the owner's own words settle a product decision; decide the rest yourself and report it.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
@@ -23,14 +23,14 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options. The agent session that wrote a step never judges it; a fresh agent judges it, and it may run the same model.
 - A finding needs a realistic trigger and a material effect. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Review bots are advisory and start no round. On the final head, wait a bounded time for them and settle each open thread; a silent bot does not block "ready".
-- Where the repo runs the Review record check, never report a PR ready or merge it while that check is not green on the current head. Never hand-type a `Clean head` SHA: converge-pr writes it, and only the owner writes `owner-accepted <SHA>`. An owed device check blocks the release.
+- Where the repo runs the Review record check, never report a PR ready or merge it while that check is not green on the current head. Never hand-type a `Clean head` SHA: converge-pr or the review script writes it, and only the owner writes `owner-accepted <SHA>`. An owed device check blocks the release.
 - A PR body ends with a line naming the agent and model that built it, such as "Built by Claude Opus 5.5" or "Built by Codex GPT-6.2 Sol". Name each one when several built it.
 <!-- agents-block:end -->
 
 ## Scale
 
-A small, low-risk change (at most 50 non-test lines, no state, concurrency, persistence, protocol, security or
-public-contract change; the PR body says so) keeps the done lines inline, skips the design note and the size check, and gets one review round. A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
+A small change (the agents block defines it; the PR body says so) keeps the done lines inline, skips the design note and the
+size check, and gets the session's one Codex review; `converge-pr` on one runs only that review (four agents when clean). A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
 
 ## Cut
 
