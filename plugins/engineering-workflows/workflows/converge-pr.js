@@ -77,31 +77,34 @@ const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD
 // Prints added, deleted and moved. A moved line belongs to a whole file that reappears unchanged, or to a run of at least
 // 8 lines that reappears in order; shorter runs are edits, so boilerplate shared by unrelated hunks is not a move. Each line
 // pairs once. A "\ No newline" marker is part of its line's text, so an end-of-file newline edit is not a move.
+// Whole files match by blob ID: building a key from every line is quadratic in awk.
 const MOVED = String.raw`function used(U, s, n,   k) { for (k = 0; k < n; k++) if (U[s + k]) return 1; return 0 }
 function mark(U, s, n,   k) { for (k = 0; k < n; k++) U[s + k] = 1 }
-/^diff --git / { g++; w = 0; h = 1; next }
-h && /^(new|deleted) file mode / { w = 1; next }
+/^diff --git / { g++; w = ""; h = 1; next }
+h && /^index / { p = index($2, ".."); o = substr($2, 1, p - 1); n = substr($2, p + 2); w = o ~ /^0+$/ ? n : n ~ /^0+$/ ? o : ""; next }
 /^@@/ { g++; h = 0; next }
 h { next }
 /^\\/ { if (s == "-") D[d] = D[d] "\n\\"; else A[a] = A[a] "\n\\"; next }
-/^-/ { s = "-"; D[++d] = substr($0, 2); DG[d] = g; if (w) { if (!(g in DS)) DS[g] = d; DN[g]++ } next }
-/^\+/ { s = "+"; A[++a] = substr($0, 2); AG[a] = g; if (w) { if (!(g in AS)) AS[g] = a; AN[g]++ } next }
+/^-/ { s = "-"; D[++d] = substr($0, 2); DG[d] = g; if (w != "") { if (!(g in DS)) { DS[g] = d; BL[g] = w } DN[g]++ } next }
+/^\+/ { s = "+"; A[++a] = substr($0, 2); AG[a] = g; if (w != "") { if (!(g in AS)) { AS[g] = a; BL[g] = w } AN[g]++ } next }
 END {
   K = 8
-  for (x in DS) { t = ""; for (i = DS[x]; i < DS[x] + DN[x]; i++) t = t SUBSEP D[i]; F[t] = F[t] " " x }
-  for (y in AS) { t = ""; for (j = AS[y]; j < AS[y] + AN[y]; j++) t = t SUBSEP A[j]
-    n = split(F[t], c, " "); for (k = 1; k <= n; k++) if (DN[c[k]] == AN[y] && !used(DU, DS[c[k]], AN[y])) { mark(DU, DS[c[k]], AN[y]); mark(AU, AS[y], AN[y]); m += AN[y]; break } }
+  for (x in DS) F[BL[x]] = F[BL[x]] " " x
+  for (y in AS) { n = split(F[BL[y]], c, " "); for (k = 1; k <= n; k++) if (DN[c[k]] == AN[y] && !used(DU, DS[c[k]], AN[y])) { mark(DU, DS[c[k]], AN[y]); mark(AU, AS[y], AN[y]); m += AN[y]; break } }
   for (i = d - K + 1; i >= 1; i--) if (DG[i] == DG[i + K - 1] && !used(DU, i, K)) { t = D[i]; for (k = 1; k < K; k++) t = t SUBSEP D[i + k]; NX[i] = W[t]; W[t] = i }
   for (j = 1; j + K - 1 <= a; j++) {
     if (AG[j] != AG[j + K - 1] || used(AU, j, K)) continue
     t = A[j]; for (k = 1; k < K; k++) t = t SUBSEP A[j + k]
     while (W[t] && used(DU, W[t], K)) W[t] = NX[W[t]] # a used start never frees up
-    L = z = 0 # the longest of at most 16 candidates, so runs sharing a prefix pair with their own continuation
+    # The longest of at most 16 candidates, and of equally long ones the one whose own run ends there too, so runs sharing
+    # a prefix pair with their own continuation and an intact shorter block does not take a longer one's prefix.
+    L = X = z = 0
     for (e = W[t]; e && ++z <= 16; e = NX[e]) {
       if (used(DU, e, K)) continue
       for (r = K; j + r <= a && AG[j + r] == AG[j] && DG[e + r] == DG[e] && !AU[j + r] && !DU[e + r] && A[j + r] == D[e + r]; r++);
-      if (r > L) { L = r; i = e }
-      if (!(j + L <= a && AG[j + L] == AG[j] && !AU[j + L])) break
+      x = 2 * r + !(DG[e + r] == DG[e] && !DU[e + r])
+      if (x > X) { X = x; L = r; i = e }
+      if (X % 2 && !(j + L <= a && AG[j + L] == AG[j] && !AU[j + L])) break
     }
     if (!L) continue
     mark(DU, i, L); mark(AU, j, L); m += L; j += L - 1
@@ -112,7 +115,7 @@ END {
 const nonTestLines = async (label, phase) => {
   const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
   const paths = `${BASE}...HEAD -- . ${skip.map((p) => q(`:(exclude,literal)${p}`)).join(' ')}`
-  const run = await sh(label, `set -o pipefail; cd ${WTQ} && c="$(git -c core.quotePath=false diff --no-renames --no-color --no-ext-diff -U0 --inter-hunk-context=0 ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "$c $n"`, phase)
+  const run = await sh(label, `set -o pipefail; cd ${WTQ} && c="$(git -c core.quotePath=false diff --no-renames --no-color --no-ext-diff --full-index -U0 --inter-hunk-context=0 ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "$c $n"`, phase)
   const [added, deleted, moved, files] = run.output.trim().split('\n').pop().split(' ').map(Number)
   if (run.exitCode !== 0 || ![added, deleted, moved, files].every(Number.isFinite)) throw new Error(`${label} failed\n${run.output.slice(-800)}`)
   return { lines: added + deleted, added, deleted, moved, files }
