@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -81,6 +84,7 @@ case "$1 $2" in
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
   "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md" ;;
+  "auth git-credential") cat > /dev/null; echo username=x-access-token; echo password=GHTOKEN ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
@@ -98,6 +102,29 @@ def thread(i: int, body: str, author: dict | None = None) -> dict:
     author = author or {"__typename": "Bot", "login": "coderabbitai"}
     return {"id": f"PRRT_{i}", "isResolved": False, "path": "a.go", "line": 10 + i,
             "comments": {"nodes": [{"author": author, "body": body}]}}
+
+
+def auth_server(test: unittest.TestCase) -> tuple[str, list[str]]:
+    """Serves 401 to every request; returns its URL and the "path credentials" each request sent."""
+    seen: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            auth = self.headers.get("Authorization", "")
+            seen.append(f"{self.path.split('/info/')[0]} {base64.b64decode(auth[6:]).decode() if auth else ''}")
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    test.addCleanup(srv.server_close)
+    test.addCleanup(srv.shutdown)
+    return f"http://127.0.0.1:{srv.server_address[1]}", seen
 
 
 def disp(id_: str, action: str, **extra) -> dict:
@@ -157,7 +184,8 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.tmp / "harness.cjs").write_text(HARNESS)
         out = subprocess.run(["node", str(self.tmp / "harness.cjs"), str(WORKFLOW), str(self.tmp / "scen.json")],
                              check=True, capture_output=True, text=True,
-                             env={**os.environ, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null"})
+                             env={**os.environ, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
+                                  "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
@@ -621,6 +649,43 @@ exec {shutil.which("git")} "$@"
         (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
         out = self.run_workflow([[]], base="base", risk={"risky": False, "reason": "none"}, skipSizeCheck=False, size=SIZE)
         self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
+
+    def test_base_fetch_uses_gits_own_credentials_before_gh(self) -> None:
+        url, seen = auth_server(self)
+        (self.fake / "url").write_text(f"{url}/up/r/pull/7\n")
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True)
+        git("config", "credential.helper", "")  # no keychain
+        git("config", "--add", "credential.helper", "!f() { echo username=me; echo password=GITPASS; }; f")
+        self.assertIn("fetch base failed", self.run_workflow([[]])["result"]["handBack"])
+        self.assertEqual(set(seen), {"/up/r ", "/up/r me:GITPASS"})
+        git("config", "--unset-all", "credential.helper", "GITPASS")
+        seen.clear()
+        self.run_workflow([[]])
+        self.assertEqual(set(seen), {"/up/r ", "/up/r x-access-token:GHTOKEN"})
+
+    def test_base_fetch_leaves_submodules_alone(self) -> None:
+        url, seen = auth_server(self)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, env=env, capture_output=True, text=True).stdout.strip()
+        sub, parent, clone = self.tmp / "sub", self.tmp / "parent", self.tmp / "clone"
+        git(self.tmp, "init", "-q", "-b", "main", str(sub))
+        git(sub, "commit", "-q", "--allow-empty", "-m", "s1")
+        git(self.wt, "-c", "protocol.file.allow=always", "submodule", "-q", "add", str(sub), "sub")
+        git(self.wt, "commit", "-q", "-m", "sub")
+        git(self.wt, "branch", "base")
+        git(self.tmp, "clone", "-q", "--bare", str(self.wt), str(parent))
+        git(sub, "commit", "-q", "--allow-empty", "-m", "s2")  # a commit the worktree's submodule lacks
+        git(self.tmp, "clone", "-q", "-b", "base", str(parent), str(clone))
+        git(clone, "update-index", "--cacheinfo", f"160000,{git(sub, 'rev-parse', 'HEAD')},sub")
+        git(clone, "commit", "-q", "-m", "bump")
+        git(clone, "push", "-q", "origin", "base")
+        git(self.wt / "sub", "remote", "set-url", "origin", f"{url}/sub")  # on another host
+        git(self.wt, "config", f"url.{parent}.insteadOf", "https://github.com/up/r")
+        (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
+        out = self.run_workflow([[]], base="base")
+        self.assertEqual(seen, [])
+        self.assertIn(f"--base {git(clone, 'rev-parse', 'HEAD')} ", out["prompts"]["codex review r1"])
 
     def test_fetch_head_base_is_the_callers(self) -> None:
         self.size_repo()
