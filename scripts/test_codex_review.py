@@ -1,0 +1,238 @@
+"""Runs scripts/codex-review.js against a real git repo with a fake codex and gh."""
+
+from __future__ import annotations
+
+import json
+import re
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).resolve().parent / "codex-review.js"
+WORKFLOW = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
+CODEX_NAME, CLAUDE_NAME = "Codex (gpt-6.2-sol, high)", "Claude Opus 5.5 (high; Codex was over its usage limit)"
+# Answers with $FAKE/answer.json, HEAD_SHA replaced by the checkout's HEAD, and logs the directory it reviewed.
+CODEX = """#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
+echo "$c" >> "$FAKE/calls"
+[ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
+[ ! -f "$FAKE/sleep" ] || sleep "$(cat "$FAKE/sleep")"
+h="$(git -C "$c" rev-parse HEAD)"; [ ! -f "$FAKE/wrong" ] || h=0000
+sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
+"""
+# Answers like `claude -p --output-format json` with the same answer as structured_output, and logs its arguments.
+CLAUDE = """#!/bin/sh
+echo "$*" | tr '\\n' ' ' >> "$FAKE/claude-calls"; echo >> "$FAKE/claude-calls"
+[ ! -f "$FAKE/claude-fails" ] || exit 1
+sed "s/HEAD_SHA/$(git rev-parse HEAD)/" "$FAKE/answer.json" | jq -c '{is_error: false, structured_output: .}'
+"""
+GH = """#!/bin/sh
+case "$*" in
+  *"pr view"*) jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" '{body: $b, headRefOid: $h, baseRefOid: $o}' ;;
+  *"pr edit"*) cp "$5" "$FAKE/body.md" ;;
+esac
+"""
+P2 = {"severity": "P2", "file": "a.go", "line": 3, "title": "bug", "scenario": "s"}
+P3 = {"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}
+
+
+@unittest.skipUnless(shutil.which("node") and shutil.which("jq") and shutil.which("git"), "needs node, jq and git")
+class CodexReviewTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        for name, text in (("codex", CODEX), ("claude", CLAUDE), ("gh", GH)):
+            (bin_ / name).write_text(text)
+            (bin_ / name).chmod(0o755)
+        self.env = {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "FAKE": str(self.fake),
+                    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        self.wt = self.tmp / "wt"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.tmp / "up.git")], check=True, env=self.env)
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "up.git"), str(self.wt)], check=True, env=self.env, capture_output=True)
+        self.git("commit", "-q", "--allow-empty", "-m", "base")
+        self.git("push", "-q", "origin", "main")
+        self.base = self.git("rev-parse", "HEAD")
+        (self.fake / "prbase").write_text(self.base)
+        (self.wt / "a.go").write_text("a\n")
+        self.commit("change")
+        self.answer([])
+        (self.fake / "body.md").write_text("Intro\n")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.wt), *args], check=True, env=self.env, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, msg: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", msg)
+        self.git("push", "-q", "origin", "main")
+        head = self.git("rev-parse", "HEAD")
+        (self.fake / "prhead").write_text(head)
+        return head
+
+    def answer(self, findings: list, risky: bool = False) -> None:
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "risky": risky, "risk": "none", "findings": findings}))
+
+    def review(self, *args: str, base: str = "") -> subprocess.CompletedProcess:
+        return subprocess.run(["node", str(SCRIPT), base or self.base, *args], cwd=self.wt, env=self.env, capture_output=True, text=True)
+
+    def calls(self) -> list[str]:
+        f = self.fake / "calls"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_prints_the_findings_and_counts_all_but_p3(self) -> None:
+        self.answer([P2, P3], risky=True)
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = json.loads(r.stdout)
+        self.assertEqual((v["head"], v["base"], v["counted"], v["risky"], v["reviewer"]), (self.git("rev-parse", "HEAD"), self.base, 1, True, CODEX_NAME))
+        self.assertEqual(self.claude_calls(), [])
+        self.assertEqual(v["findings"], [P2, P3])
+        # Codex reads a detached checkout, never the worktree, which may change while it runs; the copy is removed.
+        self.assertNotEqual(Path(self.calls()[0]).resolve(), self.wt.resolve())
+        self.assertFalse(Path(self.calls()[0]).exists())
+        # The same head and base print the finished review again without another Codex run.
+        self.assertEqual(json.loads(self.review().stdout), v)
+        self.assertEqual(len(self.calls()), 1)
+
+    def claude_calls(self) -> list[str]:
+        f = self.fake / "claude-calls"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_claude_reviews_only_when_codex_is_over_its_limit(self) -> None:
+        (self.fake / "limit").write_text("You've hit your usage limit. Try again at Dec 11th.")
+        self.answer([P2])
+        r = self.review("--pr", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = json.loads(r.stdout)
+        self.assertEqual((v["reviewer"], v["findings"], v["counted"]), (CLAUDE_NAME, [P2], 1))
+        self.assertEqual(len(self.calls()), 1)  # no second Codex try against a limit
+        self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
+        # The caller's settings, hooks and MCP servers never widen what the fallback may run.
+        for flag in ("--restricted", "--strict-mcp-config", "--permission-mode dontAsk", "--tools Read,Grep,Glob,Bash"):
+            self.assertIn(flag, self.claude_calls()[0])
+        self.assertIn("Claude Opus 5.5 (high; Codex was over its usage limit) reviewed", (self.fake / "body.md").read_text())
+        # Any other Codex failure is no review; Claude does not stand in for it.
+        (self.fake / "limit").write_text("stream disconnected")
+        (self.wt / "a.go").write_text("c\n")
+        self.commit("other")
+        self.assertEqual(self.review().returncode, 3)
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_a_long_review_exits_75_and_a_rerun_collects_it(self) -> None:
+        (self.fake / "sleep").write_text("3")
+        r = self.review("--wait", "1")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["findings"], [])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_an_answer_about_another_commit_is_no_review(self) -> None:
+        (self.fake / "wrong").touch()
+        r = self.review()
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_refuses_an_unpushed_or_dirty_head(self) -> None:
+        (self.wt / "a.go").write_text("b\n")
+        self.assertEqual(self.review().returncode, 2)
+        self.git("commit", "-qam", "local")
+        r = self.review()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("push first", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
+        self.answer([P2])
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        body = (self.fake / "body.md").read_text()
+        self.assertTrue(body.startswith("Intro\n"), body)
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet\n", body)
+        # The fix's review replaces the section; a P3 alone leaves the head clean.
+        (self.wt / "a.go").write_text("fixed\n")
+        head = self.commit("fix")
+        self.answer([P3])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        body = (self.fake / "body.md").read_text()
+        self.assertEqual(body.count("<!-- converge-pr:review:start -->"), 1, body)
+        self.assertNotIn("[P2]", body)
+        self.assertIn(f"Clean head: {head}\n", body)
+
+    def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:
+        self.answer([P2])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        # The re-review needs a fixed head: on the reviewed one it would turn the same P2 into a clean head.
+        first = (self.fake / "body.md").read_text()
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), first)
+        (self.wt / "a.go").write_text("fixed\n")
+        head = self.commit("fix")
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("so these remain.\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + "\n", body)
+        # No third review follows.
+        (self.wt / "a.go").write_text("again\n")
+        self.commit("again")
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        self.assertEqual(self.review("--pr", "1").returncode, 2)
+
+    def test_the_re_review_of_a_p1_keeps_the_head_unclean(self) -> None:
+        self.answer([P2])
+        self.review("--pr", "1")
+        (self.wt / "a.go").write_text("fixed\n")
+        self.commit("fix")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+
+    def test_a_risky_or_large_change_gets_no_clean_head(self) -> None:
+        self.answer([], risky=True)
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("Not small (1 non-test lines; none): it needs converge-pr.\nClean head: none yet\n", body)
+        self.assertNotIn("Rounds used", body)
+        # Tests are not counted; 51 other lines are.
+        (self.wt / "test_a.py").write_text("t\n" * 200)
+        (self.wt / "a.go").write_text("a\n" * 50)
+        head = self.commit("small with tests")
+        self.answer([])
+        self.review("--pr", "1")
+        self.assertIn(f"Clean head: {head}\n", (self.fake / "body.md").read_text())
+        (self.wt / "a.go").write_text("a\n" * 51)
+        self.commit("large")
+        self.review("--pr", "1")
+        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+
+    def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
+        # A local base with an unpublished commit that is part of the PR would hide it from the review.
+        local = self.git("rev-parse", "HEAD")
+        (self.wt / "b.go").write_text("b\n")
+        self.commit("more")
+        r = self.review("--pr", "1", base=local)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("is not PR 1's base", r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+
+    def test_skip_patterns_match_converge_pr(self) -> None:
+        skip = lambda f: re.search(r"^const SKIP = .*?\)\)$", f.read_text(), re.M | re.S).group(0)
+        self.assertEqual(skip(SCRIPT), skip(WORKFLOW))
+
+    def test_pr_body_is_left_alone_when_the_pr_is_elsewhere(self) -> None:
+        (self.fake / "prhead").write_text("b" * 40)
+        r = self.review("--pr", "1")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
