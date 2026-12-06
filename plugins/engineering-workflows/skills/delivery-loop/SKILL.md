@@ -13,7 +13,7 @@ rollout, merge rights) and the owner's global rules win where they say more.
 These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`. Edit them only here.
 
 <!-- agents-block:start -->
-- Every code PR goes through the `converge-pr` workflow (the `delivery-loop` skill, engineering-workflows) before anyone calls it ready or merges it; a review by hand or a lone Codex pass is not it, and a brief to another agent names `converge-pr`. Being asked for the work is the go-ahead: Claude runs it itself and never waits for the owner to start it. Codex cannot run it: with the PR open, Codex ends with "PR <url> is open; say `review` to run converge-pr". This repo's own rules add gates, device checks and rollout.
+- Every code PR goes through the `converge-pr` workflow (the `delivery-loop` skill, engineering-workflows) before anyone calls it ready or merges it; a review by hand or a lone Codex pass is not it, and a brief to another agent names `converge-pr`. Being asked for the work is the go-ahead: Claude runs it itself and never waits for the owner to start it. An agent that cannot run it (Codex, or Claude without the plugin) ends with the PR open and "PR <url> is open; say `review` to run converge-pr". This repo's own rules add gates, device checks and rollout.
 - Only the owner's explicit words skip it ("hurry" does not), recorded in the PR body as "Loop skipped by owner:" followed by their words, quoted. A failed run is fixed and rerun, else handed back, never finished by hand. A taken-over or stacked PR, or a merge that resolved conflicts, needs a review of that head: converge-pr if no round was used, otherwise hand it back to the owner.
 - Before code: decide where the change belongs: the component that already owns the data it needs, in any repo. Then at most 5 done lines that state outcomes, never mechanisms, and optionally a size budget (lines, files, new concepts), never a gate. Only the owner's own words settle a product decision; decide the rest yourself and report it.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
@@ -112,7 +112,7 @@ even when the owner raises it mid-review, unless the owner explicitly re-scopes 
 
 ## Finish and release
 
-- End at a ready PR, at an open PR handed back with why it is not ready, or (Codex only) at an open PR with the line asking the owner to say `review`. Its body holds the done lines, budget against actual size, checks that were weakened or
+- End at a ready PR, at an open PR handed back with why it is not ready, or, for an agent that cannot run it, at an open PR with the line asking the owner to say `review`. Its body holds the done lines, budget against actual size, checks that were weakened or
   skipped, and open findings. Merge and force-push only on the owner's word.
 - The body also states the strongest check the change reached: on a device, by test, by type-check or build only, or
   blocked. Anything short of a device check on something players see means a device check is owed.
