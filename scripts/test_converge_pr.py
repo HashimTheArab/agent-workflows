@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -76,10 +79,12 @@ run(S.args, agent, parallel, () => {}, () => {})
 GH = """#!/bin/sh
 case "$1 $2" in
   "pr view") case "$*" in
+    *url*) cat "$FAKE/url" 2>/dev/null || echo https://github.com/o/r/pull/1 ;;
     *body*) n=$(( $(cat "$FAKE/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/views"
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
   "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md" ;;
+  "auth git-credential") cat > /dev/null; echo username=x-access-token; echo password=GHTOKEN ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
@@ -97,6 +102,42 @@ def thread(i: int, body: str, author: dict | None = None) -> dict:
     author = author or {"__typename": "Bot", "login": "coderabbitai"}
     return {"id": f"PRRT_{i}", "isResolved": False, "path": "a.go", "line": 10 + i,
             "comments": {"nodes": [{"author": author, "body": body}]}}
+
+
+def auth_server(test: unittest.TestCase, repo: Path | None = None, moved: str = "") -> tuple[str, list[str]]:
+    """Serves repo over dumb HTTP to gh's token only, else 401; with moved, /up/r redirects there.
+    Returns its URL and the "repo credentials" each request sent."""
+    seen: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?")[0]
+            name = "/".join(path.split("/")[:3])
+            auth = self.headers.get("Authorization", "")
+            cred = base64.b64decode(auth[6:]).decode() if auth else ""
+            seen.append(f"{name} {cred}")
+            f = repo / path[len(name) + 1:] if repo else None
+            body = f.read_bytes() if f and cred == "x-access-token:GHTOKEN" and f.is_file() else b""
+            if moved and name == "/up/r":
+                self.send_response(301)
+                self.send_header("Location", moved + self.path[len(name):])
+            elif f and cred == "x-access-token:GHTOKEN":
+                self.send_response(200 if body else 404)
+            else:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    test.addCleanup(srv.server_close)
+    test.addCleanup(srv.shutdown)
+    return f"http://127.0.0.1:{srv.server_address[1]}", seen
 
 
 def disp(id_: str, action: str, **extra) -> dict:
@@ -120,7 +161,8 @@ class ConvergeBotsTest(unittest.TestCase):
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
         for cmd in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"],
-                    ["remote", "add", "origin", str(self.wt)]):
+                    ["remote", "add", "origin", str(self.wt)],
+                    ["config", f"url.{self.wt}.insteadOf", "https://github.com/o/r"]):  # the PR's base repository
             subprocess.run(["git", "-C", str(self.wt), *cmd], check=True, env=env)
 
     def polls(self) -> int:
@@ -155,7 +197,8 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.tmp / "harness.cjs").write_text(HARNESS)
         out = subprocess.run(["node", str(self.tmp / "harness.cjs"), str(WORKFLOW), str(self.tmp / "scen.json")],
                              check=True, capture_output=True, text=True,
-                             env={**os.environ, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null"})
+                             env={**os.environ, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
+                                  "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
@@ -572,6 +615,7 @@ class ConvergeBotsTest(unittest.TestCase):
         up = self.tmp / "up"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
         subprocess.run(["git", "-C", str(self.wt), "remote", "set-url", "origin", str(up)], check=True)
+        subprocess.run(["git", "-C", str(self.wt), "config", "--rename-section", f"url.{self.wt}", f"url.{up}"], check=True)
         git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
         sha = git("rev-parse", "base")
         git("branch", "-f", "base", "HEAD~2")  # weeks behind origin
@@ -596,7 +640,7 @@ exec {shutil.which("git")} "$@"
         subprocess.run(["git", "-C", str(up), "tag", "refs/heads/tagged", sha], check=True)  # a tag, not a branch
         for base in ("gone", "tagged", "main:refs/heads/topic"):
             out = self.run_workflow([[]], base=base, body="Intro\n", path=path)
-            self.assertIn(f"base {base} is not a branch on origin", out["result"]["handBack"])
+            self.assertIn(f"base {base} is not a branch on https://github.com/o/r", out["result"]["handBack"])
             self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
         self.assertEqual(git("branch", "--list", "topic"), "")
         git("tag", "v1", sha)
@@ -605,6 +649,86 @@ exec {shutil.which("git")} "$@"
         out = self.run_workflow([[]], base="v1", body="Intro\n", path=path)
         self.assertIn("failed: fetch base failed", out["result"]["handBack"])
         self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
+
+    def test_fork_pr_base_comes_from_the_repo_it_targets(self) -> None:
+        self.size_repo()
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
+        fork, parent = self.tmp / "fork", self.tmp / "parent"
+        for repo in (fork, parent):
+            subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(repo)], check=True)
+        subprocess.run(["git", "-C", str(fork), "branch", "-f", "base", "base~1"], check=True)  # the fork's stale copy
+        git("remote", "set-url", "origin", str(fork))
+        git("config", f"url.{parent}.insteadOf", "https://github.com/up/r")
+        (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
+        out = self.run_workflow([[]], base="base", risk={"risky": False, "reason": "none"}, skipSizeCheck=False, size=SIZE)
+        self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
+
+    def test_base_fetch_tries_gits_own_credentials_then_gh_alone(self) -> None:
+        url, seen = auth_server(self)
+        (self.fake / "url").write_text(f"{url}/up/r/pull/7\n")
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True)
+        git("config", "credential.helper", "")  # no keychain
+        git("config", "--add", "credential.helper", "!f() { echo username=me; echo password=GITPASS; }; f")
+        self.assertIn("fetch base failed", self.run_workflow([[]])["result"]["handBack"])
+        self.assertEqual([s for s in seen if not s.endswith(" ")], ["/up/r me:GITPASS", "/up/r x-access-token:GHTOKEN"])
+        git("config", "--unset-all", "credential.helper", "GITPASS")
+        seen.clear()
+        self.run_workflow([[]])
+        self.assertEqual(set(seen), {"/up/r ", "/up/r x-access-token:GHTOKEN"})
+
+    def test_gh_token_is_not_saved_by_gits_credential_store(self) -> None:
+        self.size_repo()
+        up = self.tmp / "up.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
+        subprocess.run(["git", "-C", str(up), "update-server-info"], check=True)
+        url, seen = auth_server(self, repo=up)
+        (self.fake / "url").write_text(f"{url}/up/r/pull/7\n")
+        store = self.tmp / "store"
+        self.git("config", "credential.helper", "")  # no keychain
+        self.git("config", "--add", "credential.helper", f"store --file {store}")
+        out = self.run_workflow([[]], base="base")
+        self.assertIn(f"--base {self.git('rev-parse', 'base').strip()} ", out["prompts"]["codex review r1"])
+        self.assertFalse(store.exists() and "GHTOKEN" in store.read_text())
+
+    def test_gh_token_stays_with_the_pr_repository(self) -> None:
+        url, seen = auth_server(self, moved="/other/r")
+        (self.fake / "url").write_text(f"{url}/up/r/pull/7\n")
+        subprocess.run(["git", "-C", str(self.wt), "config", "credential.helper", ""], check=True)  # no keychain
+        self.assertIn("fetch base failed", self.run_workflow([[]])["result"]["handBack"])
+        self.assertIn("/other/r ", seen)
+        self.assertNotIn("/other/r x-access-token:GHTOKEN", seen)
+
+    def test_base_fetch_leaves_submodules_alone(self) -> None:
+        url, seen = auth_server(self)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, env=env, capture_output=True, text=True).stdout.strip()
+        sub, parent, clone = self.tmp / "sub", self.tmp / "parent", self.tmp / "clone"
+        git(self.tmp, "init", "-q", "-b", "main", str(sub))
+        git(sub, "commit", "-q", "--allow-empty", "-m", "s1")
+        git(self.wt, "-c", "protocol.file.allow=always", "submodule", "-q", "add", str(sub), "sub")
+        git(self.wt, "commit", "-q", "-m", "sub")
+        git(self.wt, "branch", "base")
+        git(self.tmp, "clone", "-q", "--bare", str(self.wt), str(parent))
+        git(sub, "commit", "-q", "--allow-empty", "-m", "s2")  # a commit the worktree's submodule lacks
+        git(self.tmp, "clone", "-q", "-b", "base", str(parent), str(clone))
+        git(clone, "update-index", "--cacheinfo", f"160000,{git(sub, 'rev-parse', 'HEAD')},sub")
+        git(clone, "commit", "-q", "-m", "bump")
+        git(clone, "push", "-q", "origin", "base")
+        git(self.wt / "sub", "remote", "set-url", "origin", f"{url}/sub")  # on another host
+        git(self.wt, "config", f"url.{parent}.insteadOf", "https://github.com/up/r")
+        (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
+        out = self.run_workflow([[]], base="base")
+        self.assertEqual(seen, [])
+        self.assertIn(f"--base {git(clone, 'rev-parse', 'HEAD')} ", out["prompts"]["codex review r1"])
+
+    def test_fetch_head_base_is_the_callers(self) -> None:
+        self.size_repo()
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
+        git("fetch", "-q", str(self.wt), "base")
+        out = self.run_workflow([[]], base="FETCH_HEAD", risk={"risky": False, "reason": "none"}, skipSizeCheck=False)
+        self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
+        self.assertIn("Small change: 1 non-test lines", out["result"]["review"])
 
     def test_small_change_fixer_commit_with_no_fix_gets_round_two(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
