@@ -104,18 +104,31 @@ def thread(i: int, body: str, author: dict | None = None) -> dict:
             "comments": {"nodes": [{"author": author, "body": body}]}}
 
 
-def auth_server(test: unittest.TestCase) -> tuple[str, list[str]]:
-    """Serves 401 to every request; returns its URL and the "path credentials" each request sent."""
+def auth_server(test: unittest.TestCase, repo: Path | None = None, moved: str = "") -> tuple[str, list[str]]:
+    """Serves repo over dumb HTTP to gh's token only, else 401; with moved, /up/r redirects there.
+    Returns its URL and the "repo credentials" each request sent."""
     seen: list[str] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            path = self.path.split("?")[0]
+            name = "/".join(path.split("/")[:3])
             auth = self.headers.get("Authorization", "")
-            seen.append(f"{self.path.split('/info/')[0]} {base64.b64decode(auth[6:]).decode() if auth else ''}")
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="x"')
-            self.send_header("Content-Length", "0")
+            cred = base64.b64decode(auth[6:]).decode() if auth else ""
+            seen.append(f"{name} {cred}")
+            f = repo / path[len(name) + 1:] if repo else None
+            body = f.read_bytes() if f and cred == "x-access-token:GHTOKEN" and f.is_file() else b""
+            if moved and name == "/up/r":
+                self.send_response(301)
+                self.send_header("Location", moved + self.path[len(name):])
+            elif f and cred == "x-access-token:GHTOKEN":
+                self.send_response(200 if body else 404)
+            else:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            self.wfile.write(body)
 
         def log_message(self, *_: object) -> None:
             pass
@@ -650,18 +663,40 @@ exec {shutil.which("git")} "$@"
         out = self.run_workflow([[]], base="base", risk={"risky": False, "reason": "none"}, skipSizeCheck=False, size=SIZE)
         self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
 
-    def test_base_fetch_uses_gits_own_credentials_before_gh(self) -> None:
+    def test_base_fetch_tries_gits_own_credentials_then_gh_alone(self) -> None:
         url, seen = auth_server(self)
         (self.fake / "url").write_text(f"{url}/up/r/pull/7\n")
         git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True)
         git("config", "credential.helper", "")  # no keychain
         git("config", "--add", "credential.helper", "!f() { echo username=me; echo password=GITPASS; }; f")
         self.assertIn("fetch base failed", self.run_workflow([[]])["result"]["handBack"])
-        self.assertEqual(set(seen), {"/up/r ", "/up/r me:GITPASS"})
+        self.assertEqual([s for s in seen if not s.endswith(" ")], ["/up/r me:GITPASS", "/up/r x-access-token:GHTOKEN"])
         git("config", "--unset-all", "credential.helper", "GITPASS")
         seen.clear()
         self.run_workflow([[]])
         self.assertEqual(set(seen), {"/up/r ", "/up/r x-access-token:GHTOKEN"})
+
+    def test_gh_token_is_not_saved_by_gits_credential_store(self) -> None:
+        self.size_repo()
+        up = self.tmp / "up.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
+        subprocess.run(["git", "-C", str(up), "update-server-info"], check=True)
+        url, seen = auth_server(self, repo=up)
+        (self.fake / "url").write_text(f"{url}/up/r/pull/7\n")
+        store = self.tmp / "store"
+        self.git("config", "credential.helper", "")  # no keychain
+        self.git("config", "--add", "credential.helper", f"store --file {store}")
+        out = self.run_workflow([[]], base="base")
+        self.assertIn(f"--base {self.git('rev-parse', 'base').strip()} ", out["prompts"]["codex review r1"])
+        self.assertFalse(store.exists() and "GHTOKEN" in store.read_text())
+
+    def test_gh_token_stays_with_the_pr_repository(self) -> None:
+        url, seen = auth_server(self, moved="/other/r")
+        (self.fake / "url").write_text(f"{url}/up/r/pull/7\n")
+        subprocess.run(["git", "-C", str(self.wt), "config", "credential.helper", ""], check=True)  # no keychain
+        self.assertIn("fetch base failed", self.run_workflow([[]])["result"]["handBack"])
+        self.assertIn("/other/r ", seen)
+        self.assertNotIn("/other/r x-access-token:GHTOKEN", seen)
 
     def test_base_fetch_leaves_submodules_alone(self) -> None:
         url, seen = auth_server(self)
