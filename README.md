@@ -15,29 +15,22 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 
 ## Workflows (Claude Code)
 
-- `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (a Codex Sol
-  review script and an Opus reviewer, a separate fixer, closure checks and arbiters). It stops at three rounds. Each
-  shell step is one agent: the base fetch also counts the lines and reads the rounds used, and round 1's Codex step
-  also runs the gate. Non-test lines leave out tests, fixtures, snapshots, lockfiles and generated files by a fixed
-  path pattern, and count added, deleted and moved lines apart. A change of more than 50 lines starts the blind size
-  check beside both round-1 reviews; at two thirds of the lines or less a fresh builder rewrites once and both reviews
-  rerun, and a refused rewrite or a smaller cut goes to round 1 as a P2 finding. An estimate that is not smaller, or a
-  diff with no non-test lines, gives no size finding. Size never hands back, only a much smaller home elsewhere does.
-  A change of at most 50 lines that Codex calls low-risk gets only the Codex review and an uncounted check of its
-  fixes: four agents when clean. On every ending after its start-up checks it writes a Review section into the PR body
-  (size check, each round's findings, what it fixed, what remains, what it did not count, bots, rounds used, and
-  `Clean head:` with the ready head SHA or `none yet`) and returns it as `review`; if that write fails it hands back,
-  and the caller saves `review` in the body. Rounds never resume: a run reads the rounds used from the PR body and
-  hands back a PR that already used any, or a failed start-up (fetch, `jq`), with the body untouched. Review bots are
-  read once on the final head with no wait: it fixes, rejects or lists each open bot thread, hands back a P0/P1 one,
-  and lists the bots with no result on that head. With `replyBots` it also replies and resolves threads. Needs `node`,
-  the `codex` CLI, `gh`, `jq` and the marketplace checkout at `~/.claude/plugins/marketplaces/hashim-workflows`.
-- [`scripts/codex-review.js`](scripts/codex-review.js): the one Codex review a small change gets from the session
-  that built it, and the review `converge-pr` runs each round. It reviews the pushed, clean HEAD in a detached copy and
-  prints the findings as JSON; exit 75 means it is still running, so run it again. When Codex is over its usage or
-  rate limit, and only then, a fresh Claude Opus 5.5 at high effort runs the same review; the output and the PR body
-  name the reviewer that ran. `--pr <n>` writes the result into
-  the PR body, with `Clean head:` naming HEAD only when nothing counts.
+- `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (the Codex
+  review script and an Opus reviewer, a separate fixer, closure checks and arbiters). It stops at three rounds. Before
+  round 1 a blind reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder
+  rewrites once, and a refused rewrite or a smaller cut goes to round 1 as a P2 finding. Size never hands back, only a
+  much smaller home elsewhere does; an optional budget is shown against the non-test lines added, deleted and moved,
+  and the files changed. A change of at most 50 non-test lines that Codex calls low-risk gets only the Codex review and
+  an uncounted check of its fixes: four agents when clean. On every ending after its start-up checks it writes a Review
+  section into the PR body (each round's findings, what it fixed, what remains, what it did not count, bots, rounds
+  used, and `Clean head:` with the ready head SHA or `none yet`) and returns it as `review`; if that write fails it
+  hands back. Rounds never resume: a PR whose body shows rounds used, or a failed start-up, is handed back with the
+  body untouched. Review bots are read once on the final head, never waited for; it fixes, rejects or lists each open
+  bot thread and hands back a P0/P1 one, replying only with `replyBots`. Needs `node`, `codex`, `gh`, `jq` and this
+  marketplace checkout.
+- [`scripts/codex-review.js`](scripts/codex-review.js): the one review a small change gets from the session that built
+  it, and each round's Codex review in `converge-pr`. Claude Opus stands in only while Codex is over its usage limit,
+  and the record names who ran; `--pr <n>` writes the result into the PR body. Exit 75 means run it again.
 
 ## Principles
 

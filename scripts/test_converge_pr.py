@@ -27,15 +27,16 @@ const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase
 let head, commits = 0
 const setHead = (h) => fs.writeFileSync(path.join(S.fake, 'head'), head = h) // the PR head the fake gh reports
 setHead('a'.repeat(40))
-const calls = [], prompts = {}
+const calls = [], prompts = {}, types = {}
 // With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
   const r = spawnSync(S.zsh ? 'zsh' : '/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
     { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
-async function agent(prompt, { label }) {
+async function agent(prompt, { label, agentType }) {
   calls.push(label)
+  types[label] = agentType || 'general'
   prompts[label] = prompt
   if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
   if ((S.nulls || []).includes(label)) return null // an agent that died
@@ -51,7 +52,7 @@ async function agent(prompt, { label }) {
     if (c) {
       const findings = (S.codex || {})[c[1]] || [], risk = S.risk || { risky: true, reason: 'changes state' }
       fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
-        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
+        : { head, base: '', since: '', reviewer: S.reviewer, risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
     }
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
     // A model relaying the output may swap two opaque ids.
@@ -72,7 +73,7 @@ async function agent(prompt, { label }) {
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
 run(S.args, agent, parallel, () => {}, () => {})
   .then((result) => ({ result }), (e) => ({ error: String(e.message || e) }))
-  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts })))
+  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, types })))
 """
 
 # Stands in for scripts/codex-review.js at its marketplace path: prints $FAKE/codex.json and logs its arguments.
@@ -198,7 +199,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "codex", **args) -> dict:
+                     codex_fail: list | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex (gpt-6.2-sol, high)", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -348,6 +349,13 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("secret-dsn", r["handBack"])
         self.assertEqual(self.reviews(), [])
         self.assertNotIn("secret-dsn", (self.fake / "body.md").read_text())
+        # A gate that stops itself with set -e fails, though a later line would succeed.
+        r = self.run_workflow([[]], gate="set -e\nfalse\ntrue")["result"]
+        self.assertIn("codex r1 failed (exit 1): gate failed", r["handBack"])
+        self.assertEqual(self.reviews(), [])
+        # The review waits out what the gate left of the step's time, so a long gate still fits one step.
+        self.run_workflow([[]], gate="sleep 3")
+        self.assertLessEqual(int(self.reviews()[-1].split()[2]), 537)
 
     def test_a_failed_body_read_or_write_hands_back_and_keeps_the_body(self) -> None:
         for fail in ("view.fail", "edit.fail"):
@@ -375,7 +383,7 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertTrue(text.startswith("Intro\n") and "old" not in text, text)
             self.assertEqual("Outro" in text, "Outro" in before)
             self.assertIn(r["review"], text)
-            for want in ("Size check: skipped.\nRound 1 at aaaaaaaaaaaa: Codex 0, Opus 3, 2 to fix: D1.1 P1",
+            for want in ("Size check: skipped.\nRound 1 at aaaaaaaaaaaa: Codex (gpt-6.2-sol, high) 0, Opus 3, 2 to fix: D1.1 P1",
                          "Round 3 (verify only) at 222222222222: nothing open.",
                          "Rounds used: 3 of 3. Ready.\nClean head: " + "2" * 40, "- D1.1 P1 a.go:3: bug (test: t)",
                          "- D1.3 P3 a.go: nit", "- D1.2 P2 a.go: b: rejected D1.2"):
@@ -687,13 +695,15 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("Not small: 1 non-test lines", out["result"]["review"])
 
     def test_the_record_names_the_reviewer_that_ran(self) -> None:
-        out = self.run_workflow([[]], reviewer="claude", codex={"1": [{"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}]})
+        out = self.run_workflow([[]], reviewer="Claude Opus (Codex over its limit)", codex={"1": [{"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}]})
         self.assertIn("Round 1 at aaaaaaaaaaaa: Claude Opus (Codex over its limit) 1, Opus 0", out["result"]["review"])
 
     def test_small_clean_change_takes_four_agents(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(out["calls"], ["fetch base", "codex r1", "read bots", "write PR body"])
+        # Shell steps change state (gate, body, replies), so none runs as a read-only agent type.
+        self.assertEqual(set(out["types"].values()), {"general"})
 
     def test_small_low_risk_change_gets_one_round(self) -> None:
         base = self.size_repo()
@@ -854,7 +864,9 @@ exec {shutil.which("git")} "$@"
         r = out["result"]
         self.assertIn("codex r2", out["calls"])
         self.assertNotIn("deep review r2", out["calls"])
-        self.assertEqual(self.reviews()[-1].split()[1:], ["--wait", "240", "--since", "a" * 40])
+        args = self.reviews()[-1].split()[1:]
+        self.assertEqual((args[0], args[2:]), ("--wait", ["--since", "a" * 40]))
+        self.assertGreater(int(args[1]), 500)
         self.assertIn("Round 2 at 111111111111", r["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.\nClean head: " + "1" * 40, r["review"])
 

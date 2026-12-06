@@ -89,7 +89,7 @@ class CodexReviewTest(unittest.TestCase):
         r = self.review()
         self.assertEqual(r.returncode, 0, r.stderr)
         v = json.loads(r.stdout)
-        self.assertEqual((v["head"], v["base"], v["counted"], v["risky"], v["reviewer"]), (self.git("rev-parse", "HEAD"), self.base, 1, True, "codex"))
+        self.assertEqual((v["head"], v["base"], v["counted"], v["risky"], v["reviewer"]), (self.git("rev-parse", "HEAD"), self.base, 1, True, "Codex (gpt-6.2-sol, high)"))
         self.assertEqual(self.claude_calls(), [])
         self.assertEqual(v["findings"], [P2, P3])
         # Codex reads a detached checkout, never the worktree, which may change while it runs; the copy is removed.
@@ -109,12 +109,12 @@ class CodexReviewTest(unittest.TestCase):
         r = self.review("--pr", "1")
         self.assertEqual(r.returncode, 0, r.stderr)
         v = json.loads(r.stdout)
-        self.assertEqual((v["reviewer"], v["findings"], v["counted"]), ("claude", [P2], 1))
+        self.assertEqual((v["reviewer"], v["findings"], v["counted"]), ("Claude Opus 5.5 (high; Codex was over its usage limit)", [P2], 1))
         self.assertEqual(len(self.calls()), 1)  # no second Codex try against a limit
         self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
         self.assertIn("Claude Opus 5.5 (high; Codex was over its usage limit) reviewed", (self.fake / "body.md").read_text())
-        # Any other Codex failure is no review; Claude does not stand in for it.
-        (self.fake / "limit").write_text("stream disconnected")
+        # Any other Codex failure is no review; Claude does not stand in for it, even when code Codex read mentions 429.
+        (self.fake / "limit").write_text("read retry.go: backs off on 429\nstream disconnected")
         (self.wt / "a.go").write_text("c\n")
         self.commit("other")
         self.assertEqual(self.review().returncode, 3)
@@ -150,28 +150,47 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\n- [P2] bug (a.go:3)\nClean head: none yet\n", body)
-        # The fix's review replaces the section; a P3 alone leaves the head clean.
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet\n", body)
+        # The fix's re-review replaces the section; a P3 alone leaves the head clean.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
         self.answer([P3])
-        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertEqual(body.count("<!-- converge-pr:review:start -->"), 1, body)
         self.assertNotIn("[P2]", body)
-        self.assertIn(f"Clean head: {head}\n", body)
+        self.assertIn(f"Rounds used: 1 of 3.\nClean head: {head}\n", body)
+        # A risky change is never clean here and uses no round: converge-pr reviews it.
+        (self.fake / "body.md").write_text("Intro\n")
+        self.answer([], risky=True)
+        self.commit_change("risky")
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.assertIn("Not small (none): run converge-pr.\nRounds used: 0 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
 
     def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:
         self.answer([P2])
         head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("so these remain.\n- [P2] bug (a.go:3)\nClean head: " + head + "\n", body)
+        self.assertIn("so these remain.\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: " + head + "\n", body)
         (self.wt / "a.go").write_text("fixed\n")
         self.commit("fix")
         self.answer([{**P2, "severity": "P1"}])
         self.review("--pr", "1", "--last")
-        self.assertIn("- [P1] bug (a.go:3)\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+
+    def test_pr_body_keeps_a_converge_pr_count(self) -> None:
+        saved = "<!-- converge-pr:review:start -->\nRounds used: 3 of 3. Handed back: P1 open\n<!-- converge-pr:review:end -->\n"
+        (self.fake / "body.md").write_text(saved)
+        for args in (("--pr", "1"), ("--pr", "1", "--last")):
+            r = self.review(*args)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("already used 3", r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), saved)
+
+    def commit_change(self, msg: str) -> str:
+        (self.wt / "a.go").write_text(msg + "\n")
+        return self.commit(msg)
 
     def test_pr_body_is_left_alone_when_the_pr_is_elsewhere(self) -> None:
         (self.fake / "prhead").write_text("b" * 40)

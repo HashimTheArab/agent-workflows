@@ -2,10 +2,12 @@
 // codex-review <base> [--since <sha>] [--pr <n> [--last]] [--wait <sec>]: one Codex (gpt-6.2-sol, high) review of the
 // pushed, clean HEAD of the checkout it runs in; when Codex is over its usage or rate limit, and only then, a fresh
 // Claude Opus 5.5 (high) runs the same review. Prints {head, base, since, reviewer, risky, risk, counted, findings};
-// reviewer is "codex" or "claude", and counted leaves out P3. --since reviews only what changed after that commit. --pr writes the result into the PR body's review
-// section, with a Clean head line naming HEAD only when nothing counts; with --last (the re-review after the one fix
-// round), when no P0 or P1 is left, listing the rest as remaining. Exit 75: still running, run the same command again;
-// 3: no usable review; 2: refused.
+// reviewer names the model that ran, and counted leaves out P3. --since reviews only what changed after that commit.
+// --pr writes the result into the PR body's review section as round 1 of 3 (0 for a risky change, which goes to
+// converge-pr), with a Clean head line naming HEAD only when the change is not risky and nothing counts; with --last (the
+// re-review after the one fix round), when no P0 or P1 is left, listing the rest as remaining. It refuses a PR that used
+// more rounds. Exit 75: still running, run the same
+// command again; 3: no usable review; 2: refused.
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
@@ -65,7 +67,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const c = spawnSync('codex', ['exec', '--sandbox', 'read-only', '-m', MODEL, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', at('answer.json'), '--', prompt],
       { stdio: ['ignore', 'ignore', fs.openSync(at(`codex${i}.log`), 'w')], timeout: 3 * 3600000 })
     r = c.status === 0 ? parse(read(at('answer.json'))) : null
-    limited = !r && /usage limit|rate.?limit|too many requests|\b429\b/i.test(read(at(`codex${i}.log`)))
+    // Only Codex's last line is its own error; earlier lines relay the code and tool output it read.
+    limited = !r && /usage limit|rate.?limit|too many requests|\b429\b/i.test(read(at(`codex${i}.log`)).trim().split('\n').pop())
   }
   // Read-only tools in the same detached copy; it sees nothing of the other reviewer's work.
   for (let i = 1; i <= 2 && !r && limited; i++) {
@@ -77,7 +80,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   spawnSync('git', ['worktree', 'remove', '--force', tree])
   if (!r) die(3, `no usable review after two tries${limited ? ' (Codex was over its usage limit; Claude also failed)' : ''}: ${dir}`)
-  console.log(JSON.stringify({ head, base, since, reviewer, risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
+  console.log(JSON.stringify({ head, base, since, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
@@ -106,12 +109,15 @@ if (o['--pr']) {
   const v = JSON.parse(out)
   const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid']))
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
+  const body = (pr.body || '').replace(/\r/g, '')
+  const used = Math.max(0, ...[...body.matchAll(/^Rounds used: (\d+) of /gm)].map((m) => Number(m[1])))
+  if (used > (o.last ? 1 : 0)) die(2, `PR ${o['--pr']} already used ${used} review round(s); the owner decides what runs next`)
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and only a P0 or P1 keeps the head unclean.
-  const blocks = o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
-  const said = `${NAMES[v.reviewer]} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
-  const section = [START, '### Review', '', said, ...lines, `Clean head: ${blocks || since ? 'none yet' : head}`, END].join('\n')
-  const body = (pr.body || '').replace(/\r/g, '')
+  // A risky change is not small: converge-pr reviews it, and this review uses none of its rounds.
+  const blocks = v.risky || (o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0)
+  const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
+  const section = [START, '### Review', '', said, ...lines, ...(v.risky ? [`Not small (${v.risk}): run converge-pr.`] : []), `Rounds used: ${v.risky && !o.last ? 0 : 1} of 3.`, `Clean head: ${blocks || since ? 'none yet' : head}`, END].join('\n')
   const s = body.split('\n').indexOf(START), e = body.split('\n').indexOf(END)
   const next = s >= 0 && e > s ? [...body.split('\n').slice(0, s), section, ...body.split('\n').slice(e + 1)].join('\n') : `${body}\n\n${section}\n`
   fs.writeFileSync(at('body.md'), next)

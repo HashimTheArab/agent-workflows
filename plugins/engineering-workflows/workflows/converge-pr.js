@@ -24,8 +24,6 @@ const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The same script a small change's session runs; it ships in the marketplace checkout, beside this plugin.
 const REVIEWER = '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
-// The script names the reviewer that ran: Claude takes over only while Codex is over its usage limit.
-const WHO = { codex: 'Codex', claude: 'Claude Opus (Codex over its limit)' }
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
@@ -54,13 +52,12 @@ const all = async (...fns) => {
   return rs.map((r) => r.v)
 }
 
-// Explore skips the CLAUDE.md and skill listing a shell step never reads: about 18k fewer input tokens a turn.
 async function sh(label, cmd, phase) {
   return must(await agent(`You run one step of a scripted workflow. Do exactly this and nothing else; never fix or interpret anything.
 Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
-Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase, agentType: 'Explore' }), label)
+Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
 }
 const MOVED = String.raw`function used(U, s, n,   k) { for (k = 0; k < n; k++) if (U[s + k]) return 1; return 0 }
 function mark(U, s, n,   k) { for (k = 0; k < n; k++) U[s + k] = 1 }
@@ -177,12 +174,10 @@ if (prior > 0) return usedUp(prior) // the earlier run's section stays as writte
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}. Return head: the full SHA of HEAD once your commits are pushed, or of the unchanged HEAD.${NOTES}`
 
-  // One shell step per Codex review; a 240 s wait leaves the gate room under the 600 s Bash timeout. Round 1 first runs the gate on the PR's own head; later heads come from fixers, which
-  // run it themselves. A finding's full text stays in the step's file; the step prints a short form.
+  // One shell step per review, within the 600 s Bash timeout; round 1's also runs the gate (fixers run their own).
   const codex = async (label, { since, gate, count } = {}) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
-    const r = await sh(label, `set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"${gate ? ` && ok="$g/converge-gate-$(git rev-parse HEAD).ok" && { [ -f "$ok" ] || { ( ${GATE}
-) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; }` : ''}${count ? ` && ${countCmd(BASE)}` : ''} && node ${REVIEWER} ${BASE} --wait 240${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, reviewer, risky, risk, out: $f, findings: [.findings[] | {severity, file, line, title: .title[:200]}]}' ${f}`, 'Review')
+    const r = await sh(label, `SECONDS=0; set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"${gate ? ` && ok="$g/converge-gate-$(git rev-parse HEAD).ok" && { [ -f "$ok" ] || { bash -c ${q(GATE)} > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; }` : ''}${count ? ` && ${countCmd(BASE)}` : ''} && node ${REVIEWER} ${BASE} --wait $(( SECONDS < 540 ? 540 - SECONDS : 1 ))${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, reviewer, risky, risk, out: $f, findings: [.findings[] | {severity, file, line, title: .title[:200]}]}' ${f}`, 'Review')
     if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode})${/GATE FAILED/.test(r.output) ? ': gate failed' : ''}\n${r.output.slice(-1500)}`)
     const line = r.output.split('\n').reverse().find((l) => l.startsWith('{"head"'))
     const v = line && JSON.parse(line)
@@ -354,7 +349,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const open = found.filter((f) => f.mustFix || f.severity !== 'P3')
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
-    history.push(`Round ${r} at ${head.slice(0, 12)}: ${WHO[cx.reviewer] || cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
+    history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) break
 
