@@ -26,8 +26,10 @@ const src = fs.readFileSync(wf, 'utf8').replace(/^export const meta/m, 'const me
 const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase', 'log', src)
 let head = 'a'.repeat(40), commits = 0
 const calls = [], prompts = {}
+// With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
-  const r = spawnSync('/bin/bash', ['-c', cmd], { encoding: 'utf8', env: { ...process.env, PATH: S.path } })
+  const r = spawnSync('/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
+    { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
 async function agent(prompt, { label }) {
@@ -181,7 +183,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, gate_output: str | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     fail_gates: list | None = None, **args) -> dict:
+                     fail_gates: list | None = None, aliases: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -190,7 +192,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "failGates": fail_gates or [],
+            "failGates": fail_gates or [], "aliases": aliases,
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -674,6 +676,10 @@ exec {shutil.which("git")} "$@"
         git("config", "--unset-all", "credential.helper", "GITPASS")
         seen.clear()
         self.run_workflow([[]])
+        self.assertEqual(set(seen), {"/up/r ", "/up/r x-access-token:GHTOKEN"})
+        # Shell aliases for short names (oh-my-zsh has g=git) do not change which helper runs.
+        seen.clear()
+        self.run_workflow([[]], aliases="alias g=git n=git git_gh=false")
         self.assertEqual(set(seen), {"/up/r ", "/up/r x-access-token:GHTOKEN"})
 
     def test_gh_token_is_not_saved_by_gits_credential_store(self) -> None:
