@@ -19,17 +19,16 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
   and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. Before round 1 a blind
   reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder rewrites once, and
   a refused rewrite or a smaller cut goes to round 1 as a P2 finding. Size never hands back, only a much smaller home
-  elsewhere does; an optional budget is shown against the non-test lines added, deleted and moved, and the files
-  changed. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round, plus an
-  uncounted verify, while its fixed head still qualifies. On every ending after
-  its start-up checks, hand-backs and failures included, it writes a Review section into the PR body (size check, each
-  round's findings, what it fixed, what remains, what it did not count, bots, rounds used, and `Clean head:` with the
-  ready head SHA or `none yet`) and returns it as `review`;
-  if that write fails it hands back, and the caller saves `review` in the body. Rounds never resume: a run reads the
-  rounds used from the PR body and hands back a PR that already used any, or a failed start-up (fetch, `jq`), with the
-  body untouched, so a saved count is never overwritten. Before it reports ready, it waits up to 7 minutes for each review
-  bot to report on the final head, and lists any that did not, with the reason; a silent bot does not block. It then fixes, rejects or lists each open bot thread, handing back a P0/P1 one; with `replyBots` it
-  also replies and resolves it. Needs the `codex` CLI, `gh` and `jq`.
+  elsewhere does. A change of at most 50 non-test lines that Codex calls low-risk gets only the Codex review and an
+  uncounted check of its fixes: four agents when clean. On every ending after its start-up checks it writes a Review
+  section into the PR body, ending in `Clean head:` with the ready head SHA or `none yet`, and returns it as `review`.
+  Rounds never resume: a PR whose body shows rounds used is handed back untouched. Review bots are read once on the
+  final head, with no wait. Needs `node`, the `codex` CLI, `gh`, `jq` and the marketplace checkout at
+  `~/.claude/plugins/marketplaces/hashim-workflows`.
+- [`scripts/codex-review.js`](scripts/codex-review.js): the one Codex review a small change gets from the session
+  that built it, and the review `converge-pr` runs each round. When Codex is over its usage limit, and only then,
+  Claude Opus 5.5 runs the same review, read-only; the output names the reviewer that ran. `--pr <n>` writes the
+  result into the PR body, with `Clean head:` naming HEAD only for a small, low-risk change with nothing counted.
 
 ## Principles
 

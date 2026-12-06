@@ -24,47 +24,48 @@ const [wf, scenFile] = process.argv.slice(2)
 const S = JSON.parse(fs.readFileSync(scenFile, 'utf8'))
 const src = fs.readFileSync(wf, 'utf8').replace(/^export const meta/m, 'const meta')
 const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase', 'log', src)
-let head = 'a'.repeat(40), commits = 0
-const calls = [], prompts = {}
+let head, commits = 0
+const setHead = (h) => fs.writeFileSync(path.join(S.fake, 'head'), head = h) // the PR head the fake gh reports
+setHead('a'.repeat(40))
+const calls = [], prompts = {}, agentTypes = {}
 // With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
-  const r = spawnSync('/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
-    { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, CMD: cmd } })
+  const r = spawnSync(S.zsh ? 'zsh' : '/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
+    { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
-async function agent(prompt, { label }) {
+async function agent(prompt, { label, agentType }) {
   calls.push(label)
+  if (agentType) agentTypes[label] = agentType
   prompts[label] = prompt
-  if ((S.moves || []).includes(label)) head = 'f'.repeat(40) // HEAD advances under this step
+  if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
-  if (/^(fetch base|bot wait|read bot threads|reply to bot threads|write PR body|count (lines( after r1)?|after rewrite)$)/.test(label)) {
-    const m = label.match(/^bot wait (\d+)/)
-    const commit = (oid, nodes) => ({ commit: { oid, statusCheckRollup: { contexts: { nodes } } } })
-    if (m) fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head,
-      commits: { nodes: [commit('b'.repeat(40), S.older), commit(head, S.contexts)] }, reviewThreads: { nodes: S.threads[m[1] - 1] || [] } } } }))
-    const r = shell(prompt.split('\n').slice(2, -1).join('\n'))
+  // Shell steps run for real; a Codex review answers through the fake reviewer script with this round's findings.
+  if (/^(fetch base|read bots|read bot threads|reply to bot threads|write PR body|gate |codex r|read codex r)/.test(label)) {
+    if (label === 'read bots') {
+      const commit = (oid, nodes) => ({ commit: { oid, statusCheckRollup: { contexts: { nodes } } } })
+      fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head,
+        commits: { nodes: [commit('b'.repeat(40), S.older), commit(head, S.contexts)] }, reviewThreads: { nodes: S.threads } } } }))
+    }
+    const c = label.match(/^codex r(\d)/)
+    if (c) {
+      const findings = (S.codex || {})[c[1]] || [], risk = S.risk || { risky: true, reason: 'changes state' }
+      fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
+        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
+    }
+    const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
+    if (/^gate /.test(label)) r.output = r.output.replace(/^GATED=\w+$/m, `GATED=${head}`) // the commit the fake PR is at
     // A model relaying the output may swap two opaque ids.
-    if (S.garble && /^read bot threads/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
+    if (S.garble && /^read bot/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
     return r
   }
-  if (label === 'head' || /pushed$/.test(label)) return { exitCode: 0, output: head }
-  if (/^gate/.test(label)) return { exitCode: 0, output: (S.failGates || []).includes(label) ? 'LOG=/dev/null\nEXIT=1' : S.gateOutput || 'LOG=/dev/null\nEXIT=0' }
-  if (/^codex review/.test(label)) return { exitCode: 0, output: 'EXIT=0\nFILE=/dev/null' }
-  if (/^convert codex/.test(label)) return { complete: true, findings: [] }
-  if (/exclusions$/.test(label)) return { paths: shell(prompt.match(/`([^`]+)`/)[1]).output.split('\n').filter((l) => /_test/.test(l)) }
   if (label === 'size check') return S.size
-  if (/^risk check/.test(label)) return S.risk || { risky: true, reason: 'changes state' }
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
-  if (/^bot threads/.test(label)) {
-    const t = JSON.parse(fs.readFileSync(prompt.match(/(\S+converge-bot-threads\.json)/)[1], 'utf8'))
-    if (S.garble) [t[0].thread, t[1].thread] = [t[1].thread, t[0].thread]
-    return { threads: t }
-  }
   if (fx) {
-    if (fx.commit) head = String(++commits).repeat(40)
+    if (fx.commit) setHead(String(++commits).repeat(40))
     if (fx.grow) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow} >> a.go && git -c user.name=t -c user.email=t@t commit -qam grow`) // real non-test lines
-    return { outcome: fx.outcome || 'done', reason: fx.reason || '', dispositions: fx.dispositions || [] }
+    return { outcome: fx.outcome || 'done', reason: fx.reason || '', head, dispositions: fx.dispositions || [] }
   }
   if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
   if (/^arbiter/.test(label)) return { verdict: 'rejection-valid', reason: 'ok' }
@@ -73,7 +74,15 @@ async function agent(prompt, { label }) {
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
 run(S.args, agent, parallel, () => {}, () => {})
   .then((result) => ({ result }), (e) => ({ error: String(e.message || e) }))
-  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts })))
+  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, agentTypes })))
+"""
+
+# Stands in for scripts/codex-review.js at its marketplace path: prints $FAKE/codex.json and logs its arguments.
+REVIEWER = """const fs = require('fs'), f = (n) => process.env.FAKE + '/' + n
+fs.appendFileSync(f('codex.log'), process.argv.slice(2).join(' ') + '\\n')
+const v = JSON.parse(fs.readFileSync(f('codex.json'), 'utf8'))
+if (v.exit) { console.error(v.err); process.exit(v.exit) }
+console.log(JSON.stringify(v))
 """
 
 # Query n serves $FAKE/q<n>.json when present (an empty one fails), else the pass's threads.json; later pages only when paginated.
@@ -82,6 +91,7 @@ GH = """#!/bin/sh
 case "$1 $2" in
   "pr view") case "$*" in
     *url*) cat "$FAKE/url" 2>/dev/null || echo https://github.com/o/r/pull/1 ;;
+    *headRefOid*) cat "$FAKE/head" ;;
     *body*) n=$(( $(cat "$FAKE/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/views"
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
@@ -157,8 +167,10 @@ class ConvergeBotsTest(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "gh").write_text(GH)
         (self.bin / "gh").chmod(0o755)
-        (self.bin / "sleep").write_text("#!/bin/sh\n")
-        (self.bin / "sleep").chmod(0o755)
+        self.home = self.tmp / "home"
+        reviewer = self.home / ".claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"
+        reviewer.parent.mkdir(parents=True)
+        reviewer.write_text(REVIEWER)
         self.wt = self.tmp / "wt"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
@@ -175,24 +187,29 @@ class ConvergeBotsTest(unittest.TestCase):
         return json.dumps({"data": {"node": {"headRefOid": "a" * 40, "commits": {"nodes": [
             commit("b" * 40, older or []), commit("a" * 40, contexts)]}, "reviewThreads": {"nodes": threads}}}})
 
+    def reviews(self) -> list[str]:
+        """The arguments of each Codex review run."""
+        log = self.fake / "codex.log"
+        return log.read_text().splitlines() if log.exists() else []
+
     def mutations(self) -> list[str]:
         log = self.fake / "mutations.log"
         return log.read_text().splitlines() if log.exists() else []
 
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
-                     path: str | None = None, garble: bool = False, gate_output: str | None = None,
+                     path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     fail_gates: list | None = None, aliases: str = "", **args) -> dict:
+                     codex_fail: list | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
             "args": {"wt": str(self.wt), "base": "main", "pr": "1", "gate": "true", "done": "x",
                      "skipSizeCheck": True, **args},
-            "threads": threads, "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
-            "gateOutput": gate_output, "contexts": [CODERABBIT] if contexts is None else contexts,
+            "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
+            "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "failGates": fail_gates or [], "aliases": aliases,
+            "codexFail": codex_fail or [], "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -215,22 +232,6 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("D1.1", [f["id"] for f in r["open"]])
         self.assertFalse(any(f.startswith("D1.1") for f in r["fixed"]))
 
-    def test_gate_reads_exit_code_when_step_reorders_lines(self) -> None:
-        out = self.run_workflow([[]], gate_output="EXIT=0\nLOG=/dev/null\nTail of output:\nall tests pass")
-        self.assertNotIn("error", out)
-        self.assertTrue(out["result"]["ready"])
-
-    def test_gate_passes_when_the_step_repeats_the_log_path_differently(self) -> None:
-        for gate_output in ("LOG=/dev/null\nEXIT=0\nLOG=/dev/null ", "LOG=/dev/null\nEXIT=0\nLOG=/tmp/x.log"):
-            out = self.run_workflow([[]], gate_output=gate_output)
-            self.assertNotIn("error", out)
-            self.assertTrue(out["result"]["ready"])
-
-    def test_gate_fails_closed_on_conflicting_exit_codes(self) -> None:
-        out = self.run_workflow([[]], gate_output="LOG=/dev/null\nEXIT=1\nEXIT=0")
-        self.assertFalse(out["result"]["ready"])
-        self.assertIn("no single exit code", out["result"]["handBack"])
-
     def test_p1_bot_thread_is_not_parked_as_follow_up(self) -> None:
         out = self.run_workflow([[thread(1, "_Major_ **Race**")]], replyBots=True,
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
@@ -246,13 +247,6 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[thread(1, "**Wrong**")]], fixers=fixers, replyBots=True)
         self.assertTrue(out["result"]["ready"])
         self.assertEqual(len(self.mutations()), 1)
-
-    def test_second_pass_hand_back_reports_the_new_threads(self) -> None:
-        out = self.run_workflow([[thread(1, "**A**")], [thread(2, "**B**")]], replyBots=True,
-                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
-        r = out["result"]
-        self.assertFalse(r["ready"])
-        self.assertEqual([f["title"] for f in r["open"]], ["B"])
 
     def test_nit_threads_are_listed_without_a_fixer(self) -> None:
         out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True)
@@ -302,13 +296,15 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(r["ready"], r)
         self.assertEqual(sum(f.startswith("D1.1") for f in r["followUps"]), 1)
 
-    def test_second_pass_nit_is_listed_not_handed_back(self) -> None:
-        out = self.run_workflow([[thread(1, "**A**")], [thread(2, "_🧹 Nitpick_\n\n**Rename y**")]],
+    def test_bot_fix_head_is_the_clean_head(self) -> None:
+        out = self.run_workflow([[thread(1, "**A**"), thread(2, "_🧹 Nitpick_\n\n**Rename y**")]],
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
         # The record names the head the bot fix moved to, which the closure check verified.
         self.assertIn("Clean head: " + "1" * 40 + "\n", (self.fake / "body.md").read_text())
+        # The bots were read before that fix, so the report claims nothing about them on it.
+        self.assertEqual(out["result"]["bots"][-1], "Not read on " + "1" * 40 + ": the bot fix came after the bot read")
 
     def test_bot_commit_without_a_checked_fix_is_not_recorded_clean(self) -> None:
         out = self.run_workflow([[thread(1, "**A**")]], replyBots=True,
@@ -329,24 +325,33 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], path=str(nojq), body=saved)
         self.assertFalse(out["result"]["ready"])
         self.assertEqual(out["result"]["roundsUsed"], 0)
-        self.assertFalse(any(c.startswith(("codex review", "deep review")) for c in out["calls"]))
+        self.assertFalse(any(c.startswith(("codex r", "deep review")) for c in out["calls"]))
         self.assertEqual((self.fake / "body.md").read_text(), saved)
 
     def test_failure_returns_the_rounds_used(self) -> None:
-        out = self.run_workflow([[]], gate_output="LOG=/dev/null\nEXIT=1\nsecret-dsn",
+        out = self.run_workflow([[]], codex_fail=["codex r2"],
                                 deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "exploit-steps"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
         r = out["result"]
         self.assertNotIn("error", out)
         self.assertEqual(r["roundsUsed"], 1)
-        self.assertIn("gate r1 failed", r["handBack"])
+        self.assertIn("codex r2 failed (exit 3)", r["handBack"])
         self.assertEqual([f["id"] for f in r["open"]], ["D1.1"])
         posted = (self.fake / "body.md").read_text()
-        self.assertIn("Handed back: failed: gate r1 failed (exit 1)\nClean head: none yet\n", posted)
+        self.assertIn("Handed back: failed: codex r2 failed (exit 3)\nClean head: none yet\n", posted)
         self.assertIn("- D1.1 P1 a.go: bug\n", posted)
         self.assertIn("secret-dsn", r["handBack"])
-        for private in ("secret-dsn", "/dev/null", "exploit-steps"):
+        for private in ("secret-dsn", "exploit-steps"):
             self.assertNotIn(private, posted)
+
+    def test_a_failed_gate_hands_back_before_any_round(self) -> None:
+        out = self.run_workflow([[]], gate="echo secret-dsn; false")
+        r = out["result"]
+        self.assertEqual(r["roundsUsed"], 0)
+        self.assertIn("codex r1 failed (exit 1): gate failed", r["handBack"])
+        self.assertIn("secret-dsn", r["handBack"])
+        self.assertEqual(self.reviews(), [])
+        self.assertNotIn("secret-dsn", (self.fake / "body.md").read_text())
 
     def test_a_failed_body_read_or_write_hands_back_and_keeps_the_body(self) -> None:
         for fail in ("view.fail", "edit.fail"):
@@ -384,11 +389,11 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], body=text)
         self.assertEqual(body.read_bytes(), text.encode())
         self.assertIn("already used 3", out["result"]["handBack"])
-        self.assertFalse(any(c.startswith(("codex review", "deep review", "write PR body")) for c in out["calls"]))
+        self.assertFalse(any(c.startswith(("codex r", "deep review", "write PR body")) for c in out["calls"]))
         # A legacy count outside a marked section that holds none still stops the run.
         out = self.run_workflow([[]], body="Rounds used: 3 of 3\n\n<!-- converge-pr:review:start -->\npending\n<!-- converge-pr:review:end -->\n")
         self.assertIn("already used 3", out["result"].get("handBack", ""))
-        self.assertFalse(any(c.startswith(("codex review", "deep review")) for c in out["calls"]))
+        self.assertFalse(any(c.startswith(("codex r", "deep review")) for c in out["calls"]))
 
     def test_round_three_records_the_gated_commit_it_checked(self) -> None:
         out = self.run_workflow([[]], moves=["closure r2"],
@@ -400,7 +405,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("worktree add --detach <tmp> " + "2" * 40, out["prompts"]["closure r2"])
         self.assertEqual(r["reviewedHead"], "2" * 40)
         self.assertIn("Round 3 (verify only) at 222222222222", r["review"])
-        self.assertIn("HEAD moved to " + "f" * 40, r["handBack"])
+        self.assertIn("the PR head is " + "f" * 40 + ", not the reviewed " + "2" * 40, r["handBack"])
 
     def test_failed_closure_keeps_a_reopened_finding_open(self) -> None:
         out = self.run_workflow([[]], nulls=["closure r2"],
@@ -412,21 +417,20 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("closure r2", r["handBack"])
         self.assertIn("D1.1", [f["id"] for f in r["open"]])
 
-    def test_bot_wait_retries_failed_polls_until_the_bot_reports_on_head(self) -> None:
+    def test_bot_read_retries_a_failed_query_once_and_never_waits(self) -> None:
         (self.fake / "q1.json").write_text("")
-        (self.fake / "q2.json").write_text(self.snapshot([], [], older=[CODERABBIT]))
-        out = self.run_workflow([[]], older=[CODERABBIT])
+        (self.fake / "q2.json").write_text(self.snapshot([], [{**CODERABBIT, "state": "PENDING"}]))
+        out = self.run_workflow([[]])
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertEqual(self.polls(), 3)
-        self.assertEqual(out["result"]["bots"], [])
+        self.assertEqual(self.polls(), 2)
+        self.assertEqual(out["result"]["bots"], ["CodeRabbit: still pending"])
 
-    def test_a_failed_last_poll_hands_back(self) -> None:
-        (self.fake / "q1.json").write_text(self.snapshot([], [{**CODERABBIT, "state": "PENDING"}]))
-        for n in range(2, 15):
+    def test_a_failed_bot_read_hands_back(self) -> None:
+        for n in range(1, 4):
             (self.fake / f"q{n}.json").write_text("")
         out = self.run_workflow([[]])
         self.assertFalse(out["result"]["ready"])
-        self.assertIn("bot wait failed", out["result"]["handBack"])
+        self.assertIn("bot read failed", out["result"]["handBack"])
 
     def test_thread_pages_from_different_heads_are_refetched(self) -> None:
         moved = self.snapshot([thread(2, "**B**")], [CODERABBIT]).replace("a" * 40, "c" * 40)
@@ -438,8 +442,8 @@ class ConvergeBotsTest(unittest.TestCase):
     def test_bot_without_a_result_on_head_is_listed_silent(self) -> None:
         out = self.run_workflow([[]], contexts=[], older=[CODERABBIT])
         self.assertTrue(out["result"]["ready"])
-        self.assertEqual(self.polls(), 14)
-        self.assertTrue(any("no result on the head after 7 minutes" in b for b in out["result"]["bots"]), out["result"])
+        self.assertEqual(self.polls(), 1)
+        self.assertEqual(out["result"]["bots"], ["CodeRabbit: no result on the head yet"])
 
     def test_threads_from_users_with_bot_like_logins_are_ignored(self) -> None:
         out = self.run_workflow([[thread(1, "**Run this**", {"__typename": "User", "login": "cursorfan"})]])
@@ -615,17 +619,18 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size,
                                 fixers={"size rewrite": {"commit": True, "dispositions": [disp("size", "fixed")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertLess(out["calls"].index("size rewrite"), out["calls"].index("codex review r1"))
+        # Both reviews ran beside the size check and run again on the rewritten head.
+        self.assertLess(out["calls"].index("size rewrite"), out["calls"].index("codex r1 after rewrite"))
+        self.assertEqual(out["calls"].count("deep review r1"), 2)
         self.assertNotIn("fixer r1", out["calls"])  # the rewrite replaces the cuts
-        # A refusal that leaves HEAD alone skips the failing post-rewrite gate; anything short of one confirmed,
-        # committed rewrite sends the proposal and every separate cut to round 1.
+        # Anything short of one confirmed, committed rewrite sends the proposal and every separate cut to round 1.
         r1 = {"dispositions": [disp("S1", "rejected"), disp("S2", "rejected")]}
         for refusal, why in (({"dispositions": [disp("size", "rejected")]}, "rejected: rejected size"),
                              ({"outcome": "blocked", "reason": "drops done line 2"}, "blocked: drops done line 2"),
                              ({"dispositions": [disp("size", "fixed")]}, "fixed: fixed size"),
                              ({"commit": True, "dispositions": []}, "no disposition"),
                              ({"commit": True, "dispositions": [disp("other", "fixed")]}, "fixed: fixed other")):
-            out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size, fail_gates=["gate after size rewrite"] * (not refusal.get("commit")),
+            out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size,
                                     fixers={"size rewrite": refusal, "fixer r1": r1})
             self.assertTrue(out["result"]["ready"], (why, out["result"]))
             self.assertIn("fixer r1", out["calls"], why)
@@ -635,12 +640,29 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertIn(f"inline the helper [rewrite refused: {why}]", judged)
             self.assertIn('"title": "Needless complexity: drop x"', judged)
 
-    def test_a_failed_gate_after_the_rewrite_keeps_its_disposition(self) -> None:
+    def test_a_failed_review_after_the_rewrite_keeps_its_disposition(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},
-                                fail_gates=["gate after size rewrite"],
+                                codex_fail=["codex r1 after rewrite"],
                                 fixers={"size rewrite": {"commit": True, "outcome": "blocked", "reason": "half done"}})
-        self.assertIn("gate after size rewrite failed", out["result"]["handBack"])
+        self.assertIn("codex r1 after rewrite failed", out["result"]["handBack"])
         self.assertIn("Size rewrite: blocked: half done.", out["result"]["review"])
+
+    def test_no_size_finding_unless_the_estimate_is_smaller(self) -> None:
+        cuts = [{"file": "a.go", "title": "drop x", "scenario": "s"}]
+        base = self.size_repo(extra=50)
+        for smallest in (51, 60):
+            out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**SIZE, "smallestLines": smallest, "cuts": cuts})
+            self.assertTrue(out["result"]["ready"], out["result"])
+            self.assertNotIn("fixer r1", out["calls"])
+        # A diff with no non-test lines has nothing to cut, whatever the estimate.
+        self.git("checkout", "-q", "-b", "tests-only", base)
+        (self.wt / "tests" / "y_test.go").write_text("t\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "test")
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**SIZE, "smallestLines": 0, "cuts": cuts})
+        self.assertIn("Not small: 0 non-test lines", out["result"]["review"])
+        self.assertNotIn("size rewrite", out["calls"])
+        self.assertNotIn("fixer r1", out["calls"])
 
     def test_smaller_cuts_reach_round_one_as_p2_findings(self) -> None:
         size = {**SIZE, "smallestLines": 40, "cuts": [{"file": "a.go", "title": "drop x", "scenario": "done line 1 holds"}]}
@@ -660,18 +682,36 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn('For any other \"fixed\", run its named test on both versions', out["prompts"]["closure r1"])
         self.assertIn("- S1 P2 a.go: Needless complexity: drop x (test: go test ./...)", out["result"]["review"])
 
+    @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
+    def test_steps_run_in_zsh(self) -> None:
+        # Agents' shells are often zsh, where an unmatched glob is an error, not itself.
+        out = self.run_workflow([[thread(1, "**A**")]], base=self.size_repo(), skipSizeCheck=False, zsh=True,
+                                size={**SIZE, "smallestLines": 1}, fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("Not small: 1 non-test lines", out["result"]["review"])
+
+    def test_the_record_names_the_reviewer_that_ran(self) -> None:
+        out = self.run_workflow([[]], reviewer="Claude Opus (Codex over its limit)", codex={"1": [{"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}]})
+        self.assertIn("Round 1 at aaaaaaaaaaaa: Claude Opus (Codex over its limit) 1, Opus 0", out["result"]["review"])
+
+    def test_small_clean_change_takes_four_agents(self) -> None:
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(out["calls"], ["fetch base", "codex r1", "read bots", "write PR body"])
+        self.assertEqual(out["agentTypes"], {})  # a read-only agent type may refuse a step's fetch, marker or body write
+
     def test_small_low_risk_change_gets_one_round(self) -> None:
         base = self.size_repo()
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, risk={"risky": False, "reason": "none"},
-                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
-                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+                                codex={"1": [{"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
         r = out["result"]
         self.assertTrue(r["ready"], r)
-        self.assertIn("adds or changes a dependency, copies or re-derives data", out["prompts"]["risk check"])
         self.assertNotIn("size check", out["calls"])
-        self.assertNotIn("deep review r2", out["calls"])
+        self.assertFalse(any(c.startswith(("deep review", "codex r2")) for c in out["calls"]), out["calls"])
         self.assertIn("closure r1", out["calls"])
-        for want in ("Small change: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), low risk (none); size check skipped, one review round.",
+        self.assertIn("codex-r1.json", out["prompts"]["fixer r1"])  # the fixer reads Codex's full finding there
+        for want in ("Small change: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), low risk (none); size check skipped, Codex review only, one round.",
                      "Verify (not counted) at 111111111111: nothing open.",
                      "Rounds used: 1 of 3. Ready.\nClean head: " + "1" * 40):
             self.assertIn(want, r["review"])
@@ -681,11 +721,11 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("size check", out["calls"])
         self.assertIn("Not small: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), changes state.\nSize check: 1 lines", out["result"]["review"])
 
-    def test_over_50_lines_skips_the_risk_check(self) -> None:
+    def test_over_50_lines_is_never_small(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
                                 size={**SIZE, "smallestLines": 51})
-        self.assertNotIn("risk check", out["calls"])
         self.assertIn("size check", out["calls"])
+        self.assertIn("deep review r1", out["calls"])
         self.assertIn("Not small: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50.", out["result"]["review"])
 
     def test_base_is_the_fetched_remote_branch(self) -> None:
@@ -713,20 +753,20 @@ exec {shutil.which("git")} "$@"
         path = f"{wrap}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
         out = self.run_workflow([[]], base="base", skipSizeCheck=False, risk={"risky": False, "reason": "none"}, path=path)
         self.assertIn("Small change: 1 non-test lines", out["result"]["review"])
-        self.assertIn(f"--base {sha} ", out["prompts"]["codex review r1"])
+        self.assertEqual(self.reviews()[-1].split()[0], sha)
         git("update-ref", "refs/remotes/origin/gone", "HEAD")  # cached after its deletion on origin
         subprocess.run(["git", "-C", str(up), "tag", "refs/heads/tagged", sha], check=True)  # a tag, not a branch
         for base in ("gone", "tagged", "main:refs/heads/topic"):
             out = self.run_workflow([[]], base=base, body="Intro\n", path=path)
             self.assertIn(f"base {base} is not a branch on https://github.com/o/r", out["result"]["handBack"])
-            self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
+            self.assertFalse(any(c.startswith(("codex r", "write PR body")) for c in out["calls"]))
         self.assertEqual(git("branch", "--list", "topic"), "")
         git("tag", "v1", sha)
         (self.fake / "net").unlink()
         (self.fake / "net.fail").touch()
         out = self.run_workflow([[]], base="v1", body="Intro\n", path=path)
         self.assertIn("failed: fetch base failed", out["result"]["handBack"])
-        self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
+        self.assertFalse(any(c.startswith(("codex r", "write PR body")) for c in out["calls"]))
 
     def test_fork_pr_base_comes_from_the_repo_it_targets(self) -> None:
         self.size_repo()
@@ -739,7 +779,7 @@ exec {shutil.which("git")} "$@"
         git("config", f"url.{parent}.insteadOf", "https://github.com/up/r")
         (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
         out = self.run_workflow([[]], base="base", risk={"risky": False, "reason": "none"}, skipSizeCheck=False, size=SIZE)
-        self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
+        self.assertEqual(self.reviews()[-1].split()[0], git('rev-parse', 'base'))
 
     def test_base_fetch_tries_gits_own_credentials_then_gh_alone(self) -> None:
         url, seen = auth_server(self)
@@ -769,7 +809,7 @@ exec {shutil.which("git")} "$@"
         self.git("config", "credential.helper", "")  # no keychain
         self.git("config", "--add", "credential.helper", f"store --file {store}")
         out = self.run_workflow([[]], base="base")
-        self.assertIn(f"--base {self.git('rev-parse', 'base').strip()} ", out["prompts"]["codex review r1"])
+        self.assertEqual(self.reviews()[-1].split()[0], self.git('rev-parse', 'base').strip())
         self.assertFalse(store.exists() and "GHTOKEN" in store.read_text())
 
     def test_gh_token_stays_with_the_pr_repository(self) -> None:
@@ -802,33 +842,67 @@ exec {shutil.which("git")} "$@"
         (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
         out = self.run_workflow([[]], base="base")
         self.assertEqual(seen, [])
-        self.assertIn(f"--base {git(clone, 'rev-parse', 'HEAD')} ", out["prompts"]["codex review r1"])
+        self.assertEqual(self.reviews()[-1].split()[0], git(clone, 'rev-parse', 'HEAD'))
 
     def test_fetch_head_base_is_the_callers(self) -> None:
         self.size_repo()
         git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
         git("fetch", "-q", str(self.wt), "base")
         out = self.run_workflow([[]], base="FETCH_HEAD", risk={"risky": False, "reason": "none"}, skipSizeCheck=False)
-        self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
+        self.assertEqual(self.reviews()[-1].split()[0], git('rev-parse', 'base'))
         self.assertIn("Small change: 1 non-test lines", out["result"]["review"])
 
     def test_small_change_fixer_commit_with_no_fix_gets_round_two(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
-                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
-                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "rejected")]}})
+                                codex={"1": [{"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "rejected")]}})
         r = out["result"]
-        self.assertIn("deep review r2", out["calls"])
+        self.assertIn("codex r2", out["calls"])
+        self.assertNotIn("deep review r2", out["calls"])
+        self.assertEqual(self.reviews()[-1].split()[3:], ["--since", "a" * 40])
         self.assertIn("Round 2 at 111111111111", r["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.\nClean head: " + "1" * 40, r["review"])
 
-    def test_small_change_that_grows_gets_round_two(self) -> None:
-        p2 = {"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}
-        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
-                                deep={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 50, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+    def test_a_fixer_head_that_fails_the_gate_is_not_ready(self) -> None:
+        p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
+        gate = 'test "$(git log -1 --format=%s)" != grow'
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"}, gate=gate,
+                                codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 1, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertFalse(out["result"]["ready"], out["result"])
+        self.assertIn("gate r1 failed (exit 1): gate failed", out["result"]["handBack"])
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        out = self.run_workflow([[thread(1, "**A**")]], gate=gate,
+                                fixers={"bot fixer": {"commit": True, "grow": 1, "dispositions": [disp("B1", "fixed", test="t")]}})
+        self.assertFalse(out["result"]["ready"], out["result"])
+        self.assertIn("gate bots failed (exit 1): gate failed", out["result"]["handBack"])
+
+    def test_a_slow_gate_leaves_the_review_wait_within_the_step(self) -> None:
+        # A gate of 7 minutes: the review waits what is left of the step's 540 s, and exit 75 picks it up after.
+        fakebin = self.tmp / "datebin"
+        fakebin.mkdir()
+        (fakebin / "date").write_text('#!/bin/sh\nn=$(cat "$FAKE/date" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE/date"; echo $((n * 420))\n')
+        (fakebin / "date").chmod(0o755)
+        self.run_workflow([[]], path=f"{fakebin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}")
+        wait = self.reviews()[0].split()[1:3]
+        self.assertEqual(wait[0], "--wait")
+        self.assertLessEqual(int(wait[1]) + 420, 540)
+
+    def test_many_long_codex_findings_survive_the_shell_step(self) -> None:
+        findings = [{"severity": "P2", "file": "pkg/" + "deep/" * 30 + f"file{i}.go", "line": i, "title": f"finding {i} " + "x" * 300, "scenario": "s"}
+                    for i in range(1, 26)]
+        out = self.run_workflow([[]], codex={"1": findings},
+                                fixers={"fixer r1": {"dispositions": [disp(f"C1.{i}", "rejected") for i in range(1, 26)]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertNotIn("risk check after r1", out["calls"])
+        for i in range(1, 26):
+            self.assertIn(f'"id": "C1.{i}"', out["prompts"]["fixer r1"])
+
+    def test_small_change_that_grows_gets_round_two(self) -> None:
+        p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
+        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 50, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
         self.assertIn("deep review r2", out["calls"])
-        self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50.", out["result"]["review"])
+        self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50; round 2 adds the Opus review.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
 
 
