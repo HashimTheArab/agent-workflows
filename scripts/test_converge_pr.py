@@ -888,7 +888,7 @@ exec {shutil.which("git")} "$@"
         self.assertLessEqual(int(wait[1]) + 420, 540)
 
     def test_many_long_codex_findings_survive_the_shell_step(self) -> None:
-        findings = [{"severity": "P2", "file": f"pkg/some/long/path/file{i}.go", "line": i, "title": f"finding {i} " + "x" * 300, "scenario": "s"}
+        findings = [{"severity": "P2", "file": "pkg/" + "deep/" * 30 + f"file{i}.go", "line": i, "title": f"finding {i} " + "x" * 300, "scenario": "s"}
                     for i in range(1, 26)]
         out = self.run_workflow([[]], codex={"1": findings},
                                 fixers={"fixer r1": {"dispositions": [disp(f"C1.{i}", "rejected") for i in range(1, 26)]}})

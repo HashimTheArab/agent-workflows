@@ -81,8 +81,8 @@ class CodexReviewTest(unittest.TestCase):
     def answer(self, findings: list, risky: bool = False) -> None:
         (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "risky": risky, "risk": "none", "findings": findings}))
 
-    def review(self, *args: str, base: str = "") -> subprocess.CompletedProcess:
-        return subprocess.run(["node", str(SCRIPT), base or self.base, *args], cwd=self.wt, env=self.env, capture_output=True, text=True)
+    def review(self, *args: str, base: str = "", cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["node", str(SCRIPT), base or self.base, *args], cwd=cwd or self.wt, env=self.env, capture_output=True, text=True)
 
     def calls(self) -> list[str]:
         f = self.fake / "calls"
@@ -186,6 +186,44 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
         self.assertEqual(self.review("--pr", "1").returncode, 2)
 
+    def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
+        self.answer([P2])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.assertIn("Rounds used: 1 of 3.\n", (self.fake / "body.md").read_text())
+        (self.wt / "a.go").write_text("fixed\n")
+        self.commit("fix")
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+
+    def test_the_re_review_needs_this_scripts_first_review_of_another_head(self) -> None:
+        # converge-pr's own record names no full reviewed SHA, so it never stands in for the first review.
+        (self.fake / "body.md").write_text("Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\nRound 1 at abcdef012345: Codex 1, 1 to fix.\n"
+                                           "Rounds used: 1 of 3. Handed back: findings still open\nClean head: none yet\n<!-- converge-pr:review:end -->\n")
+        before = (self.fake / "body.md").read_text()
+        self.answer([P2])
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), before)
+
+    def test_leaving_the_small_path_keeps_the_rounds_used(self) -> None:
+        self.answer([P2])
+        self.review("--pr", "1")
+        (self.wt / "a.go").write_text("a\n" * 51)
+        self.commit("grow")
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet\n",
+                      (self.fake / "body.md").read_text())
+        (self.wt / "a.go").write_text("a\n")
+        self.commit("trim")
+        self.assertEqual(self.review("--pr", "1").returncode, 2)
+
+    def test_lines_outside_the_working_directory_count(self) -> None:
+        (self.wt / "sub").mkdir()
+        (self.wt / "sub" / "s.go").write_text("s\n")
+        (self.wt / "b.go").write_text("b\n" * 60)
+        self.commit("outside")
+        self.assertEqual(self.review("--pr", "1", cwd=self.wt / "sub").returncode, 0)
+        self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+
     def test_the_re_review_of_a_p1_keeps_the_head_unclean(self) -> None:
         self.answer([P2])
         self.review("--pr", "1")
@@ -211,7 +249,7 @@ class CodexReviewTest(unittest.TestCase):
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("large")
         self.review("--pr", "1")
-        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
 
     def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
         # A local base with an unpublished commit that is part of the PR would hide it from the review.

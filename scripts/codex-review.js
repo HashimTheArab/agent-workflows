@@ -115,16 +115,19 @@ if (o['--pr']) {
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e).join('\n') : ''
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
-  const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0)
-  if (used >= 2 || (o.last && (used !== 1 || old.includes(` reviewed ${head}`)))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after the first review')
-  const n = git('diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
+  // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
+  const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^.* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
+  const again = !o.last && used === 1 && prev === head
+  if (used >= 2 || (o.last && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
+  const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
   const small = n <= SMALL_LINES && !v.risky
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and only a P0 or P1 keeps the head unclean.
   const blocks = o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
   const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
-  const size = small ? `Rounds used: ${used + 1} of 3.` : `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): it needs converge-pr.`
-  const section = [START, '### Review', '', said, ...lines, size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
+  // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
+  const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again ? used : used + 1} of 3.`].filter(Boolean)
+  const section = [START, '### Review', '', said, ...lines, ...size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
   const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
   fs.writeFileSync(at('body.md'), next)
   run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])

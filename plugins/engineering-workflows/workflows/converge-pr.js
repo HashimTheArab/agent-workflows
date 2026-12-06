@@ -59,11 +59,13 @@ ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
 Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
 }
-// A shell step's output is cut to its tail, so a step prints the first 20 entries of a list and the rest are read 20 at a time.
+// A shell step's output is cut to its last 6000 characters, so a step prints the first PAGE entries of a list and the rest
+// are read PAGE at a time.
+const PAGE = 10
 async function readAll(label, file, list, firstLines, n, fields, phase) {
   const xs = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
-  for (let i = 20; i < n; i += 20) {
-    const b = await sh(`${label} ${i / 20 + 1}`, `jq -c '${list}[${i}:${i + 20}][] | ${fields}' ${q(file)}`, phase)
+  for (let i = PAGE; i < n; i += PAGE) {
+    const b = await sh(`${label} ${i / PAGE + 1}`, `jq -c '${list}[${i}:${i + PAGE}][] | ${fields}' ${q(file)}`, phase)
     xs.push(...b.output.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)))
   }
   if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
@@ -199,14 +201,15 @@ try {
     return count ? counted(out, label) : null
   }
   // The review waits what is left of 540 s after the gate, under the 600 s Bash timeout; exit 75 reruns the step, and the gate's marker skips it.
-  // A finding's full text stays in the step's file; the step prints a short form of the first 20.
+  // A finding's full text stays in the step's file; the step prints a short form of the first PAGE, then the header, which the
+  // tail kept by the step's output limit always holds.
   const codex = async (label, { since, count } = {}) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
-    const out = await gated(label, `${count ? `${countCmd(BASE)} && ` : ''}w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE} --wait $w${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, reviewer, risky, risk: .risk[:200], out: $f, n: (.findings | length)}, (.findings[:20][] | {severity, file, line, title: .title[:120]})' ${f}`)
-    const lines = out.split('\n'), i = lines.findIndex((l) => l.startsWith('{"head"'))
+    const out = await gated(label, `${count ? `${countCmd(BASE)} && ` : ''}w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE} --wait $w${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | {severity, file, line, title: .title[:120]}), {head, reviewer, risky, risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`)
+    const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))
     const v = i >= 0 && JSON.parse(lines[i])
     if (!v || !/^[0-9a-f]{40}$/.test(v.head) || !(v.n >= 0)) throw new Error(`${label} printed no review\n${out.slice(-800)}`)
-    const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(i + 1), v.n, '{severity, file, line, title: .title[:120]}', 'Review')
+    const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, '{severity, file, line, title: .title[:120]}', 'Review')
     return { ...v, findings, count: count ? counted(out, label) : null }
   }
   const sizeCheck = async () => must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
@@ -447,10 +450,10 @@ title: ([$b | splits("\\n") | select(test("^\\\\s*(\\\\*\\\\*[^*]+\\\\*\\\\*|#+ 
 scenario: "\\($b[:250]) [full comment: thread \\($t.id) in \\($f)]"})`
   const BOT_M = 'mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}} resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
   // One snapshot of the PR, retried at once on a failed query or pages from different heads. Prints the PR head, the bots
-  // with no review on it and why, the file of open bot threads, their count and the first 20.
+  // with no review on it and why, the file of open bot threads, their count and the first PAGE.
   const botRead = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && f="$g/converge-bots.json" && t="$g/converge-bot-threads.json" && id="$(gh pr view ${q(PR)} --json id -q .id)" && s='' && for i in 1 2 3; do
 { gh api graphql --paginate -f query=${q(BOT_Q)} -f id="$id" > "$f.pages" && jq -s '. as $p | if ([.[].data.node.headRefOid] | unique | length) != 1 then error("the head moved between pages") else . end | .[0] | .data.node.reviewThreads.nodes = [$p[].data.node.reviewThreads.nodes[]]' "$f.pages" > "$f" && s="$(jq -c ${q(BOT_STATE)} "$f")"; } 2> "$f.err" && break; s=''
-done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(BOT_JQ)} "$f" > "$t" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")" && jq -c '.[:20][] | {id, thread, severity, file, line, title: .title[:80]}' "$t"`
+done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(BOT_JQ)} "$f" > "$t" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")" && jq -c '.[:${PAGE}][] | {id, thread, severity, file, line, title: .title[:80]}' "$t"`
   const say = (d, sha) => `${{ fixed: `Fixed in ${sha}`, reverted: `Reverted in ${sha}`, 'follow-up': 'Follow-up, not in this PR' }[d.action] || 'Not changed'}: ${d.reason}`.replace(/\s+/g, ' ')
   const w = await sh('read bots', botRead, 'Bots')
   const m = w.output.match(/REMOTE=(\w+)\s+SILENT=(.*)\s+THREADS=(.+?)\s+COUNT=(\d+)(?:\s|$)/)
