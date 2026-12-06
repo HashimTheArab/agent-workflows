@@ -503,7 +503,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.git("commit", "-q", "-am", "eol")
         out = self.run_workflow([[]], base="base", skipSizeCheck=False, size=SIZE)
         self.assertIn("Not small: 3 non-test lines (2 added, 1 deleted, 50 moved; 3 files)", out["result"]["review"])
-        # Moves pair one to one by exact text: 27 copies of A and one B becoming one A and 27 Bs is 52 edits,
+        # Moves pair whole blocks: 27 copies of A and one B becoming one A and 27 Bs in another file is 56 edits,
         # and an exact rename of a short file is a move.
         A, B = "aaaaaaaaaaaaaaaaaaaaaaaaaa line A\n", "bbbbbbbbbbbbbbbbbbbbbbbbbb line B\n"
         (self.wt / "x.go").write_text(A * 27 + B)
@@ -517,15 +517,32 @@ class ConvergeBotsTest(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "swap")
         out = self.run_workflow([[]], base="base2", skipSizeCheck=False, size=SIZE)
-        self.assertIn("Not small: 52 non-test lines (26 added, 26 deleted, 3 moved; 3 files)", out["result"]["review"])
+        self.assertIn("Not small: 56 non-test lines (28 added, 28 deleted, 1 moved; 3 files)", out["result"]["review"])
+
+    def test_shared_boilerplate_is_not_a_move(self) -> None:
+        # A guard shared by a deleted function and an unrelated new one is an edit; a moved run of 8 lines is a move.
+        self.size_repo()
+        guard = "\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn v, nil\n"
+        moved = "".join(f"\tstep{i}()\n" for i in range(8))
+        (self.wt / "f.go").write_text(f"func f() {{\n\tv, err := f1()\n{guard}}}\nfunc m() {{\n{moved}}}\n")
+        (self.wt / "g.go").write_text("package g\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "guards")
+        self.git("branch", "base3")
+        (self.wt / "f.go").write_text("func m() {\n}\n")
+        (self.wt / "g.go").write_text(f"package g\nfunc g() {{\n\tv, err := g1()\n{guard}}}\nfunc n() {{\n{moved}}}\n")
+        self.git("commit", "-q", "-am", "swap")
+        out = self.run_workflow([[]], base="base3", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 16 non-test lines (9 added, 7 deleted, 8 moved; 2 files)", out["result"]["review"])
 
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
         size = {**SIZE, "elsewhere": True, "where": "the API", "elsewhereLines": 1}
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size)
         self.assertTrue(out["result"]["ready"], out["result"])
-        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0})
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0}, budget={"files": 1, "concepts": 0})
         self.assertIn("belongs elsewhere", out["result"]["handBack"])
+        self.assertIn("Budget: 1 files, 0 new concepts planned; 1 lines, 2 files at review; size check's estimate 100 lines.", out["result"]["review"])
 
     def test_budget_is_optional_and_never_stops_the_run(self) -> None:
         base = self.size_repo(extra=50)
@@ -563,6 +580,13 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertIn('"severity": "P2"', judged)
             self.assertIn(f"inline the helper [rewrite refused: {why}]", judged)
             self.assertIn('"title": "Needless complexity: drop x"', judged)
+
+    def test_a_failed_gate_after_the_rewrite_keeps_its_disposition(self) -> None:
+        out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},
+                                fail_gates=["gate after size rewrite"],
+                                fixers={"size rewrite": {"commit": True, "outcome": "blocked", "reason": "half done"}})
+        self.assertIn("gate after size rewrite failed", out["result"]["handBack"])
+        self.assertIn("Size rewrite: blocked: half done.", out["result"]["review"])
 
     def test_smaller_cuts_reach_round_one_as_p2_findings(self) -> None:
         size = {**SIZE, "smallestLines": 40, "cuts": [{"file": "a.go", "title": "drop x", "scenario": "done line 1 holds"}]}

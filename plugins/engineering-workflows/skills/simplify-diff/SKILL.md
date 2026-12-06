@@ -12,12 +12,12 @@ places that only repeat what another place already owns.
 
 - Work from the done lines and the diff only. Do not read the design note, the PR discussion or the author's case
   until your estimate is written.
-- Describe the smallest correct version: what it keeps, what it drops, and a size estimate in the same units as the
-  budget (non-test lines, files, new concepts).
+- Describe the smallest correct version: what it keeps, what it drops, and a size estimate in non-test lines, files
+  and new concepts.
 - Each piece of state, type, lock, layer, option or parameter stays only if a done line fails without it in a case
   someone realistically hits. Fail-loud checks, input validation, idempotency and bounded reads stay.
 - Return the verdict (size justified or not), the estimate, the main weight drivers and what the smaller version
-  gives up. The caller compares the estimate with the diff and the budget.
+  gives up. The caller compares the estimate with the diff; a budget is only shown beside it.
 
 ## Method
 

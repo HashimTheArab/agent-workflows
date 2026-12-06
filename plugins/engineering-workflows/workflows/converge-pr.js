@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart, with the files changed. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round while its fixed head still qualifies. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines?, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart, with the files changed. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 50 non-test lines judged low-risk skips the size check and gets one round while its fixed head still qualifies. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less; a refusal and smaller cuts go to round 1 as P2 findings' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -74,9 +74,34 @@ async function pushedHead(label, phase) {
   return c.output.trim().split('\n').pop()
 }
 const headSha = async (phase) => (await sh('head', `git -C ${WTQ} rev-parse HEAD`, phase)).output.trim().split('\n').pop()
-// Pairs each added line with a deleted one of exactly the same text, anywhere in the diff, and prints added, deleted and moved.
-// A "\ No newline" marker is part of its line's text, so an end-of-file newline edit is not a move.
-const MOVED = String.raw`function f() { if (p == "") return; k = substr(p, 2); s = (substr(p, 1, 1) == "+") ? 1 : -1; if (n[k] * s < 0) m++; n[k] += s; if (s > 0) a++; else d++; p = "" } /^diff --git / { f(); h = 1; next } /^@@/ { f(); h = 0; next } h { next } /^\\/ { p = p "\n\\"; next } /^[-+]/ { f(); p = $0 } END { f(); print a - m, d - m, m + 0 }`
+// Prints added, deleted and moved. A moved line belongs to a whole file that reappears unchanged, or to a run of at least
+// 8 lines that reappears in order; shorter runs are edits, so boilerplate shared by unrelated hunks is not a move. Each line
+// pairs once. A "\ No newline" marker is part of its line's text, so an end-of-file newline edit is not a move.
+const MOVED = String.raw`function used(U, s, n,   k) { for (k = 0; k < n; k++) if (U[s + k]) return 1; return 0 }
+function mark(U, s, n,   k) { for (k = 0; k < n; k++) U[s + k] = 1 }
+/^diff --git / { g++; w = 0; h = 1; next }
+h && /^(new|deleted) file mode / { w = 1; next }
+/^@@/ { g++; h = 0; next }
+h { next }
+/^\\/ { if (s == "-") D[d] = D[d] "\n\\"; else A[a] = A[a] "\n\\"; next }
+/^-/ { s = "-"; D[++d] = substr($0, 2); DG[d] = g; if (w) { if (!(g in DS)) DS[g] = d; DN[g]++ } next }
+/^\+/ { s = "+"; A[++a] = substr($0, 2); AG[a] = g; if (w) { if (!(g in AS)) AS[g] = a; AN[g]++ } next }
+END {
+  K = 8
+  for (x in DS) { t = ""; for (i = DS[x]; i < DS[x] + DN[x]; i++) t = t SUBSEP D[i]; F[t] = F[t] " " x }
+  for (y in AS) { t = ""; for (j = AS[y]; j < AS[y] + AN[y]; j++) t = t SUBSEP A[j]
+    n = split(F[t], c, " "); for (k = 1; k <= n; k++) if (DN[c[k]] == AN[y] && !used(DU, DS[c[k]], AN[y])) { mark(DU, DS[c[k]], AN[y]); mark(AU, AS[y], AN[y]); m += AN[y]; break } }
+  for (i = d - K + 1; i >= 1; i--) if (DG[i] == DG[i + K - 1] && !used(DU, i, K)) { t = D[i]; for (k = 1; k < K; k++) t = t SUBSEP D[i + k]; NX[i] = W[t]; W[t] = i }
+  for (j = 1; j + K - 1 <= a; j++) {
+    if (AG[j] != AG[j + K - 1] || used(AU, j, K)) continue
+    t = A[j]; for (k = 1; k < K; k++) t = t SUBSEP A[j + k]
+    while (W[t] && used(DU, W[t], K)) W[t] = NX[W[t]] # a used start never frees up
+    if (!(i = W[t])) continue
+    for (L = K; j + L <= a && AG[j + L] == AG[j] && DG[i + L] == DG[i] && !AU[j + L] && !DU[i + L] && A[j + L] == D[i + L]; L++);
+    mark(DU, i, L); mark(AU, j, L); m += L; j += L - 1
+  }
+  print a - m, d - m, m + 0
+}`
 // An agent only names the excluded paths (both sides of a rename); git and awk do the count, so a renamed or moved line is not added code.
 const nonTestLines = async (label, phase) => {
   const skip = must(await agent(`Run \`git -C ${WTQ} -c core.quotePath=false diff --no-renames --name-only ${BASE}...HEAD\`. Return the printed paths that are test files, fixtures, snapshots, lockfiles or generated files, exactly as printed, and nothing else.`, { label: `${label}: exclusions`, model: 'sonnet', effort: 'low', schema: PATHS, phase }), label).paths
@@ -156,6 +181,9 @@ risky=true if it changes state, concurrency, persistence, a protocol, security, 
 
   // ---- Size check: blind to the design and the author's case. Runs once, before round 1; what it finds goes to the round-1 fixer.
   let at = first, est = null
+  // Shown beside the size, never a gate; a placement hand-back shows it too.
+  const B = A.budget, planned = [[B?.lines, 'lines'], [B?.files, 'files'], [B?.concepts, 'new concepts']].filter(([v]) => v != null).map(([v, u]) => `${v} ${u}`).join(', ')
+  const budget = () => planned && history.push(`Budget: ${planned} planned; ${at.lines} lines, ${at.files} files at review${est ? `; size check's estimate ${est.smallestLines} lines` : ''}`)
   if (!A.skipSizeCheck && !small) {
     est = must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}
@@ -165,7 +193,10 @@ smallestLines: your estimate for the smallest correct version that meets every d
 cuts: each smaller removal that keeps every done line, including a new concept (state, lock, layer, option, dependency) no done line needs: file, title (what goes and what replaces it), scenario (which done line still holds, and the lines it saves). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
     history.push(`Size check: ${before} lines, smallest ${est.smallestLines}${est.elsewhere ? `; elsewhere about ${est.elsewhereLines}: ${est.where}` : ''}`)
     // A much smaller home in another component is a placement decision for whoever owns the PR, not a rewrite here.
-    if (est.elsewhere && est.elsewhereLines <= (before * 2) / 3) return result({ handBack: `belongs elsewhere (about ${est.elsewhereLines} lines against ${before}): ${est.where}` })
+    if (est.elsewhere && est.elsewhereLines <= (before * 2) / 3) {
+      budget()
+      return result({ handBack: `belongs elsewhere (about ${est.elsewhereLines} lines against ${before}): ${est.where}` })
+    }
     log(`size check: ${before} lines now, smallest correct about ${est.smallestLines}`)
     // The reviewer saw only the done lines; a cut keeps behavior, so its proof is the existing tests, not a new failing one.
     const cut = (f) => ({ ...f, severity: 'P2', title: `Needless complexity: ${f.title}`, scenario: `The blind size reviewer proposes: ${f.scenario}. Make it only if it gives up nothing these done lines (${oneLine(DONE)}) or the PR body's required items name (\`gh pr view ${PR}\`). Fixed means that complexity is gone and the existing tests pass; name them as the test.` })
@@ -177,20 +208,20 @@ The size reviewer saw only these done lines. Read the PR body (\`cd ${WTQ} && gh
 Keep the tests that check what you keep; delete code and tests for behavior nothing above needs. Return one disposition with id "size": fixed, or rejected with evidence naming the done line or required item the design drops.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
       // An untouched head goes to round 1, whose gate decides readiness; a changed one must pass the gate now.
       const changed = (await pushedHead('size rewrite', 'Size check')) !== h0
+      const why = rw.outcome === 'done' ? rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ') || 'no disposition' : `blocked: ${rw.reason}`
+      history.push(`Size rewrite: ${why}`) // recorded before the gate, which may fail
       if (changed) {
         await gate('gate after size rewrite', 'Size check')
         at = await nonTestLines('count after rewrite', 'Size check')
+        history.push(`After the rewrite: ${said(at)}`)
       }
-      const why = rw.outcome === 'done' ? rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ') || 'no disposition' : `blocked: ${rw.reason}`
-      history.push(`Size rewrite: ${why}; now ${said(at)}`)
       const took = changed && rw.outcome === 'done' && rw.dispositions.length === 1 && rw.dispositions[0].id === 'size' && rw.dispositions[0].action === 'fixed'
       // Anything short of one confirmed rewrite is judged in round 1: the proposal and each separate cut, like any finding.
       if (!took) carried = [cut({ file: 'whole diff', title: `about ${est.smallestLines} lines against ${before}`, scenario: `${est.design} [rewrite refused: ${why}]` }), ...est.cuts.map(cut)]
     } else carried = est.cuts.map(cut)
     carried = carried.map((f, i) => ({ ...f, id: `S${i + 1}` }))
   } else if (!small) history.push('Size check: skipped')
-  const B = A.budget
-  if (B?.lines) history.push(`Budget: ${B.lines} lines${B.files ? `, ${B.files} files` : ''} planned; ${at.lines} lines, ${at.files} files at review${est ? `; size check's estimate ${est.smallestLines} lines` : ''}`)
+  budget()
 
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
   phase('Review')
