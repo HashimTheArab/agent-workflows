@@ -30,7 +30,7 @@ setHead('a'.repeat(40))
 const calls = [], prompts = {}
 // With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
-  const r = spawnSync('/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
+  const r = spawnSync(S.zsh ? 'zsh' : '/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
     { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
@@ -198,7 +198,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, aliases: str = "", **args) -> dict:
+                     codex_fail: list | None = None, aliases: str = "", zsh: bool = False, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -207,7 +207,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "codexFail": codex_fail or [], "aliases": aliases, "home": str(self.home),
+            "codexFail": codex_fail or [], "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -677,6 +677,14 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("a \"Needless complexity\" fix keeps behavior, so name the existing tests", judged)
         self.assertIn('For any other \"fixed\", run its named test on both versions', out["prompts"]["closure r1"])
         self.assertIn("- S1 P2 a.go: Needless complexity: drop x (test: go test ./...)", out["result"]["review"])
+
+    @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
+    def test_steps_run_in_zsh(self) -> None:
+        # Agents' shells are often zsh, where an unmatched glob is an error, not itself.
+        out = self.run_workflow([[thread(1, "**A**")]], base=self.size_repo(), skipSizeCheck=False, zsh=True,
+                                size={**SIZE, "smallestLines": 1}, fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("Not small: 1 non-test lines", out["result"]["review"])
 
     def test_small_clean_change_takes_four_agents(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"})

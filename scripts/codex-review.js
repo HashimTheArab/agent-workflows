@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// codex-review <base> [--since <sha>] [--pr <n>] [--wait <sec>]: one Codex (gpt-6.2-sol, high) review of the pushed,
-// clean HEAD of the checkout it runs in. Prints {head, base, since, risky, risk, counted, findings}; counted leaves out P3.
-// --since reviews only what changed after that commit. --pr writes the result into the PR body's review section, with
-// a Clean head line naming HEAD only when nothing counts. Exit 75: still running, run the same command again;
+// codex-review <base> [--since <sha>] [--pr <n> [--last]] [--wait <sec>]: one Codex (gpt-6.2-sol, high) review of the
+// pushed, clean HEAD of the checkout it runs in. Prints {head, base, since, risky, risk, counted, findings}; counted
+// leaves out P3. --since reviews only what changed after that commit. --pr writes the result into the PR body's review
+// section, with a Clean head line naming HEAD only when nothing counts; with --last (the re-review after the one fix
+// round), when no P0 or P1 is left, listing the rest as remaining. Exit 75: still running, run the same command again;
 // 3: no usable review; 2: refused.
 const fs = require('node:fs')
 const path = require('node:path')
@@ -23,10 +24,10 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (['--since', '--pr', '--wait'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
-  else if (a[i] === '--now') o.now = true
+  else if (a[i] === '--now' || a[i] === '--last') o[a[i].slice(2)] = true
   else o._.push(a[i])
 }
-if (o._.length !== 1) die(2, 'usage: codex-review <base> [--since <sha>] [--pr <n>] [--wait <sec>]')
+if (o._.length !== 1) die(2, 'usage: codex-review <base> [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 
 const root = git('rev-parse', '--show-toplevel')
 const head = git('rev-parse', 'HEAD')
@@ -94,7 +95,10 @@ if (o['--pr']) {
   const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid']))
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
-  const section = [START, '### Review', '', `Codex (${MODEL}, high) reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted.`, ...lines, `Clean head: ${v.counted || since ? 'none yet' : head}`, END].join('\n')
+  // The re-review ends the small path: what is left is listed as remaining, and only a P0 or P1 keeps the head unclean.
+  const blocks = o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
+  const said = `Codex (${MODEL}, high) reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
+  const section = [START, '### Review', '', said, ...lines, `Clean head: ${blocks || since ? 'none yet' : head}`, END].join('\n')
   const body = (pr.body || '').replace(/\r/g, '')
   const s = body.split('\n').indexOf(START), e = body.split('\n').indexOf(END)
   const next = s >= 0 && e > s ? [...body.split('\n').slice(0, s), section, ...body.split('\n').slice(e + 1)].join('\n') : `${body}\n\n${section}\n`

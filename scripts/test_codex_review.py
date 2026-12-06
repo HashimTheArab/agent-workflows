@@ -132,6 +132,18 @@ class CodexReviewTest(unittest.TestCase):
         self.assertNotIn("[P2]", body)
         self.assertIn(f"Clean head: {head}\n", body)
 
+    def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:
+        self.answer([P2])
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("so these remain.\n- [P2] bug (a.go:3)\nClean head: " + head + "\n", body)
+        (self.wt / "a.go").write_text("fixed\n")
+        self.commit("fix")
+        self.answer([{**P2, "severity": "P1"}])
+        self.review("--pr", "1", "--last")
+        self.assertIn("- [P1] bug (a.go:3)\nClean head: none yet\n", (self.fake / "body.md").read_text())
+
     def test_pr_body_is_left_alone_when_the_pr_is_elsewhere(self) -> None:
         (self.fake / "prhead").write_text("b" * 40)
         r = self.review("--pr", "1")
