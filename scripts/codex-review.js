@@ -2,16 +2,20 @@
 // codex-review <base> [--since <sha>] [--pr <n> [--last]] [--wait <sec>]: one Codex (gpt-6.2-sol, high) review of the
 // pushed, clean HEAD of the checkout it runs in; when Codex is over its usage or rate limit, and only then, a fresh
 // Claude Opus 5.5 (high) runs the same review. Prints {head, base, since, reviewer, risky, risk, counted, findings};
-// reviewer is "codex" or "claude", and counted leaves out P3. --since reviews only what changed after that commit. --pr writes the result into the PR body's review
-// section, with a Clean head line naming HEAD only when nothing counts; with --last (the re-review after the one fix
-// round), when no P0 or P1 is left, listing the rest as remaining. Exit 75: still running, run the same command again;
-// 3: no usable review; 2: refused.
+// reviewer names the one that ran, and counted leaves out P3. --since reviews only what changed after that commit.
+// --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
+// Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
+// P0 or P1 is left. Exit 75: still running, run the same command again; 3: no usable review; 2: refused.
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 
 const MODEL = 'gpt-6.2-sol', FALLBACK = 'claude-opus-5-5'
 const NAMES = { codex: `Codex (${MODEL}, high)`, claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
+const SMALL_LINES = 50
+// Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
+const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
+  ['*_test.*', '*.test.*', '*.spec.*', 'test_*.py', '*Test.*', '*Tests.*', '*.snap', '*.lock', '*.lockb', 'package-lock.json', 'pnpm-lock.yaml', 'go.sum', '*.pb.go', '*_pb2.py', '*.gen.*', '*.generated.*', '*_generated.*', '*.min.js'].map((f) => `**/${f}`))
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 const die = (code, msg) => { process.stderr.write(`${msg}\n`); process.exit(code) }
 const run = (cmd, args, opts = {}) => {
@@ -59,25 +63,24 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   // An empty, prose or wrong-commit answer is no review.
   const usable = (v) => v && v.head === head && Array.isArray(v.findings) ? v : null
   const parse = (text, pick = (v) => v) => { try { return usable(pick(JSON.parse(text))) } catch { return null } }
-  let r = null, reviewer = 'codex', limited = false
-  for (let i = 1; i <= 2 && !r && !limited; i++) {
-    fs.rmSync(at('answer.json'), { force: true })
-    const c = spawnSync('codex', ['exec', '--sandbox', 'read-only', '-m', MODEL, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', at('answer.json'), '--', prompt],
-      { stdio: ['ignore', 'ignore', fs.openSync(at(`codex${i}.log`), 'w')], timeout: 3 * 3600000 })
-    r = c.status === 0 ? parse(read(at('answer.json'))) : null
-    limited = !r && /usage limit|rate.?limit|too many requests|\b429\b/i.test(read(at(`codex${i}.log`)))
-  }
-  // Read-only tools in the same detached copy; it sees nothing of the other reviewer's work.
-  for (let i = 1; i <= 2 && !r && limited; i++) {
+  let reviewer = 'codex'
+  const c = spawnSync('codex', ['exec', '--sandbox', 'read-only', '-m', MODEL, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', at('answer.json'), '--', prompt],
+    { stdio: ['ignore', 'ignore', fs.openSync(at('codex.log'), 'w')], timeout: 3 * 3600000 })
+  let r = c.status === 0 ? parse(read(at('answer.json'))) : null
+  const limited = !r && /usage limit|rate.?limit|too many requests|\b429\b/i.test(read(at('codex.log')))
+  if (limited) {
+    // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
+    // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
     reviewer = 'claude'
     const c = spawnSync('claude', ['-p', '--model', FALLBACK, '--effort', 'high', '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
-      '--allowedTools', 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(git status:*)', '--disallowedTools', 'Edit,Write,NotebookEdit', '--', prompt],
-    { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', fs.openSync(at(`claude${i}.log`), 'w')], timeout: 3 * 3600000 })
+      '--restricted', '--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob,Bash',
+      '--allowedTools', 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(git status:*)', '--', prompt],
+    { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', fs.openSync(at('claude.log'), 'w')], timeout: 3 * 3600000 })
     r = c.status === 0 ? parse(c.stdout, (v) => v.structured_output) : null
   }
   spawnSync('git', ['worktree', 'remove', '--force', tree])
-  if (!r) die(3, `no usable review after two tries${limited ? ' (Codex was over its usage limit; Claude also failed)' : ''}: ${dir}`)
-  console.log(JSON.stringify({ head, base, since, reviewer, risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
+  if (!r) die(3, `no usable review${limited ? ' (Codex was over its usage limit; Claude also failed)' : ''}: ${dir}`)
+  console.log(JSON.stringify({ head, base, since, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
@@ -104,16 +107,25 @@ if (code !== 0) { fs.writeFileSync(at('seen'), 'yes'); die(code, `${read(at('out
 const out = read(at('out')).trim()
 if (o['--pr']) {
   const v = JSON.parse(out)
-  const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid']))
+  const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
+  // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
+  const fork = (r) => spawnSync('git', ['merge-base', r, head], { encoding: 'utf8' }).stdout.trim()
+  if (!fork(pr.baseRefOid) || fork(pr.baseRefOid) !== fork(base)) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  const body = (pr.body || '').replace(/\r/g, '').split('\n')
+  const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e).join('\n') : ''
+  // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
+  const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0)
+  if (used >= 2 || (o.last && (used !== 1 || old.includes(` reviewed ${head}`)))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after the first review')
+  const n = git('diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
+  const small = n <= SMALL_LINES && !v.risky
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and only a P0 or P1 keeps the head unclean.
   const blocks = o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
-  const said = `${NAMES[v.reviewer]} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
-  const section = [START, '### Review', '', said, ...lines, `Clean head: ${blocks || since ? 'none yet' : head}`, END].join('\n')
-  const body = (pr.body || '').replace(/\r/g, '')
-  const s = body.split('\n').indexOf(START), e = body.split('\n').indexOf(END)
-  const next = s >= 0 && e > s ? [...body.split('\n').slice(0, s), section, ...body.split('\n').slice(e + 1)].join('\n') : `${body}\n\n${section}\n`
+  const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
+  const size = small ? `Rounds used: ${used + 1} of 3.` : `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): it needs converge-pr.`
+  const section = [START, '### Review', '', said, ...lines, size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
+  const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
   fs.writeFileSync(at('body.md'), next)
   run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
 }

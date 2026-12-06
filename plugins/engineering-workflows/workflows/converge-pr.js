@@ -24,8 +24,6 @@ const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The same script a small change's session runs; it ships in the marketplace checkout, beside this plugin.
 const REVIEWER = '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
-// The script names the reviewer that ran: Claude takes over only while Codex is over its usage limit.
-const WHO = { codex: 'Codex', claude: 'Claude Opus (Codex over its limit)' }
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
@@ -54,13 +52,22 @@ const all = async (...fns) => {
   return rs.map((r) => r.v)
 }
 
-// Explore skips the CLAUDE.md and skill listing a shell step never reads: about 18k fewer input tokens a turn.
 async function sh(label, cmd, phase) {
   return must(await agent(`You run one step of a scripted workflow. Do exactly this and nothing else; never fix or interpret anything.
 Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
-Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase, agentType: 'Explore' }), label)
+Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
+}
+// A shell step's output is cut to its tail, so a step prints the first 20 entries of a list and the rest are read 20 at a time.
+async function readAll(label, file, list, firstLines, n, fields, phase) {
+  const xs = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+  for (let i = 20; i < n; i += 20) {
+    const b = await sh(`${label} ${i / 20 + 1}`, `jq -c '${list}[${i}:${i + 20}][] | ${fields}' ${q(file)}`, phase)
+    xs.push(...b.output.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)))
+  }
+  if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
+  return xs
 }
 const MOVED = String.raw`function used(U, s, n,   k) { for (k = 0; k < n; k++) if (U[s + k]) return 1; return 0 }
 function mark(U, s, n,   k) { for (k = 0; k < n; k++) U[s + k] = 1 }
@@ -177,17 +184,30 @@ if (prior > 0) return usedUp(prior) // the earlier run's section stays as writte
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}. Return head: the full SHA of HEAD once your commits are pushed, or of the unchanged HEAD.${NOTES}`
 
-  // One shell step per Codex review; a 240 s wait leaves the gate room under the 600 s Bash timeout. Round 1 first runs the gate on the PR's own head; later heads come from fixers, which
-  // run it themselves. A finding's full text stays in the step's file; the step prints a short form.
-  const codex = async (label, { since, gate, count } = {}) => {
-    const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
-    const r = await sh(label, `set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"${gate ? ` && ok="$g/converge-gate-$(git rev-parse HEAD).ok" && { [ -f "$ok" ] || { ( ${GATE}
-) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; }` : ''}${count ? ` && ${countCmd(BASE)}` : ''} && node ${REVIEWER} ${BASE} --wait 240${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, reviewer, risky, risk, out: $f, findings: [.findings[] | {severity, file, line, title: .title[:200]}]}' ${f}`, 'Review')
+  // The gate runs once per commit (a pass leaves a marker for that SHA), first in every Codex step and in a gate step for
+  // a head no Codex step reviews next. It needs a clean checkout, so it tests the commit it names.
+  const gated = async (label, tail, phase = 'Review') => {
+    const r = await sh(label, `set -o pipefail; t0="$(date +%s)" && cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && h="$(git rev-parse HEAD)" && { test -z "$(git status --porcelain)" || { echo 'uncommitted changes'; exit 1; }; } && ok="$g/converge-gate-$h.ok" && { [ -f "$ok" ] || { ( ${GATE}
+) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; } && echo "GATED=$h" && ${tail}`, phase)
     if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode})${/GATE FAILED/.test(r.output) ? ': gate failed' : ''}\n${r.output.slice(-1500)}`)
-    const line = r.output.split('\n').reverse().find((l) => l.startsWith('{"head"'))
-    const v = line && JSON.parse(line)
-    if (!v || !/^[0-9a-f]{40}$/.test(v.head) || !Array.isArray(v.findings)) throw new Error(`${label} printed no review\n${r.output.slice(-800)}`)
-    return { ...v, count: count ? counted(r.output, label) : null }
+    return r.output
+  }
+  const gate = async (label, { count, phase } = {}) => {
+    const out = await gated(label, count ? countCmd(BASE) : 'true', phase)
+    const h = out.match(/^GATED=([0-9a-f]{40})\s*$/m)?.[1]
+    if (h !== gatedHead) throw new Error(`${label} ran on ${h}, not the fixer's head ${gatedHead}`)
+    return count ? counted(out, label) : null
+  }
+  // The review waits what is left of 540 s after the gate, under the 600 s Bash timeout; exit 75 reruns the step, and the gate's marker skips it.
+  // A finding's full text stays in the step's file; the step prints a short form of the first 20.
+  const codex = async (label, { since, count } = {}) => {
+    const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
+    const out = await gated(label, `${count ? `${countCmd(BASE)} && ` : ''}w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE} --wait $w${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, reviewer, risky, risk: .risk[:200], out: $f, n: (.findings | length)}, (.findings[:20][] | {severity, file, line, title: .title[:120]})' ${f}`)
+    const lines = out.split('\n'), i = lines.findIndex((l) => l.startsWith('{"head"'))
+    const v = i >= 0 && JSON.parse(lines[i])
+    if (!v || !/^[0-9a-f]{40}$/.test(v.head) || !(v.n >= 0)) throw new Error(`${label} printed no review\n${out.slice(-800)}`)
+    const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(i + 1), v.n, '{severity, file, line, title: .title[:120]}', 'Review')
+    return { ...v, findings, count: count ? counted(out, label) : null }
   }
   const sizeCheck = async () => must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}
@@ -206,13 +226,13 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   let cx, dp = [], est = null, at = first, small = false, reviewFrom = 0
   const before = first.lines
   if (before <= SMALL_LINES) {
-    cx = await codex('codex r1', { gate: true })
+    cx = await codex('codex r1')
     small = !cx.risky
     history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, Codex review only, one round` : `Not small: ${said(first)}, ${cx.risk}`)
     if (!small) [est, dp] = await all(async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   } else {
     history.push(`Not small: ${said(first)}, over ${SMALL_LINES}`)
-    ;[cx, est, dp] = await all(() => codex('codex r1', { gate: true }), async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
+    ;[cx, est, dp] = await all(() => codex('codex r1'), async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   }
   gatedHead = cx.head
 
@@ -354,29 +374,29 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const open = found.filter((f) => f.mustFix || f.severity !== 'P3')
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
-    history.push(`Round ${r} at ${head.slice(0, 12)}: ${WHO[cx.reviewer] || cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
+    history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) break
 
     const fx = await fixer(`fixer r${r}`, `Review round ${r} left these findings:`, open, 'Review')
     if (fx.handBack) return result(fx)
     const by = fx.by
-    gatedHead = fx.head // the fixer ran the gate on it
+    gatedHead = fx.head // a gate step, or the next round's Codex step, gates it
     const reopened = triage(open, by)
+    carried = [...open, ...reopened] // what a failed check below hands back
     // A small change keeps its one round only while the fixed head still qualifies, and only when a claimed fix gives
     // the closure check a reason to read the new commit; otherwise round 2 reviews the fixes.
-    let last = r === MAX_ROUNDS - 1
+    let last = r === MAX_ROUNDS - 1, still = null
     if (small && r === 1) {
       const unread = gatedHead !== head && !open.some((f) => by.get(f.id).action === 'fixed')
-      const still = unread ? null : gatedHead === head ? first : counted((await sh('count after r1', `set -o pipefail; cd ${WTQ} && ${countCmd(BASE)}`, 'Review')).output, 'count after r1')
       if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
-      else if (still.lines > SMALL_LINES) {
+      else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
         small = false
         history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the Opus review`)
       } else last = true
     }
-    carried = [...open, ...reopened] // what a failed check below hands back
     if (last) {
+      if (gatedHead !== head && !still) await gate(`gate r${r}`)
       // The closure check verifies the last fixes and judges every other open finding at the gated commit; round 3, or uncounted for a small change.
       carried = await verify(r, open, by, reopened)
       const counted3 = r === MAX_ROUNDS - 1
@@ -437,13 +457,8 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
   if (w.exitCode !== 0 || !m) throw new Error(`bot read failed\n${w.output.slice(-800)}`)
   if (m[1] !== gatedHead) return result({ handBack: `the PR head is ${m[1]}, not the reviewed ${gatedHead}` })
   const silent = JSON.parse(m[2])
-  // The step prints the first 20 threads; a shell step's output is cut to its tail, so any more are read in batches.
-  const file = m[3].trim(), threads = w.output.split('\n').filter((l) => l.startsWith('{"id"')).map((l) => JSON.parse(l))
-  for (let i = 20; i < Number(m[4]); i += 20) {
-    const b = await sh(`read bot threads ${i / 20 + 1}`, `jq -c '.[${i}:${i + 20}][] | {id, thread, severity, file, line, title: .title[:80]}' ${q(file)}`, 'Bots')
-    threads.push(...b.output.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)))
-  }
-  if (threads.length !== Number(m[4]) || threads.some((t, i) => t.id !== `B${i + 1}`)) throw new Error(`bot threads: read ${threads.map((t) => t.id).join(' ')} of ${m[4]}`)
+  const file = m[3].trim(), threads = await readAll('read bot threads', file, '.', w.output.split('\n').filter((l) => l.startsWith('{"id"')), Number(m[4]), '{id, thread, severity, file, line, title: .title[:80]}', 'Bots')
+  if (threads.some((t, i) => t.id !== `B${i + 1}`)) throw new Error(`bot threads: read ${threads.map((t) => t.id).join(' ')} of ${m[4]}`)
   const botHead = gatedHead, open = threads.map((f) => ({ ...f, before: botHead, scenario: `the bot's comment is entry ${f.id} in ${file}` }))
   // A nit is only listed, as in the review rounds.
   const nits = open.filter((f) => f.severity === 'P3'), work = open.filter((f) => f.severity !== 'P3')
@@ -460,6 +475,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
     sha = gatedHead = fx.head
     const reopened = triage(work, by)
     carried = [...work, ...reopened] // what a failed check below hands back
+    if (sha !== botHead) await gate('gate bots', { phase: 'Bots' })
     left = [...(await verify('bots', work, by, [], 'Bots')), ...reopened]
   }
   // Only claimed fixes are closure-checked, so a commit with none was never reviewed; hand back before settling any thread on it.
@@ -472,7 +488,8 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
   carried = left
   if (left.length) return result({ handBack: 'findings still open after the bot fixes' })
   reviewedHead = sha // bot fixes are closure-checked like round 3; the record names the head that is ready
-  bots.push(...silent)
+  // The bot read came before the bot fix, so it says nothing about the fixed head.
+  bots.push(...(sha === botHead ? silent : [`Not read on ${sha}: the bot fix came after the bot read`]))
   return result({ ready: true })
 } catch (e) {
   // A failure still reports the rounds it used, so the next run cannot reset the cap.

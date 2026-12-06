@@ -30,7 +30,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 ## Scale
 
 A small change (the agents block defines it; the PR body says so) keeps the done lines inline, skips the design note and the
-size check, and gets the session's one Codex review; `converge-pr` on one runs only that review (four agents when clean). A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
+size check, and gets the session's one Codex review. A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
 
 ## Cut
 
