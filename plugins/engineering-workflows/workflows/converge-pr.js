@@ -83,7 +83,8 @@ function mark(U, s, n,   k) { for (k = 0; k < n; k++) U[s + k] = 1 }
 h && /^(new|deleted) file mode / { w = 1; next }
 /^@@/ { g++; h = 0; next }
 h { next }
-/^\\/ { if (s == "-") D[d] = D[d] "\n\\"; else A[a] = A[a] "\n\\"; next }
+/^ / { g++; s = ""; next } # a context row (diff.interHunkContext) splits runs like a hunk boundary
+/^\\/ { if (s == "-") D[d] = D[d] "\n\\"; else if (s == "+") A[a] = A[a] "\n\\"; next }
 /^-/ { s = "-"; D[++d] = substr($0, 2); DG[d] = g; if (w) { if (!(g in DS)) DS[g] = d; DN[g]++ } next }
 /^\+/ { s = "+"; A[++a] = substr($0, 2); AG[a] = g; if (w) { if (!(g in AS)) AS[g] = a; AN[g]++ } next }
 END {
@@ -96,8 +97,14 @@ END {
     if (AG[j] != AG[j + K - 1] || used(AU, j, K)) continue
     t = A[j]; for (k = 1; k < K; k++) t = t SUBSEP A[j + k]
     while (W[t] && used(DU, W[t], K)) W[t] = NX[W[t]] # a used start never frees up
-    if (!(i = W[t])) continue
-    for (L = K; j + L <= a && AG[j + L] == AG[j] && DG[i + L] == DG[i] && !AU[j + L] && !DU[i + L] && A[j + L] == D[i + L]; L++);
+    L = 0 # the candidate that runs longest, so runs sharing a prefix pair with their own continuation
+    for (e = W[t]; e; e = NX[e]) {
+      if (used(DU, e, K)) continue
+      for (r = K; j + r <= a && AG[j + r] == AG[j] && DG[e + r] == DG[e] && !AU[j + r] && !DU[e + r] && A[j + r] == D[e + r]; r++);
+      if (r > L) { L = r; i = e }
+      if (!(j + L <= a && AG[j + L] == AG[j] && !AU[j + L])) break
+    }
+    if (!L) continue
     mark(DU, i, L); mark(AU, j, L); m += L; j += L - 1
   }
   print a - m, d - m, m + 0

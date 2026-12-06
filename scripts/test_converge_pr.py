@@ -535,6 +535,37 @@ class ConvergeBotsTest(unittest.TestCase):
         out = self.run_workflow([[]], base="base3", skipSizeCheck=False, size=SIZE)
         self.assertIn("Not small: 16 non-test lines (9 added, 7 deleted, 8 moved; 2 files)", out["result"]["review"])
 
+    def test_moved_runs_pair_with_their_longest_match_and_stop_at_context(self) -> None:
+        self.size_repo()
+        setup = "".join(f"\tsetup{i}()\n" for i in range(8))
+        handler = lambda name: setup + "".join(f"\t{name}{i}()\n" for i in range(4))
+        (self.wt / "s1.go").write_text("keep1()\n" + handler("a"))
+        (self.wt / "s2.go").write_text("keep2()\n" + handler("b"))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "handlers")
+        self.git("branch", "base4")
+        (self.wt / "s1.go").write_text("keep1()\n")
+        (self.wt / "s2.go").write_text("keep2()\n")
+        (self.wt / "d1.go").write_text(handler("b"))
+        (self.wt / "d2.go").write_text(handler("a"))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "move")
+        out = self.run_workflow([[]], base="base4", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 0 non-test lines (0 added, 0 deleted, 24 moved; 4 files)", out["result"]["review"])
+        # An unchanged row between two short guards keeps them apart even when git joins the hunks.
+        g1, g2 = "\tif a {\n\t\treturn 1\n\t}\n\tdone()\n", "\tif b {\n\t\treturn 2\n\t}\n\tdone()\n"
+        (self.wt / "f.go").write_text(f"func f() {{\n{g1}\tcallF()\n{g2}}}\n")
+        (self.wt / "g.go").write_text("func g() {\n\tcallG()\n}\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "guards")
+        self.git("branch", "base5")
+        (self.wt / "f.go").write_text("func f() {\n\tcallF()\n}\n")
+        (self.wt / "g.go").write_text(f"func g() {{\n{g1}\tcallG()\n{g2}}}\n")
+        self.git("commit", "-q", "-am", "swap")
+        self.git("config", "diff.interHunkContext", "1")
+        out = self.run_workflow([[]], base="base5", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 16 non-test lines (8 added, 8 deleted, 0 moved; 2 files)", out["result"]["review"])
+
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
         size = {**SIZE, "elsewhere": True, "where": "the API", "elsewhereLines": 1}
