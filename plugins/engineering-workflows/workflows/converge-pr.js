@@ -129,8 +129,7 @@ if (USED > 0) return usedUp(USED)
 // base repository (not origin, which may be a fork) advertises for exactly that branch now, passed as a SHA so no local branch or
 // tag of the same name can shadow it. Only a branch that repository lacks falls back to a local revision, resolved to a SHA before
 // anything can move it (fetches leave FETCH_HEAD alone); a failed lookup hands back. Only when git's own credentials fail does gh's
-// login get one try, alone and scoped to that repository, so no other helper stores its token. The step runs in the user's
-// shell, where a short name may be an alias: the helper is declared with `function` and called through $n.
+// login get one try, alone and scoped to that repository, so no other helper stores its token.
 // The bot phase needs jq; a missing one must fail before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count.
