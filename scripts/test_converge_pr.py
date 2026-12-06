@@ -505,29 +505,98 @@ class ConvergeBotsTest(unittest.TestCase):
         self.git("commit", "-q", "-am", "eol")
         out = self.run_workflow([[]], base="base", skipSizeCheck=False, size=SIZE)
         self.assertIn("Not small: 3 non-test lines (2 added, 1 deleted, 50 moved; 3 files)", out["result"]["review"])
-        # Moves pair one to one by exact text: 27 copies of A and one B becoming one A and 27 Bs is 52 edits,
-        # and an exact rename of a short file is a move.
+        # Moves pair whole blocks: 27 copies of A and one B becoming one A and 27 Bs in another file is 56 edits,
+        # and an exact rename of a short file is a move. A large rename counts in linear time.
         A, B = "aaaaaaaaaaaaaaaaaaaaaaaaaa line A\n", "bbbbbbbbbbbbbbbbbbbbbbbbbb line B\n"
         (self.wt / "x.go").write_text(A * 27 + B)
         (self.wt / "p.go").write_text("package p\n")
+        (self.wt / "big.go").write_text("".join(f"src {i}\n" for i in range(300000)))
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "dup")
         self.git("branch", "base2")
         self.git("rm", "-q", "x.go")
         (self.wt / "y.go").write_text(A + B * 27)
         self.git("mv", "p.go", "q.go")
+        self.git("mv", "big.go", "big2.go")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "swap")
         out = self.run_workflow([[]], base="base2", skipSizeCheck=False, size=SIZE)
-        self.assertIn("Not small: 52 non-test lines (26 added, 26 deleted, 3 moved; 3 files)", out["result"]["review"])
+        self.assertIn("Not small: 56 non-test lines (28 added, 28 deleted, 300001 moved; 4 files)", out["result"]["review"])
+
+    def test_shared_boilerplate_is_not_a_move(self) -> None:
+        # A guard shared by a deleted function and an unrelated new one is an edit; a moved run of 8 lines is a move.
+        self.size_repo()
+        guard = "\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn v, nil\n"
+        moved = "".join(f"\tstep{i}()\n" for i in range(8))
+        (self.wt / "f.go").write_text(f"func f() {{\n\tv, err := f1()\n{guard}}}\nfunc m() {{\n{moved}}}\n")
+        (self.wt / "g.go").write_text("package g\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "guards")
+        self.git("branch", "base3")
+        (self.wt / "f.go").write_text("func m() {\n}\n")
+        (self.wt / "g.go").write_text(f"package g\nfunc g() {{\n\tv, err := g1()\n{guard}}}\nfunc n() {{\n{moved}}}\n")
+        self.git("commit", "-q", "-am", "swap")
+        out = self.run_workflow([[]], base="base3", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 16 non-test lines (9 added, 7 deleted, 8 moved; 2 files)", out["result"]["review"])
+
+    def test_moved_runs_pair_with_their_longest_match_and_stop_at_context(self) -> None:
+        self.size_repo()
+        setup = "".join(f"\tsetup{i}()\n" for i in range(8))
+        handler = lambda name: setup + "".join(f"\t{name}{i}()\n" for i in range(4))
+        (self.wt / "s1.go").write_text("keep1()\n" + handler("a"))
+        (self.wt / "s2.go").write_text("keep2()\n" + handler("b"))
+        # An intact 8-line block does not take the prefix of a longer intact block that starts with the same lines.
+        short = "".join(f"\tx{i}()\n" for i in range(8))
+        long_ = short + "".join(f"\ty{i}()\n" for i in range(7))
+        (self.wt / "s3.go").write_text("keep3()\n" + long_)
+        (self.wt / "s4.go").write_text("keep4()\n" + short)
+        # Nor does it take the suffix of a run that is itself moved later.
+        p = "".join(f"\tp{i}()\n" for i in range(8))
+        z = "".join(f"\tz{i}()\n" for i in range(7))
+        (self.wt / "s5.go").write_text("keep5()\n" + p + "\tq()\n")
+        (self.wt / "s6.go").write_text("keep6()\n" + z + p)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "handlers")
+        self.git("branch", "base4")
+        (self.wt / "s1.go").write_text("keep1()\n")
+        (self.wt / "s2.go").write_text("keep2()\n")
+        (self.wt / "d1.go").write_text(handler("b"))
+        (self.wt / "d2.go").write_text(handler("a"))
+        (self.wt / "s3.go").write_text("keep3()\n")
+        (self.wt / "s4.go").write_text("keep4()\n")
+        (self.wt / "d3.go").write_text(short)
+        (self.wt / "d4.go").write_text(long_)
+        (self.wt / "s5.go").write_text("keep5()\n")
+        (self.wt / "s6.go").write_text("keep6()\n")
+        (self.wt / "d5.go").write_text(p)
+        (self.wt / "d6.go").write_text(z + p)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "move")
+        out = self.run_workflow([[]], base="base4", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 1 non-test lines (0 added, 1 deleted, 70 moved; 12 files)", out["result"]["review"])
+        # An unchanged blank row between two short guards keeps them apart, whatever the user's diff settings.
+        g1, g2 = "\tif a {\n\t\treturn 1\n\t}\n\tdone()\n", "\tif b {\n\t\treturn 2\n\t}\n\tdone()\n"
+        (self.wt / "f.go").write_text(f"func f() {{\n{g1}\n{g2}}}\n")
+        (self.wt / "g.go").write_text("func g() {\n\n}\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "guards")
+        self.git("branch", "base5")
+        (self.wt / "f.go").write_text("func f() {\n\n}\n")
+        (self.wt / "g.go").write_text(f"func g() {{\n{g1}\n{g2}}}\n")
+        self.git("commit", "-q", "-am", "swap")
+        self.git("config", "diff.interHunkContext", "1")
+        self.git("config", "diff.suppressBlankEmpty", "true")
+        out = self.run_workflow([[]], base="base5", skipSizeCheck=False, size=SIZE)
+        self.assertIn("Not small: 16 non-test lines (8 added, 8 deleted, 0 moved; 2 files)", out["result"]["review"])
 
     def test_elsewhere_hands_back_only_when_much_smaller(self) -> None:
         base = self.size_repo()
         size = {**SIZE, "elsewhere": True, "where": "the API", "elsewhereLines": 1}
         out = self.run_workflow([[]], base=base, skipSizeCheck=False, size=size)
         self.assertTrue(out["result"]["ready"], out["result"])
-        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0})
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, size={**size, "elsewhereLines": 0}, budget={"files": 1, "concepts": 0})
         self.assertIn("belongs elsewhere", out["result"]["handBack"])
+        self.assertIn("Budget: 1 files, 0 new concepts planned; 1 lines, 2 files at review; size check's estimate 100 lines.", out["result"]["review"])
 
     def test_budget_is_optional_and_never_stops_the_run(self) -> None:
         base = self.size_repo(extra=50)
@@ -565,6 +634,13 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertIn('"severity": "P2"', judged)
             self.assertIn(f"inline the helper [rewrite refused: {why}]", judged)
             self.assertIn('"title": "Needless complexity: drop x"', judged)
+
+    def test_a_failed_gate_after_the_rewrite_keeps_its_disposition(self) -> None:
+        out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},
+                                fail_gates=["gate after size rewrite"],
+                                fixers={"size rewrite": {"commit": True, "outcome": "blocked", "reason": "half done"}})
+        self.assertIn("gate after size rewrite failed", out["result"]["handBack"])
+        self.assertIn("Size rewrite: blocked: half done.", out["result"]["review"])
 
     def test_smaller_cuts_reach_round_one_as_p2_findings(self) -> None:
         size = {**SIZE, "smallestLines": 40, "cuts": [{"file": "a.go", "title": "drop x", "scenario": "done line 1 holds"}]}

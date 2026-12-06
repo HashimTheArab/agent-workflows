@@ -76,7 +76,7 @@ public-contract change; the PR body says so) keeps the done lines inline, skips 
 ## Size check (before bug review)
 
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
-  `simplify-diff` method and estimates the smallest correct version in the same units as the budget, anywhere in the
+  `simplify-diff` method and estimates the smallest correct version in non-test lines, files and new concepts, anywhere in the
   workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
 - At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, a fresh builder
   rewrites once. A refused rewrite goes to the round-1 judge with the proposal; smaller cuts go there as P2 "needless
@@ -112,7 +112,7 @@ even when the owner raises it mid-review, unless the owner explicitly re-scopes 
 
 ## Finish and release
 
-- End at a ready PR, at an open PR handed back with why it is not ready, or, for an agent that cannot run it, at an open PR with the line asking the owner to say `review`. Its body holds the done lines, budget against actual size, checks that were weakened or
+- End at a ready PR, at an open PR handed back with why it is not ready, or, for an agent that cannot run it, at an open PR with the line asking the owner to say `review`. Its body holds the done lines, any budget beside the actual size, checks that were weakened or
   skipped, and open findings. Merge and force-push only on the owner's word.
 - The body also states the strongest check the change reached: on a device, by test, by type-check or build only, or
   blocked. Anything short of a device check on something players see means a device check is owed.
