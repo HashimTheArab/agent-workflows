@@ -87,23 +87,22 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
 const key = `${head} ${base} ${since} ${MODEL}`
-const alive = (f = 'pid') => { try { return process.kill(Number(read(at(f)) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
-// One caller at a time decides whether to start the worker, so two never share its checkout and files. The lock is
-// linked into place whole, so it always names its owner; a dead owner's lock is taken over.
-const claim = () => { const t = at(`lock.${process.pid}`); fs.writeFileSync(t, String(process.pid)); try { fs.linkSync(t, at('lock')); return true } catch (e) { if (e.code !== 'EEXIST') throw e; return false } finally { fs.rmSync(t, { force: true }) } }
+const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
+// One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
+// this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
 fs.mkdirSync(dir, { recursive: true })
-while (!claim()) if (alive('lock')) sleep(50); else fs.rmSync(at('lock'), { force: true })
+const lock = fs.openSync(at('lock'), 'a')
+if (spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] }).status !== 0) die(2, `could not lock ${at('lock')}`)
 const same = read(at('key')) === key
-const busy = !same && read(at('pid')) && !read(at('exit')) && alive()
-if (!busy && (!same || read(at('seen')) || (!read(at('exit')) && !alive()))) {
+if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
+if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   for (const f of ['exit', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
   const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
-fs.rmSync(at('lock'), { force: true })
-if (busy) die(2, `another review is running in ${dir}`)
+fs.closeSync(lock)
 for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exit')); sleep(2000)) {
   if (!alive()) sleep(1000) // the exit file lands just after the process ends
   if (!alive() && !read(at('exit'))) fs.writeFileSync(at('exit'), '70')

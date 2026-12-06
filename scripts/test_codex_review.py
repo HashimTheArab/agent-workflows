@@ -144,6 +144,32 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(len({o for _, o, _ in outs}), 1)
 
+    def test_callers_after_a_crashed_one_still_share_one_review(self) -> None:
+        # A takes over a lock left by a dead caller only after B already has; A must not start a second worker.
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        d = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "codex-review" / f"{self.git('rev-parse', 'HEAD')[:12]}-{self.base[:12]}"
+        d.mkdir(parents=True)
+        (d / "lock").write_text(str(dead.pid))
+        hook = self.tmp / "hook.js"
+        hook.write_text("""const fs = require('fs'), e = process.env, k = process.kill, w = fs.writeFileSync, f = (n) => e.FAKE + '/' + n
+const until = (n, ms) => { for (const t = Date.now() + ms; !fs.existsSync(f(n)) && Date.now() < t;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20) }
+process.kill = function (pid, sig) {
+  if (sig === 0 && pid === Number(e.DEAD)) { if (e.ROLE === 'a') { w(f('a-saw'), ''); until('b-in', 5000) } else until('a-saw', 5000) }
+  return k.apply(this, arguments)
+}
+fs.writeFileSync = function (p, ...a) {
+  if (String(p).endsWith('/key')) { if (e.ROLE === 'b') { w(f('b-in'), ''); until('a-in', 1000) } else w(f('a-in'), '') }
+  return w.call(this, p, ...a)
+}
+""")
+        (self.fake / "sleep").write_text("1")
+        ps = [subprocess.Popen(["node", str(SCRIPT), self.base], cwd=self.wt, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               env={**self.env, "NODE_OPTIONS": f"--require {hook}", "DEAD": str(dead.pid), "ROLE": role}) for role in "ab"]
+        outs = [(p.wait(), p.stdout.read(), p.stderr.read()) for p in ps]
+        self.assertEqual([c for c, _, _ in outs], [0, 0], outs)
+        self.assertEqual(len(self.calls()), 1)
+
     def test_the_worker_reviews_the_head_its_caller_checked(self) -> None:
         # A commit pushed as the worker starts must not become the reviewed head.
         real = shutil.which("git")
