@@ -96,13 +96,13 @@ END {
     if (AG[j] != AG[j + K - 1] || used(AU, j, K)) continue
     t = A[j]; for (k = 1; k < K; k++) t = t SUBSEP A[j + k]
     while (W[t] && used(DU, W[t], K)) W[t] = NX[W[t]] # a used start never frees up
-    # The longest of at most 16 candidates, and of equally long ones the one whose own run ends there too, so runs sharing
-    # a prefix pair with their own continuation and an intact shorter block does not take a longer one's prefix.
+    # The longest of at most 16 candidates, and of equally long ones a whole deleted run, so runs sharing a prefix pair
+    # with their own continuation and an intact shorter block takes neither a longer one's prefix nor its suffix.
     L = X = z = 0
     for (e = W[t]; e && ++z <= 16; e = NX[e]) {
       if (used(DU, e, K)) continue
       for (r = K; j + r <= a && AG[j + r] == AG[j] && DG[e + r] == DG[e] && !AU[j + r] && !DU[e + r] && A[j + r] == D[e + r]; r++);
-      x = 2 * r + !(DG[e + r] == DG[e] && !DU[e + r])
+      x = 2 * r + !(DG[e - 1] == DG[e] && !DU[e - 1] || DG[e + r] == DG[e] && !DU[e + r])
       if (x > X) { X = x; L = r; i = e }
       if (X % 2 && !(j + L <= a && AG[j + L] == AG[j] && !AU[j + L])) break
     }

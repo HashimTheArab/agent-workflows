@@ -550,6 +550,11 @@ class ConvergeBotsTest(unittest.TestCase):
         long_ = short + "".join(f"\ty{i}()\n" for i in range(7))
         (self.wt / "s3.go").write_text("keep3()\n" + long_)
         (self.wt / "s4.go").write_text("keep4()\n" + short)
+        # Nor does it take the suffix of a run that is itself moved later.
+        p = "".join(f"\tp{i}()\n" for i in range(8))
+        z = "".join(f"\tz{i}()\n" for i in range(7))
+        (self.wt / "s5.go").write_text("keep5()\n" + p + "\tq()\n")
+        (self.wt / "s6.go").write_text("keep6()\n" + z + p)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "handlers")
         self.git("branch", "base4")
@@ -561,10 +566,14 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.wt / "s4.go").write_text("keep4()\n")
         (self.wt / "d3.go").write_text(short)
         (self.wt / "d4.go").write_text(long_)
+        (self.wt / "s5.go").write_text("keep5()\n")
+        (self.wt / "s6.go").write_text("keep6()\n")
+        (self.wt / "d5.go").write_text(p)
+        (self.wt / "d6.go").write_text(z + p)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "move")
         out = self.run_workflow([[]], base="base4", skipSizeCheck=False, size=SIZE)
-        self.assertIn("Not small: 0 non-test lines (0 added, 0 deleted, 47 moved; 8 files)", out["result"]["review"])
+        self.assertIn("Not small: 1 non-test lines (0 added, 1 deleted, 70 moved; 12 files)", out["result"]["review"])
         # An unchanged blank row between two short guards keeps them apart, whatever the user's diff settings.
         g1, g2 = "\tif a {\n\t\treturn 1\n\t}\n\tdone()\n", "\tif b {\n\t\treturn 2\n\t}\n\tdone()\n"
         (self.wt / "f.go").write_text(f"func f() {{\n{g1}\n{g2}}}\n")
