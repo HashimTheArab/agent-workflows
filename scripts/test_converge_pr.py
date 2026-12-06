@@ -76,6 +76,7 @@ run(S.args, agent, parallel, () => {}, () => {})
 GH = """#!/bin/sh
 case "$1 $2" in
   "pr view") case "$*" in
+    *url*) cat "$FAKE/url" 2>/dev/null || echo https://github.com/o/r/pull/1 ;;
     *body*) n=$(( $(cat "$FAKE/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/views"
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
@@ -120,7 +121,8 @@ class ConvergeBotsTest(unittest.TestCase):
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
         for cmd in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"],
-                    ["remote", "add", "origin", str(self.wt)]):
+                    ["remote", "add", "origin", str(self.wt)],
+                    ["config", f"url.{self.wt}.insteadOf", "https://github.com/o/r"]):  # the PR's base repository
             subprocess.run(["git", "-C", str(self.wt), *cmd], check=True, env=env)
 
     def polls(self) -> int:
@@ -572,6 +574,7 @@ class ConvergeBotsTest(unittest.TestCase):
         up = self.tmp / "up"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
         subprocess.run(["git", "-C", str(self.wt), "remote", "set-url", "origin", str(up)], check=True)
+        subprocess.run(["git", "-C", str(self.wt), "config", "--rename-section", f"url.{self.wt}", f"url.{up}"], check=True)
         git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
         sha = git("rev-parse", "base")
         git("branch", "-f", "base", "HEAD~2")  # weeks behind origin
@@ -596,7 +599,7 @@ exec {shutil.which("git")} "$@"
         subprocess.run(["git", "-C", str(up), "tag", "refs/heads/tagged", sha], check=True)  # a tag, not a branch
         for base in ("gone", "tagged", "main:refs/heads/topic"):
             out = self.run_workflow([[]], base=base, body="Intro\n", path=path)
-            self.assertIn(f"base {base} is not a branch on origin", out["result"]["handBack"])
+            self.assertIn(f"base {base} is not a branch on https://github.com/o/r", out["result"]["handBack"])
             self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
         self.assertEqual(git("branch", "--list", "topic"), "")
         git("tag", "v1", sha)
@@ -605,6 +608,27 @@ exec {shutil.which("git")} "$@"
         out = self.run_workflow([[]], base="v1", body="Intro\n", path=path)
         self.assertIn("failed: fetch base failed", out["result"]["handBack"])
         self.assertFalse(any(c.startswith(("count lines", "codex review", "write PR body")) for c in out["calls"]))
+
+    def test_fork_pr_base_comes_from_the_repo_it_targets(self) -> None:
+        self.size_repo()
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
+        fork, parent = self.tmp / "fork", self.tmp / "parent"
+        for repo in (fork, parent):
+            subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(repo)], check=True)
+        subprocess.run(["git", "-C", str(fork), "branch", "-f", "base", "base~1"], check=True)  # the fork's stale copy
+        git("remote", "set-url", "origin", str(fork))
+        git("config", f"url.{parent}.insteadOf", "https://github.com/up/r")
+        (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
+        out = self.run_workflow([[]], base="base", risk={"risky": False, "reason": "none"}, skipSizeCheck=False, size=SIZE)
+        self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
+
+    def test_fetch_head_base_is_the_callers(self) -> None:
+        self.size_repo()
+        git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
+        git("fetch", "-q", str(self.wt), "base")
+        out = self.run_workflow([[]], base="FETCH_HEAD", risk={"risky": False, "reason": "none"}, skipSizeCheck=False)
+        self.assertIn(f"--base {git('rev-parse', 'base')} ", out["prompts"]["codex review r1"])
+        self.assertIn("Small change: 1 non-test lines", out["result"]["review"])
 
     def test_small_change_fixer_commit_with_no_fix_gets_round_two(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
