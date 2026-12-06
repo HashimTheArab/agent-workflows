@@ -44,10 +44,11 @@ const opus = (prompt, label, schema, phase) => agent(prompt, { label, model: 'op
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
-// Runs thunks together and rethrows the first failure, which parallel() would turn into null.
+// Runs thunks together and rethrows the first failure, which parallel() would turn into null. The message is taken
+// inside the thunk: an Error that crosses parallel() can come back as a plain object.
 const all = async (...fns) => {
-  const rs = await parallel(fns.map((f) => () => f().then((v) => ({ v }), (e) => ({ e }))))
-  for (const r of rs) if (!r || r.e) throw r ? r.e : new Error('a parallel step returned nothing')
+  const rs = await parallel(fns.map((f) => () => f().then((v) => ({ v }), (e) => ({ m: String(e?.message || (typeof e === 'object' ? JSON.stringify(e) : e)) }))))
+  for (const r of rs) if (!r || 'm' in r) throw new Error(r ? r.m : 'a parallel step returned nothing')
   return rs.map((r) => r.v)
 }
 
@@ -174,12 +175,12 @@ if (prior > 0) return usedUp(prior) // the earlier run's section stays as writte
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}. Return head: the full SHA of HEAD once your commits are pushed, or of the unchanged HEAD.${NOTES}`
 
-  // One shell step per Codex review. Round 1 first runs the gate on the PR's own head; later heads come from fixers, which
+  // One shell step per Codex review; a 240 s wait leaves the gate room under the 600 s Bash timeout. Round 1 first runs the gate on the PR's own head; later heads come from fixers, which
   // run it themselves. A finding's full text stays in the step's file; the step prints a short form.
   const codex = async (label, { since, gate, count } = {}) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
     const r = await sh(label, `set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"${gate ? ` && ok="$g/converge-gate-$(git rev-parse HEAD).ok" && { [ -f "$ok" ] || { ( ${GATE}
-) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; }` : ''}${count ? ` && ${countCmd(BASE)}` : ''} && node ${REVIEWER} ${BASE}${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, risky, risk, out: $f, findings: [.findings[] | {severity, file, line, title: .title[:200]}]}' ${f}`, 'Review')
+) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; }` : ''}${count ? ` && ${countCmd(BASE)}` : ''} && node ${REVIEWER} ${BASE} --wait 240${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '{head, risky, risk, out: $f, findings: [.findings[] | {severity, file, line, title: .title[:200]}]}' ${f}`, 'Review')
     if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode})${/GATE FAILED/.test(r.output) ? ': gate failed' : ''}\n${r.output.slice(-1500)}`)
     const line = r.output.split('\n').reverse().find((l) => l.startsWith('{"head"'))
     const v = line && JSON.parse(line)

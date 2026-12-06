@@ -850,7 +850,7 @@ exec {shutil.which("git")} "$@"
         r = out["result"]
         self.assertIn("codex r2", out["calls"])
         self.assertNotIn("deep review r2", out["calls"])
-        self.assertEqual(self.reviews()[-1].split()[1:], ["--since", "a" * 40])
+        self.assertEqual(self.reviews()[-1].split()[1:], ["--wait", "240", "--since", "a" * 40])
         self.assertIn("Round 2 at 111111111111", r["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.\nClean head: " + "1" * 40, r["review"])
 
