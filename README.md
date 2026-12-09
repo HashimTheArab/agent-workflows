@@ -8,7 +8,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 - `delivery-loop`: cut a change to done lines and an optional size budget, build the smallest version, run a blind size
   check, then at most three review rounds. Loads on ordinary coding tasks.
 - `simplify-diff`: find the smallest correct version of an overgrown diff; the method behind the size check.
-- `best-practice-research`: answer version-sensitive or external-standard questions from primary sources.
+- `best-practice-research`: answer version-sensitive questions from primary sources, or run a panel of different models
+  on how leading companies handle a design question and settle on one recommendation.
 - `design-product-identity`: design and ship a product logo or app-icon family.
 - `service-dashboard-design`: lay out and check an operational dashboard for a live service, with sourced rules.
 - `macos-resource-triage`: find what is making a Mac hot or slow.
