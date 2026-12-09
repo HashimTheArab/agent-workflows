@@ -24,7 +24,8 @@ since docs for one option are not a comparison. Skip both when no outside source
 
 ### 1. Frame it once
 
-Write one brief that every panelist reads. Save it in a scratch folder with the files it points to.
+Write one brief that every panelist reads. Save it in a scratch folder with the files it points to, or, where the
+session cannot write files, put it in full in each panelist's prompt.
 
 - **The user and the job**: who uses the result, the job it must do for them, the moment they meet it, and our
   scale. Judge every option by that job, not by completeness.
@@ -40,7 +41,7 @@ Write one brief that every panelist reads. Save it in a scratch folder with the 
 - **The answer**: numbered questions, a worked example built on the real data (a mockup, config, copy or query ready
   to use), rejected alternatives in a line each, and a word cap. Every claim about another company carries a URL and
   the quoted passage, read on the live page this session; a claim from memory is marked as such. The answer is
-  saved to a named file and returned.
+  returned, and saved to a named file where the session can write.
 - **Read-only**: no edits, posts or messages to anyone.
 
 ### 2. Run the panel
@@ -48,6 +49,8 @@ Write one brief that every panelist reads. Save it in a scratch folder with the 
 - Use three panelists, or two for a narrow question, each from a different model family (Anthropic, Google, OpenAI)
   where the host offers them. With one family, give each a different lens instead: peers at our scale, the standards,
   failure cases. Use the host's subagent or delegation tool, and follow the repo's rules on which models may run.
+  With no subagents, write each lens's answer yourself in turn, finishing one before starting the next, and say the
+  panel was one model.
 - Give each the same brief and let each research from scratch. None sees another's answer or your own leaning: an
   agent handed a hypothesis tends to return it confirmed.
 - If panelists cannot browse, fetch the key pages into the brief folder first and say so in the brief.
