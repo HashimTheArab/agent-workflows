@@ -34,13 +34,15 @@ const shell = (cmd) => {
     { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
-async function agent(prompt, { label, agentType }) {
+async function agent(prompt, { label, agentType, schema }) {
   calls.push(label)
   if (agentType) agentTypes[label] = agentType
   prompts[label] = prompt
   if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
+  if (label === 'bot fixer' && !schema.properties.dispositions.items.required.includes('correctness')) throw new Error('bot schema permits missing correctness')
+  const rewritten = calls.includes('size rewrite') && /^((codex|deep review) r1)/.test(label)
   // Shell steps run for real; a Codex review answers through the fake reviewer script with this round's findings.
   if (/^(fetch base|read bots|read bot threads|reply to bot threads|write PR body|gate |codex r|read codex r)/.test(label)) {
     if (label === 'read bots') {
@@ -50,7 +52,7 @@ async function agent(prompt, { label, agentType }) {
     }
     const c = label.match(/^codex r(\d)/)
     if (c) {
-      const findings = ((S.codex || {})[c[1]] || []).map((f) => ({ correctness: false, ...f })), risk = S.risk || { risky: true, reason: 'changes state' }
+      const findings = ((S.codex || {})[rewritten ? 'rewrite' : c[1]] || []).map((f) => ({ correctness: false, ...f })), risk = S.risk || { risky: true, reason: 'changes state' }
       fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
         : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
     }
@@ -62,7 +64,7 @@ async function agent(prompt, { label, agentType }) {
     return r
   }
   if (label === 'size check') return S.size
-  if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
+  if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[rewritten ? 'rewrite' : label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
   if (fx) {
     if (fx.commit) setHead(String(++commits).repeat(40))
     if (fx.grow) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow} >> a.go && git -c user.name=t -c user.email=t@t commit -qam grow`) // real non-test lines
@@ -707,6 +709,19 @@ class ConvergeBotsTest(unittest.TestCase):
             self.assertIn('"severity": "P2"', judged)
             self.assertIn(f"inline the helper [rewrite refused: {why}]", judged)
             self.assertIn('"title": "Needless complexity: drop x"', judged)
+
+    def test_rewrite_keeps_both_reviewers_correctness_findings(self) -> None:
+        risk = {"severity": "P3", "correctness": True, "file": "a.go", "title": "overlap", "scenario": "s"}
+        out = self.run_workflow([[]], base=self.size_repo(extra=47), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},
+                                codex={"1": [risk]}, deep={"1": [{**risk, "title": "retained result"}]},
+                                fixers={"size rewrite": {"commit": True, "dispositions": [disp("size", "fixed")]},
+                                        "fixer r1": {"dispositions": [disp("C1a.1", "rejected"), disp("D1a.1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        for id_ in ("C1a.1", "D1a.1"):
+            self.assertIn(f"arbiter {id_}", out["calls"])
+            self.assertIn('"before":"' + "a" * 40 + '"', out["prompts"][f"arbiter {id_}"])
+        self.assertIn("converge-codex-r1.json", out["prompts"]["arbiter C1a.1"])
+        self.assertIn("retained result", out["prompts"]["arbiter D1a.1"])
 
     def test_a_failed_review_after_the_rewrite_keeps_its_disposition(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},

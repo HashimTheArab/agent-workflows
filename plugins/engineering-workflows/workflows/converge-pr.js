@@ -34,7 +34,7 @@ const SH = obj({ exitCode: num, output: str })
 const SIZE = obj({ smallestLines: num, design: str, elsewhere: bool, where: str, elsewhereLines: num, cuts: arr(obj({ file: str, title: str, scenario: str })) })
 const FIXED = obj({
   outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str, head: str,
-  dispositions: arr(obj({ id: str, correctness: bool, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'action', 'reason'])),
+  dispositions: arr(obj({ id: str, correctness: bool, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'correctness', 'action', 'reason'])),
 }, ['outcome', 'reason', 'head', 'dispositions'])
 const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejection-valid'] }, reason: str })
 const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) })
@@ -238,6 +238,14 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   // ---- Round 1's reviews. Codex judges the risk: a change of at most 50 non-test lines it calls low-risk gets only Codex.
   // A bigger one starts the size check and both reviews together; a size rewrite reviews its new head again.
   let cx, dp = [], est = null, at = first, small = false, reviewFrom = 0
+  function reports(r) {
+    if ([...cx.findings, ...dp].some((f) => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification: update the review script')
+    const head = cx.head
+    return [
+      ...cx.findings.map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head, scenario: `The full finding is .findings[${i}] in ${cx.out}` })),
+      ...dp.map((f, i) => ({ ...f, id: `D${r}.${i + 1}`, before: head })),
+    ]
+  }
   const before = first.lines
   if (before <= SMALL_LINES) {
     cx = await codex('codex r1')
@@ -255,6 +263,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   const B = A.budget, planned = [[B?.lines, 'lines'], [B?.files, 'files'], [B?.concepts, 'new concepts']].filter(([v]) => v != null).map(([v, u]) => `${v} ${u}`).join(', ')
   const budget = () => planned && history.push(`Budget: ${planned} planned; ${at.lines} lines, ${at.files} files at review${est ? `; size check's estimate ${est.smallestLines} lines` : ''}`)
   if (est) {
+    const proposals = []
     history.push(`Size check: ${before} lines, smallest ${est.smallestLines}${est.elsewhere ? `; elsewhere about ${est.elsewhereLines}: ${est.where}` : ''}`)
     // A much smaller home in another component is a placement decision for whoever owns the PR, not a rewrite here.
     if (est.elsewhere && est.elsewhereLines <= (before * 2) / 3) {
@@ -269,12 +278,16 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       const rw = must(await opus(`${rules}
 A blind size check puts a correct version at about ${est.smallestLines} non-test lines against ${before} now. Rewrite the change once to that design, keeping every done line:\n${DONE}\nDesign:\n${est.design}
 The size reviewer saw only these done lines. Read the PR body (\`cd ${WTQ} && gh pr view ${PR}\`) and also keep everything its done lines or any list of required items name.
-Keep the tests that check what you keep; delete code and tests for behavior nothing above needs. Return one disposition with id "size": fixed, or rejected with evidence naming the done line or required item the design drops.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
+Keep the tests that check what you keep; delete code and tests for behavior nothing above needs. Return one disposition with id "size" and correctness false for this size proposal: fixed, or rejected with evidence naming the done line or required item the design drops.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
       const why = rw.outcome === 'done' ? rw.dispositions.map((d) => `${d.action}: ${d.reason}`).join('; ') || 'no disposition' : `blocked: ${rw.reason}`
       history.push(`Size rewrite: ${why}`) // recorded before the reviews of the new head, which may fail
       // The rewriter's head is a claim; the Codex step's is what HEAD is.
       const h0 = cx.head
-      if (rw.head !== h0) [cx, dp] = await all(() => codex('codex r1 after rewrite', { count: true }), () => deepReview(1, BASE))
+      if (rw.head !== h0) {
+        // A clean review of the rewrite cannot establish what happened to an earlier finding.
+        carried = reports('1a').filter(mandatory)
+        ;[cx, dp] = await all(() => codex('codex r1 after rewrite', { count: true }), () => deepReview(1, BASE))
+      }
       const changed = cx.head !== h0
       if (changed) {
         gatedHead = cx.head
@@ -283,9 +296,9 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
       }
       const took = changed && rw.outcome === 'done' && rw.dispositions.length === 1 && rw.dispositions[0].id === 'size' && rw.dispositions[0].action === 'fixed'
       // Anything short of one confirmed rewrite is judged in round 1: the proposal and each separate cut, like any finding.
-      if (!took) carried = [cut({ file: 'whole diff', title: `about ${est.smallestLines} lines against ${before}`, scenario: `${est.design} [rewrite refused: ${why}]` }), ...est.cuts.map(cut)]
-    } else if (before > 0 && est.smallestLines < before) carried = est.cuts.map(cut)
-    carried = carried.map((f, i) => ({ ...f, id: `S${i + 1}` }))
+      if (!took) proposals.push(cut({ file: 'whole diff', title: `about ${est.smallestLines} lines against ${before}`, scenario: `${est.design} [rewrite refused: ${why}]` }), ...est.cuts.map(cut))
+    } else if (before > 0 && est.smallestLines < before) proposals.push(...est.cuts.map(cut))
+    carried.push(...proposals.map((f, i) => ({ ...f, id: `S${i + 1}` })))
   } else if (!small) history.push('Size check: skipped')
   budget()
   for (const [, severity, title] of risks) {
@@ -307,7 +320,7 @@ Check the code and every use the public contract allows. A single consumer canno
     const fx = must(await opus(`${rules}
 ${intro}
 ${JSON.stringify(open, null, 1)}
-Verify each claim against the code and every caller the public contract allows. Set correctness true if you find an overlooked behavior risk. For correctness findings, fix or revert with evidence, reject with proof, or return blocked. Never defer them.
+Verify each claim against the code and every caller the public contract allows. Set correctness on every disposition, true for a behavior risk even if the reviewer missed it, false otherwise. For correctness findings, fix or revert with evidence, reject with proof, or return blocked. Never defer them.
 For each id pick one action:
 - fixed: real; fix it in scope with a test that fails on the old code (revert the fix, see the test fail, restore it); a "Needless complexity" fix keeps behavior, so name the existing tests that cover what it keeps instead. A P2 fix may only change, narrow or delete code.
 - follow-up: a cosmetic bot nit or a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for correctness or P0/P1.
@@ -317,6 +330,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
     if (fx.outcome !== 'done') return { handBack: `${label} blocked: ${fx.reason}` }
     if (!/^[0-9a-f]{40}$/.test(fx.head)) return { handBack: `${label} returned no head SHA` }
     const by = new Map(fx.dispositions.map((d) => [d.id, d]))
+    if (fx.dispositions.some((d) => typeof d.correctness !== 'boolean')) return { handBack: `${label} omitted correctness` }
     const missed = open.filter((f) => !by.has(f.id))
     return missed.length ? { handBack: `${label} skipped ${missed.map((f) => f.id).join(', ')}` } : { by, head: fx.head }
   }
@@ -384,15 +398,10 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
 
   for (;;) {
     const r = roundsUsed + 1, head = cx.head
-    const found = [
-      ...carried.map((f) => ({ before: head, ...f })),
-      ...cx.findings.map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head, scenario: `The full finding is .findings[${i}] in ${cx.out}` })),
-      ...dp.map((f, i) => ({ ...f, id: `D${r}.${i + 1}`, before: head })),
-    ]
+    const found = [...carried.map((f) => ({ before: head, ...f })), ...reports(r)]
     // The round counts once both reviews of this head are in.
     roundsUsed = r
     reviewedHead = head
-    if ([...cx.findings, ...dp].some((f) => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification: update the review script')
     const open = found.filter((f) => mandatory(f) || f.severity !== 'P3')
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
@@ -488,10 +497,9 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
   if (serious.length) return result({ handBack: `unresolved P0/P1 bot thread(s), which may predate the last fixes: ${serious.map((f) => f.id).join(', ')}` })
   let by = new Map(), left = [], sha = botHead
   if (open.length) {
-    const fx = await fixer('bot fixer', 'Read every bot thread, including nits. Set correctness on every disposition. Use true for a new or newly reachable behavior risk even if rejected, false otherwise. List cosmetic nits as follow-up. Hand back real P0/P1 bugs.', open, 'Bots')
+    const fx = await fixer('bot fixer', 'Read every bot thread, including nits. Classify rejected claims too. List cosmetic nits as follow-up. Hand back real P0/P1 bugs.', open, 'Bots')
     if (fx.handBack) return result(fx)
     by = fx.by
-    if (open.some((f) => typeof by.get(f.id).correctness !== 'boolean')) return result({ handBack: 'missing bot correctness classification' })
     sha = gatedHead = fx.head
     const reopened = triage(open, by)
     carried = [...open, ...reopened]
