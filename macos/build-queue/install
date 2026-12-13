@@ -13,6 +13,16 @@ done
 # Login shells can reset PATH after .zshenv.
 install -m 644 activate "$dir/../activate"
 line='[[ ! -f "$HOME/.local/share/agent-build/activate" ]] || source "$HOME/.local/share/agent-build/activate"'
+# Bash only reads the first available login file.
+if [[ ! -e $HOME/.bash_profile ]]; then
+  cat > "$HOME/.bash_profile" <<'EOF'
+if [[ -r ~/.bash_login ]]; then
+  source ~/.bash_login
+elif [[ -r ~/.profile ]]; then
+  source ~/.profile
+fi
+EOF
+fi
 for file in .zshenv .zlogin .bash_profile .bashrc; do
   target=$HOME/$file
   if [[ ! -e $target ]] || ! grep -Fqx "$line" "$target"; then

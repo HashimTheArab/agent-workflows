@@ -13,6 +13,36 @@ else
   ) || { print -u2 "build-queue: cannot find $tool outside $shim"; exit 127; }
 fi
 
+# Options and assignments alone still select the default goal.
+make_build() {
+  setopt localoptions extendedglob
+  local goal_seen=0 parse_flags=1
+  while (( $# )); do
+    if (( parse_flags )); then
+      case $1 in
+        --) parse_flags=0; shift; continue ;;
+        --version|--help|-v|-h) return 1 ;;
+        # Short flags can be grouped before an option taking a value, e.g. -sC.
+        -[bBdeikLmnpqrRsStw]#[CEfINoW]|--directory|--eval|--file|--makefile|--include-dir|\
+        --NeXT-option|--old-file|--assume-old|--what-if|--new-file|--assume-new)
+          shift; (( $# )) && shift; continue ;;
+        -[bBdeikLmnpqrRsStw]#[jl]|--jobs|--load-average|--max-load)
+          shift
+          [[ ${1-} == <-> || ${1-} == <->.<-> ]] && shift
+          continue ;;
+        -*) shift; continue ;;
+      esac
+    fi
+    case $1 in
+      *=*) ;;
+      all|build|check|test|bench|lint|android|ios|ci-*|e2e|ui-pack|check-ui-pack) return 0 ;;
+      *) goal_seen=1 ;;
+    esac
+    shift
+  done
+  (( ! goal_seen ))
+}
+
 case "$tool" in
   go)
     subcommand=${1-}
@@ -31,15 +61,18 @@ case "$tool" in
     [[ ${1-} == run ]] || exec "$real" "$@"
     export GOMAXPROCS=${GOMAXPROCS:-4} ;;
   make|gmake)
-    if (( $# )) && [[ " $* " != *' '(all|build|check|test|bench|lint|android|ios|ci-*|e2e|ui-pack|check-ui-pack|-j*)' '* ]]; then
-      exec "$real" "$@"
-    fi ;;
+    make_build "$@" || exec "$real" "$@" ;;
   xcodebuild)
     case " $* " in
       *' -version '*|*' -list '*|*' -show'*|*' test-without-building '*AgentDevice*|*AgentDevice*' test-without-building '*) exec "$real" "$@" ;;
     esac
     [[ " $* " == *' -jobs '* ]] || set -- -jobs 4 "$@" ;;
   gradle|ninja)
+    if [[ $tool == gradle ]]; then
+      for arg in "$@"; do
+        [[ $arg == --continuous || $arg == -t ]] && exec "$real" "$@"
+      done
+    fi
     case ${1-} in
       --version|-v|--status|--stop|--help) exec "$real" "$@" ;;
     esac

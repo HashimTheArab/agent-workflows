@@ -1,5 +1,16 @@
 # Only non-interactive shells use the queue.
-[[ $- != *i* ]] || return 0
+if [[ $- == *i* ]]; then
+  # A non-interactive parent may have exported the shim more than once.
+  _queue_entry=":$HOME/.local/share/agent-build/bin:"
+  _queue_path=":$PATH:"
+  while [[ $_queue_path == *"$_queue_entry"* ]]; do
+    _queue_path=${_queue_path/"$_queue_entry"/:}
+  done
+  _queue_path=${_queue_path#:}
+  export PATH=${_queue_path%:}
+  unset _queue_entry _queue_path
+  return 0
+fi
 if [[ $PATH != "$HOME/.local/share/agent-build/bin:"* ]]; then
   export PATH="$HOME/.local/share/agent-build/bin:$PATH"
 fi
