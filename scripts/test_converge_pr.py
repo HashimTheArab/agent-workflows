@@ -512,6 +512,19 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("[correctness] A second record overwrites the first", out["result"]["review"])
         self.assertEqual(len(out["result"]["followUps"]), 10)
 
+    def test_standalone_risk_survives_a_cache_miss(self) -> None:
+        body = ("<!-- converge-pr:review:start -->\n### Review\n"
+                "- [P3] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
+                "<!-- converge-pr:review:end -->\n")
+        failed = self.run_workflow([[]], body=body, codex_fail=["codex r1"])
+        self.assertFalse(failed["result"]["ready"])
+        self.assertEqual((self.fake / "body.md").read_text(), body)
+        out = self.run_workflow([[]], body=body, risk={"risky": False, "reason": "none"},
+                                fixers={"fixer r1": {"outcome": "blocked"}})
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("Shared records overlap", out["prompts"]["fixer r1"])
+        self.assertIn("Shared records overlap", out["result"]["review"])
+
     def test_the_fixer_can_identify_a_missed_correctness_risk(self) -> None:
         out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "loss", "scenario": "s"}]},
                                 fixers={"fixer r1": {"dispositions": [disp("D1.1", "rejected", correctness=True)]}})

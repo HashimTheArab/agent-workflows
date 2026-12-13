@@ -300,6 +300,9 @@ exec {real} "$@"
         self.assertNotIn("Rounds used:", body)
         self.assertIn("Clean head: none yet", body)
 
+        self.assertEqual(self.review("--pr", "1").returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), body)
+
     def test_correctness_still_blocks_on_the_last_small_review(self) -> None:
         self.answer([P2])
         self.review("--pr", "1")

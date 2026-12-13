@@ -156,6 +156,8 @@ async function writeBody(text, head) {
 }
 const result = async (extra) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
+  // A failed first review must leave the standalone evidence available for the next run.
+  if (!roundsUsed && risks.length) return { ...r, bodyWritten: false }
   r.review = section(r)
   let w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
@@ -178,12 +180,14 @@ if (USED > 0) return usedUp(USED)
 // The bot phase needs jq; a missing one must fail before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
-const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; set -o pipefail; cd ${WTQ} && find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'converge-gate-*.ok' -delete && function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi && echo "BASE=$x" && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; set -o pipefail; cd ${WTQ} && find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'converge-gate-*.ok' -delete && function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi && echo "BASE=$x" && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1 } $0 == "${END}" { inside = 0 } inside && index($0, "] [correctness] ") { print "PRIOR=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const BASE = fetched.output.match(/^BASE=([0-9a-f]{40})\s*$/m)?.[1]
 const first = fetched.exitCode === 0 && BASE && /^COUNT=/m.test(fetched.output) ? counted(fetched.output, 'fetch base') : null
 if (!first) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 if (prior > 0) return usedUp(prior) // the earlier run's section stays as written
+// The standalone review may have run on another checkout or against an older base.
+const risks = [...fetched.output.matchAll(/^PRIOR=- \[(P[0-3])\] \[correctness\] (.+)$/gm)]
 
 try {
   const rules = `You work in the worktree ${WT} (PR ${PR}). Follow ${RULES} and the delivery-loop skill (engineering-workflows). Never force-push, merge or push to the default branch. Commit and push normally. Before returning, run the gate and make it pass: ${GATE}. Return head: the full SHA of HEAD once your commits are pushed, or of the unchanged HEAD.${NOTES}`
@@ -237,7 +241,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   const before = first.lines
   if (before <= SMALL_LINES) {
     cx = await codex('codex r1')
-    small = !cx.risky
+    small = !cx.risky && !risks.length
     history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, Codex review only, one round` : `Not small: ${said(first)}, ${cx.risk}`)
     if (!small) [est, dp] = await all(async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   } else {
@@ -284,6 +288,11 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
     carried = carried.map((f, i) => ({ ...f, id: `S${i + 1}` }))
   } else if (!small) history.push('Size check: skipped')
   budget()
+  for (const [, severity, title] of risks) {
+    if (!cx.findings.some((f) => f.correctness && title === `${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`)) {
+      carried.push({ id: `R${carried.length + 1}`, severity, correctness: true, file: 'prior review', title, scenario: 'Verify this earlier report against the current diff.' })
+    }
+  }
 
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
   phase('Review')
@@ -350,7 +359,7 @@ Each claim's "before" is the commit the finding was raised on; its change is \`g
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
 For each id decide from the code at ${gatedHead} whether the finding is resolved. A "Needless complexity" finding keeps behavior: for it, "fixed" means that complexity is gone, nothing its scenario says to keep was dropped, and its named tests pass at ${gatedHead}; no old-code failure is expected. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For any other "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they introduce a P0/P1 or any new correctness risk for a permitted caller, regardless of priority. Give a short public reason naming the caller and effect, without logs or private details.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
-For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
+For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If the finding records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),
     ])
     const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
