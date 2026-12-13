@@ -4,7 +4,7 @@ cd "${0:a:h}"
 dir=$HOME/.local/share/agent-build/bin
 mkdir -p "$dir" "$HOME/.local/state"
 install -m 755 queue "$dir/../queue"
-for tool in go make gmake ninja xcodebuild gradle npm npx pnpm yarn bun bunx tsc vue-tsc playwright vitest; do
+for tool in go golangci-lint make gmake ninja xcodebuild gradle npm npx pnpm yarn bun bunx tsc vue-tsc playwright vitest; do
   if whence -p "$tool" >/dev/null; then
     ln -sfn ../queue "$dir/$tool"
   fi

@@ -20,10 +20,18 @@ case "$tool" in
     [[ $subcommand == -C=* ]] && subcommand=${2-}
     case $subcommand in
       build|test|install|vet|generate) ;;
+      run|tool)
+        case " $* " in
+          *golangci-lint*' run '*|*' staticcheck '*|*/staticcheck@*) export GOMAXPROCS=${GOMAXPROCS:-4} ;;
+          *) exec "$real" "$@" ;;
+        esac ;;
       *) exec "$real" "$@" ;;
     esac ;;
+  golangci-lint)
+    [[ ${1-} == run ]] || exec "$real" "$@"
+    export GOMAXPROCS=${GOMAXPROCS:-4} ;;
   make|gmake)
-    if (( $# )) && [[ " $* " != *' '(all|build|check|test|bench|android|ios|ci-*|e2e|ui-pack|check-ui-pack|-j*)' '* ]]; then
+    if (( $# )) && [[ " $* " != *' '(all|build|check|test|bench|lint|android|ios|ci-*|e2e|ui-pack|check-ui-pack|-j*)' '* ]]; then
       exec "$real" "$@"
     fi ;;
   xcodebuild)
@@ -47,7 +55,7 @@ case "$tool" in
       'tsc '*|'vue-tsc '*|'vitest run '|'playwright test ') ;;
       *)
         case " $* " in
-          *' '(build|test|typecheck|type-check|check:types|e2e|build:*|test:*|tsc|vue-tsc)' '*) ;;
+          *' '(build|test|lint|typecheck|type-check|check:types|e2e|build:*|test:*|tsc|vue-tsc)' '*) ;;
           *) exec "$real" "$@" ;;
         esac ;;
     esac ;;

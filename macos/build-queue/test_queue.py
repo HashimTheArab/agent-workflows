@@ -20,7 +20,7 @@ class BuildQueue(unittest.TestCase):
 if [ "$1" = check ]; then exec go test; fi
 if [ "$2" = fail ]; then exit 23; fi
 /usr/bin/lockf -ks -t 0 "$HOME/.local/state/agent-build.lock" /usr/bin/true
-echo "$? $*"
+echo "$? $*${GOMAXPROCS:+ CPUs=$GOMAXPROCS}"
 """)
             path.chmod(0o755)
         self.run_cmd(Path(__file__).resolve().with_name("install"))
@@ -34,6 +34,9 @@ echo "$? $*"
             ("go test", "75 test"), ("go -C . build", "75 -C . build"),
             ("make check", "75 test"), ("npm run check:types", "75 run check:types"),
             ("xcodebuild build", "75 -jobs 4 build"), ("./gradlew assemble", "75 assemble"),
+            ("go run example/cmd/golangci-lint@v2 run ./...",
+             "75 run example/cmd/golangci-lint@v2 run ./... CPUs=4"),
+            ("go run ./cmd/server", "0 run ./cmd/server"),
             ("go version", "0 version"), ("npm run dev", "0 run dev"),
             ("npm test --watch", "0 test --watch"),
         ]:
