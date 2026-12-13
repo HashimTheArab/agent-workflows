@@ -50,9 +50,9 @@ async function agent(prompt, { label, agentType }) {
     }
     const c = label.match(/^codex r(\d)/)
     if (c) {
-      const findings = (S.codex || {})[c[1]] || [], risk = S.risk || { risky: true, reason: 'changes state' }
+      const findings = ((S.codex || {})[c[1]] || []).map((f) => ({ correctness: false, ...f })), risk = S.risk || { risky: true, reason: 'changes state' }
       fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
-        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
+        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
     }
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
     // The commit the fake PR is at, or the one a scenario says the gate saw before HEAD moved.
@@ -62,7 +62,7 @@ async function agent(prompt, { label, agentType }) {
     return r
   }
   if (label === 'size check') return S.size
-  if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
+  if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
   if (fx) {
     if (fx.commit) setHead(String(++commits).repeat(40))
     if (fx.grow) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow} >> a.go && git -c user.name=t -c user.email=t@t commit -qam grow`) // real non-test lines
@@ -155,7 +155,7 @@ def auth_server(test: unittest.TestCase, repo: Path | None = None, moved: str = 
 
 
 def disp(id_: str, action: str, **extra) -> dict:
-    return {"id": id_, "action": action, "reason": f"{action} {id_}", **extra}
+    return {"id": id_, "action": action, "reason": f"{action} {id_}", "correctness": False, **extra}
 
 
 @unittest.skipUnless(shutil.which("node") and shutil.which("jq") and shutil.which("git"), "needs node, jq and git")
@@ -234,6 +234,14 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertIn("D1.1", [f["id"] for f in r["open"]])
         self.assertFalse(any(f.startswith("D1.1") for f in r["fixed"]))
 
+    def test_reverting_a_low_priority_correctness_fix_reopens_it(self) -> None:
+        out = self.run_workflow([[thread(1, "**Undo**")]],
+                                deep={"1": [{"severity": "P3", "correctness": True, "file": "a.go", "title": "loss", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
+                                        "bot fixer": {"commit": True, "dispositions": [disp("B1", "reverted", causedBy="D1.1")]}})
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual([f["id"] for f in out["result"]["open"]], ["D1.1"])
+
     def test_p1_bot_thread_is_not_parked_as_follow_up(self) -> None:
         out = self.run_workflow([[thread(1, "_Major_ **Race**")]], replyBots=True,
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
@@ -250,9 +258,15 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(out["result"]["ready"])
         self.assertEqual(len(self.mutations()), 1)
 
-    def test_nit_threads_are_listed_without_a_fixer(self) -> None:
-        out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True)
-        self.assertNotIn("bot fixer", out["calls"])
+    def test_bot_priority_alone_cannot_clear_a_correctness_finding(self) -> None:
+        out = self.run_workflow([[thread(1, "_🧹 Nitpick_\n\n**Lost write**")]], replyBots=True,
+                                fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up", correctness=True)]}})
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual(self.mutations(), [])
+
+    def test_cosmetic_bot_nits_are_listed_after_triage(self) -> None:
+        out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True,
+                                fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
         self.assertTrue(out["result"]["ready"])
         self.assertTrue(any("Rename x" in f for f in out["result"]["followUps"]))
 
@@ -300,7 +314,8 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def test_bot_fix_head_is_the_clean_head(self) -> None:
         out = self.run_workflow([[thread(1, "**A**"), thread(2, "_🧹 Nitpick_\n\n**Rename y**")]],
-                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t"),
+                                                                                    disp("B2", "follow-up")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
         # The record names the head the bot fix moved to, which the closure check verified.
@@ -418,6 +433,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                         "fixer r2": {"commit": True, "dispositions": [disp("D2.1", "fixed", test="t")]}})
         r = out["result"]
         self.assertIn("worktree add --detach <tmp> " + "2" * 40, out["prompts"]["closure r2"])
+        self.assertIn("any new correctness risk for a permitted caller", out["prompts"]["closure r2"])
         self.assertEqual(r["reviewedHead"], "2" * 40)
         self.assertIn("Round 3 (verify only) at 222222222222", r["review"])
         self.assertIn("the PR head is " + "f" * 40 + ", not the reviewed " + "2" * 40, r["handBack"])
@@ -485,6 +501,30 @@ class ConvergeBotsTest(unittest.TestCase):
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "rejected"), disp("B2", "rejected")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(len(self.mutations()), 2)
+
+    def test_correctness_at_p3_requires_evidence_from_both_reviewers(self) -> None:
+        nit = {"severity": "P3", "correctness": False, "file": "a.go", "title": "nit", "scenario": "s"}
+        risk = {**nit, "correctness": True, "title": "A second record overwrites the first"}
+        out = self.run_workflow([[]], codex={"1": [nit] * 10 + [risk]}, deep={"1": [risk]},
+                                fixers={"fixer r1": {"dispositions": [disp("C1.11", "rejected"), disp("D1.1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("arbiter")), ["arbiter C1.11", "arbiter D1.1"])
+        self.assertIn("[correctness] A second record overwrites the first", out["result"]["review"])
+        self.assertEqual(len(out["result"]["followUps"]), 10)
+
+    def test_the_fixer_can_identify_a_missed_correctness_risk(self) -> None:
+        out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "loss", "scenario": "s"}]},
+                                fixers={"fixer r1": {"dispositions": [disp("D1.1", "rejected", correctness=True)]}})
+        self.assertIn("arbiter D1.1", out["calls"])
+
+    def test_a_correctness_follow_up_cannot_clear_the_head(self) -> None:
+        risk = {"severity": "P3", "correctness": True, "file": "a.go", "title": "Adjacent data overwritten", "scenario": "s"}
+        out = self.run_workflow([[]], codex={"1": [risk]},
+                                fixers={"fixer r1": {"dispositions": [disp("C1.1", "follow-up")]},
+                                        "fixer r2": {"outcome": "blocked"}})
+        self.assertFalse(out["result"]["ready"], out)
+        self.assertIn("Clean head: none yet", out["result"]["review"])
+        self.assertIn("[correctness] Adjacent data overwritten", out["result"]["review"])
 
     def test_round_two_reviewer_sees_rejections(self) -> None:
         out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"},

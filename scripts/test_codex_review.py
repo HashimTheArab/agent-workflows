@@ -36,8 +36,8 @@ case "$*" in
   *"pr edit"*) cp "$5" "$FAKE/body.md" ;;
 esac
 """
-P2 = {"severity": "P2", "file": "a.go", "line": 3, "title": "bug", "scenario": "s"}
-P3 = {"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}
+P2 = {"correctness": False, "severity": "P2", "file": "a.go", "line": 3, "title": "bug", "scenario": "s"}
+P3 = {"correctness": False, "severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}
 
 
 @unittest.skipUnless(shutil.which("node") and shutil.which("jq") and shutil.which("git"), "needs node, jq and git")
@@ -288,6 +288,31 @@ exec {real} "$@"
         self.commit("outside")
         self.assertEqual(self.review("--pr", "1", cwd=self.wt / "sub").returncode, 0)
         self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+
+    def test_correctness_requires_closure_instead_of_a_fresh_small_review(self) -> None:
+        self.answer([{**P3, "correctness": True, "title": "Reusing storage overwrites retained output"}, P3])
+        result = self.review("--pr", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["counted"], 1)
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("[P3] [correctness] Reusing storage overwrites retained output", body)
+        self.assertIn("it needs converge-pr", body)
+        self.assertNotIn("Rounds used:", body)
+        self.assertIn("Clean head: none yet", body)
+
+    def test_correctness_still_blocks_on_the_last_small_review(self) -> None:
+        self.answer([P2])
+        self.review("--pr", "1")
+        (self.wt / "a.go").write_text("fixed\n")
+        self.commit("fix")
+        self.answer([{**P3, "correctness": True}])
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
+
+    def test_unclassified_finding_is_not_a_clean_review(self) -> None:
+        self.answer([{k: v for k, v in P3.items() if k != "correctness"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 3)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
 
     def test_the_re_review_of_a_p1_keeps_the_head_unclean(self) -> None:
         self.answer([P2])

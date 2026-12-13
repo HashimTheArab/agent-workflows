@@ -2,10 +2,10 @@
 // codex-review <base> [--since <sha>] [--pr <n> [--last]] [--wait <sec>]: one Codex (gpt-6.2-sol, high) review of the
 // pushed, clean HEAD of the checkout it runs in; when Codex is over its usage or rate limit, and only then, a fresh
 // Claude Opus 5.5 (high) runs the same review. Prints {head, base, since, reviewer, risky, risk, counted, findings};
-// reviewer names the one that ran, and counted leaves out P3. --since reviews only what changed after that commit.
+// reviewer names the one that ran, and counted leaves out only non-correctness P3s. --since reviews only what changed after that commit.
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
 // Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
-// P0 or P1 is left. Exit 75: still running, run the same command again; 3: no usable review; 2: refused.
+// P0, P1 or correctness finding is left. Exit 75: still running, run the same command again; 3: no usable review; 2: refused.
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
@@ -46,7 +46,7 @@ const dir = path.join(git('rev-parse', '--path-format=absolute', '--git-common-d
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
-const FINDING = { type: 'object', additionalProperties: false, required: ['severity', 'file', 'line', 'title', 'scenario'], properties: { severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: { type: 'number' }, title: str, scenario: str } }
+const FINDING = { type: 'object', additionalProperties: false, required: ['correctness', 'severity', 'file', 'line', 'title', 'scenario'], properties: { correctness: { type: 'boolean' }, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: { type: 'number' }, title: str, scenario: str } }
 const REVIEW = { type: 'object', additionalProperties: false, required: ['head', 'risky', 'risk', 'findings'], properties: { head: str, risky: { type: 'boolean' }, risk: str, findings: { type: 'array', items: FINDING } } }
 
 if (o['--now']) {
@@ -58,11 +58,13 @@ if (o['--now']) {
 ${since ? `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.` : `Read git diff ${base}...HEAD and the code around it.`}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.
 A finding needs a realistic trigger (who or what hits it) and a material effect, with evidence; trace it to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. No findings is a valid answer.
+Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
+For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
 Return head: the full HEAD SHA you reviewed. findings: severity, file relative to the repository root, line (0 if none), title, and scenario: who hits it, the trigger and the effect. risky: true if the whole change (git diff ${base}...HEAD) changes state, concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a dependency, or re-derives data another component already serves, or if you are unsure; risk: which, in a few words, or "none".`
   fs.writeFileSync(at('prompt.md'), prompt)
   fs.writeFileSync(at('schema.json'), JSON.stringify(REVIEW))
   // An empty, prose or wrong-commit answer is no review.
-  const usable = (v) => v && v.head === head && Array.isArray(v.findings) ? v : null
+  const usable = (v) => v && v.head === head && Array.isArray(v.findings) && v.findings.every((f) => typeof f?.correctness === 'boolean') ? v : null
   const parse = (text, pick = (v) => v) => { try { return usable(pick(JSON.parse(text))) } catch { return null } }
   let reviewer = 'codex'
   const c = spawnSync('codex', ['exec', '--sandbox', 'read-only', '-m', MODEL, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', at('answer.json'), '--', prompt],
@@ -81,12 +83,17 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   spawnSync('git', ['worktree', 'remove', '--force', tree])
   if (!r) die(3, `no usable review${limited ? ' (Codex was over its usage limit; Claude also failed)' : ''}: ${dir}`)
-  console.log(JSON.stringify({ head, base, since, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
+  // The standalone re-review has no closure step. Keep these findings for converge-pr on this head.
+  if (!r.risky && r.findings.some((f) => f.correctness)) {
+    r.risky = true
+    r.risk = 'correctness needs independent verification'
+  }
+  console.log(JSON.stringify({ head, base, since, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${head} ${base} ${since} ${MODEL}`
+const key = `${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${MODEL}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -128,8 +135,8 @@ if (o['--pr']) {
   if (used >= 2 || (o.last && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
   const small = n <= SMALL_LINES && !v.risky
-  const lines = v.findings.map((f) => `- [${f.severity}] ${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
-  // The re-review ends the small path: what is left is listed as remaining, and only a P0 or P1 keeps the head unclean.
+  const lines = v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
+  // The re-review ends the small path: what is left is listed as remaining, and correctness still blocks at any priority.
   const blocks = o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
   const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.

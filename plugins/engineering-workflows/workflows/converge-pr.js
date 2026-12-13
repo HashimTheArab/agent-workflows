@@ -28,18 +28,19 @@ const REVIEWER = '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/c
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
 const arr = (items) => ({ type: 'array', items })
-const FINDING = obj({ severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: num, title: str, scenario: str, causedBy: str }, ['severity', 'file', 'title', 'scenario'])
+const FINDING = obj({ correctness: bool, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: num, title: str, scenario: str, causedBy: str }, ['correctness', 'severity', 'file', 'title', 'scenario'])
 const FINDINGS = obj({ findings: arr(FINDING) })
 const SH = obj({ exitCode: num, output: str })
 const SIZE = obj({ smallestLines: num, design: str, elsewhere: bool, where: str, elsewhereLines: num, cuts: arr(obj({ file: str, title: str, scenario: str })) })
 const FIXED = obj({
   outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str, head: str,
-  dispositions: arr(obj({ id: str, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'action', 'reason'])),
+  dispositions: arr(obj({ id: str, correctness: bool, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'action', 'reason'])),
 }, ['outcome', 'reason', 'head', 'dispositions'])
 const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejection-valid'] }, reason: str })
 const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) })
 
-const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
+const mandatory = (f) => f.correctness || f.mustFix || f.severity <= 'P1'
+const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.correctness ? '[correctness] ' : ''}${f.title}`
 const opus = (prompt, label, schema, phase) => agent(prompt, { label, model: 'opus', effort: 'high', schema, phase })
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
@@ -154,7 +155,7 @@ async function writeBody(text, head) {
   } catch { return { ok: false } }
 }
 const result = async (extra) => {
-  const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, file, line, title, scenario }) => ({ id, severity, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
+  const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
   let w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
@@ -206,13 +207,14 @@ try {
   // tail kept by the step's output limit always holds.
   const codex = async (label, { since, count } = {}) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
-    const out = await gated(label, `${count ? `${countCmd(BASE)} && ` : ''}w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE} --wait $w${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | {severity, file, line, title: .title[:120]}), {head, reviewer, risky, risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`)
+    const fields = '{severity, correctness, file, line, title: .title[:120]}'
+    const out = await gated(label, `${count ? `${countCmd(BASE)} && ` : ''}w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE} --wait $w${since ? ` --since ${since}` : ''} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, reviewer, risky, risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`)
     const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))
     const v = i >= 0 && JSON.parse(lines[i])
     if (!v || !/^[0-9a-f]{40}$/.test(v.head) || !(v.n >= 0)) throw new Error(`${label} printed no review\n${out.slice(-800)}`)
     const g = out.match(/^GATED=([0-9a-f]{40})\s*$/m)?.[1]
     if (g !== v.head) throw new Error(`${label} reviewed ${v.head}, but the gate passed on ${g}`)
-    const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, '{severity, file, line, title: .title[:120]}', 'Review')
+    const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, fields, 'Review')
     return { ...v, findings, count: count ? counted(out, label) : null }
   }
   const sizeCheck = async () => must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
@@ -225,6 +227,8 @@ cuts: each smaller removal that keeps every done line, including a new concept (
   const deepReview = async (r, base, fixIds = []) => must(await opus(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
 That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixIds.join(', ') || 'none'}
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
+Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
+For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
 
   // ---- Round 1's reviews. Codex judges the risk: a change of at most 50 non-test lines it calls low-risk gets only Codex.
@@ -287,16 +291,17 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
   const arbiter = (f, reason, phase = 'Review') => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
 The implementer rejected it: ${reason}${NOTES}
-Check the code yourself. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}`, VERDICT, phase)
+Check the code and every use the public contract allows. A single consumer cannot establish an API guarantee. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}`, VERDICT, phase)
 
   // One fixer per batch; closure checks and arbiters judge what it did.
   async function fixer(label, intro, open, phase) {
     const fx = must(await opus(`${rules}
 ${intro}
 ${JSON.stringify(open, null, 1)}
-For each id, verify it against the code yourself, then pick one action:
+Verify each claim against the code and every caller the public contract allows. Set correctness true if you find an overlooked behavior risk. For correctness findings, fix or revert with evidence, reject with proof, or return blocked. Never defer them.
+For each id pick one action:
 - fixed: real; fix it in scope with a test that fails on the old code (revert the fix, see the test fail, restore it); a "Needless complexity" fix keeps behavior, so name the existing tests that cover what it keeps instead. A P2 fix may only change, narrow or delete code.
-- follow-up: a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for P0/P1.
+- follow-up: a cosmetic bot nit or a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for correctness or P0/P1.
 - reverted: the finding is caused by one of this run's earlier fixes (${fixed.map((f) => f.id).join(', ') || 'none yet'}; a reviewer may have set causedBy). Set causedBy to that fix's id and revert it instead of patching it.
 - rejected: not real; give concrete evidence.
 Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase), label)
@@ -312,37 +317,38 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
     const reopened = [], start = [...fixed] // several findings may name the same fix
     for (const f of open) {
       const d = by.get(f.id)
+      if (d.correctness) f.correctness = true
       const cause = d.causedBy || f.causedBy
       const orig = d.action === 'reverted' && start.find((x) => x.id === cause)
-      // A P0/P1 or a failed fix is fixed or handed back, never parked; a revert must name a fix this run made.
-      if ((d.action === 'follow-up' && (f.severity <= 'P1' || f.mustFix)) || (d.action === 'reverted' && !orig)) {
+      // A revert must name a fix this run made.
+      if ((d.action === 'follow-up' && mandatory(f)) || (d.action === 'reverted' && !orig)) {
         reopened.push({ ...f, mustFix: true, scenario: `${f.scenario} [fixer said ${d.action}: ${d.reason}]` })
         by.set(f.id, { ...d, action: 'parked' })
         continue
       }
       if (d.action === 'follow-up') followUps.push(`${brief(f)}: ${d.reason}`)
-      if (d.action === 'rejected' && f.severity > 'P1' && !f.mustFix) rejected.push(`${brief(f)}: ${d.reason}`)
+      if (d.action === 'rejected' && !mandatory(f)) rejected.push(`${brief(f)}: ${d.reason}`)
       if (d.action !== 'reverted') continue
       // A fix that caused a new finding is reverted; its original finding is open again.
       history.push(`${f.id} reverted ${cause}: ${d.reason}`)
       if (!fixed.includes(orig)) continue
       fixed.splice(fixed.indexOf(orig), 1)
-      if (orig.severity <= 'P1') reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
+      if (mandatory(orig)) reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
       else followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
     }
     return reopened
   }
 
-  // Verify fixes and reverts, and arbitrate disputed P0/P1s and must-fix findings; the rest carries over.
+  // Verify fixes and reverts, and arbitrate rejected mandatory findings; the rest carries over.
   // Checks the commit the last gate passed on. stale: findings with no fix claimed that round 3 still judges, since no round follows it.
   async function verify(r, open, by, stale, phase = 'Review') {
     const claims = open.filter((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))
-    const disputed = open.filter((f) => by.get(f.id).action === 'rejected' && (f.severity <= 'P1' || f.mustFix))
+    const disputed = open.filter((f) => by.get(f.id).action === 'rejected' && mandatory(f))
     const [checked, ...verdicts] = await parallel([
       () => claims.length || stale.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
 Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...${gatedHead}\`.
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
-For each id decide from the code at ${gatedHead} whether the finding is resolved. A "Needless complexity" finding keeps behavior: for it, "fixed" means that complexity is gone, nothing its scenario says to keep was dropped, and its named tests pass at ${gatedHead}; no old-code failure is expected. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For any other "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
+For each id decide from the code at ${gatedHead} whether the finding is resolved. A "Needless complexity" finding keeps behavior: for it, "fixed" means that complexity is gone, nothing its scenario says to keep was dropped, and its named tests pass at ${gatedHead}; no old-code failure is expected. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For any other "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they introduce a P0/P1 or any new correctness risk for a permitted caller, regardless of priority. Give a short public reason naming the caller and effect, without logs or private details.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
 For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),
@@ -351,7 +357,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const left = []
     for (const f of claims) {
       const c = results.get(f.id)
-      if (!c || !c.closed) left.push({ ...f, mustFix: true, scenario: `${f.scenario} [closure: ${c ? c.reason : 'not checked'}]` })
+      if (!c || !c.closed) left.push({ ...f, mustFix: true, title: `${f.title} (verification failed: ${oneLine(c?.reason || 'not checked')})` })
       else if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
     }
     for (const f of stale) {
@@ -377,7 +383,8 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     // The round counts once both reviews of this head are in.
     roundsUsed = r
     reviewedHead = head
-    const open = found.filter((f) => f.mustFix || f.severity !== 'P3')
+    if ([...cx.findings, ...dp].some((f) => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification: update the review script')
+    const open = found.filter((f) => mandatory(f) || f.severity !== 'P3')
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
     history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
@@ -466,27 +473,24 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
   const file = m[3].trim(), threads = await readAll('read bot threads', file, '.', w.output.split('\n').filter((l) => l.startsWith('{"id"')), Number(m[4]), '{id, thread, severity, file, line, title: .title[:80]}', 'Bots')
   if (threads.some((t, i) => t.id !== `B${i + 1}`)) throw new Error(`bot threads: read ${threads.map((t) => t.id).join(' ')} of ${m[4]}`)
   const botHead = gatedHead, open = threads.map((f) => ({ ...f, before: botHead, scenario: `the bot's comment is entry ${f.id} in ${file}` }))
-  // A nit is only listed, as in the review rounds.
-  const nits = open.filter((f) => f.severity === 'P3'), work = open.filter((f) => f.severity !== 'P3')
-  followUps.push(...nits.map(brief))
-  carried = work // reported as open if this step hands back
-  // No review round follows a bot fix, so a P0/P1 bot thread goes to the owner, and the fixer gets only P2s.
-  const serious = work.filter((f) => f.severity <= 'P1')
+  carried = open
+  // Bot labels alone cannot rule out a correctness problem.
+  const serious = open.filter(mandatory)
   if (serious.length) return result({ handBack: `unresolved P0/P1 bot thread(s), which may predate the last fixes: ${serious.map((f) => f.id).join(', ')}` })
   let by = new Map(), left = [], sha = botHead
-  if (work.length) {
-    const fx = await fixer('bot fixer', 'Review bots left these open threads on the PR. They are advisory input: judge each like any finding, and reject one whose code is gone or already right at HEAD, citing it.', work, 'Bots')
+  if (open.length) {
+    const fx = await fixer('bot fixer', 'Read every bot thread, including nits. Set correctness on every disposition. Use true for a new or newly reachable behavior risk even if rejected, false otherwise. List cosmetic nits as follow-up. Hand back real P0/P1 bugs.', open, 'Bots')
     if (fx.handBack) return result(fx)
     by = fx.by
+    if (open.some((f) => typeof by.get(f.id).correctness !== 'boolean')) return result({ handBack: 'missing bot correctness classification' })
     sha = gatedHead = fx.head
-    const reopened = triage(work, by)
-    carried = [...work, ...reopened] // what a failed check below hands back
+    const reopened = triage(open, by)
+    carried = [...open, ...reopened]
     if (sha !== botHead) await gate('gate bots', { phase: 'Bots' })
-    left = [...(await verify('bots', work, by, [], 'Bots')), ...reopened]
+    left = [...(await verify('bots', open, by, [], 'Bots')), ...reopened]
   }
   // Only claimed fixes are closure-checked, so a commit with none was never reviewed; hand back before settling any thread on it.
-  if (sha !== botHead && !work.some((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))) return result({ handBack: `the bot fixer moved HEAD to ${sha} without a fix to check` })
-  for (const f of nits) by.set(f.id, { action: 'listed', reason: 'a nit, listed in the PR report only' })
+  if (sha !== botHead && !open.some((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))) return result({ handBack: `the bot fixer moved HEAD to ${sha} without a fix to check` })
   const settled = open.filter((f) => !left.some((l) => l.id === f.id))
   bots.push(...settled.map((f) => `${brief(f)}: ${say(by.get(f.id), sha)}${A.replyBots === true ? '' : ' (reply not posted: replyBots is off)'}`))
   const rp = A.replyBots === true && settled.length && await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `t="$(jq -er --arg i ${f.id} '.[] | select(.id == $i) | .thread' ${q(file)})" && gh api graphql -f query=${q(BOT_M)} -f t="$t" -f b=${q(say(by.get(f.id), sha))} > /dev/null`).join(' && ')}`, 'Bots')
