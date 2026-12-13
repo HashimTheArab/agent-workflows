@@ -1,0 +1,22 @@
+# Only non-interactive shells use the queue.
+[[ $- != *i* ]] || return 0
+if [[ $PATH != "$HOME/.local/share/agent-build/bin:"* ]]; then
+  export PATH="$HOME/.local/share/agent-build/bin:$PATH"
+fi
+
+# A relative wrapper bypasses PATH.
+function ./gradlew { "$HOME/.local/share/agent-build/queue" ./gradlew "$@"; }
+
+# Claude restores a saved PATH after .zshenv. Repair it once as the payload begins.
+if [[ -n ${ZSH_VERSION-} && ${ZSH_EXECUTION_STRING-} == 'source '*'/shell-snapshots/'* ]]; then
+  if (( ! $+functions[TRAPDEBUG] )); then
+    TRAPDEBUG() {
+      if [[ $ZSH_EVAL_CONTEXT == cmdarg:eval:* ]]; then
+        unfunction TRAPDEBUG
+        if [[ $path[1] != "$HOME/.local/share/agent-build/bin" ]]; then
+          path=("$HOME/.local/share/agent-build/bin" "$path[@]")
+        fi
+      fi
+    }
+  fi
+fi

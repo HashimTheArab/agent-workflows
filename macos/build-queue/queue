@@ -1,0 +1,68 @@
+#!/bin/zsh -f
+# Keep the original PATH for subcommands, including toolchain selectors.
+tool=${0:t}
+shim=${0:a:h}
+if [[ $tool == queue && ${1-} == ./gradlew ]]; then
+  tool=gradle
+  real=$1
+  shift
+else
+  real=$(
+    path=("${(@)path:#$shim}")
+    whence -p "$tool"
+  ) || { print -u2 "build-queue: cannot find $tool outside $shim"; exit 127; }
+fi
+
+case "$tool" in
+  go)
+    subcommand=${1-}
+    [[ $subcommand == -C ]] && subcommand=${3-}
+    [[ $subcommand == -C=* ]] && subcommand=${2-}
+    case $subcommand in
+      build|test|install|vet|generate) ;;
+      *) exec "$real" "$@" ;;
+    esac ;;
+  make|gmake)
+    if (( $# )) && [[ " $* " != *' '(all|build|check|test|bench|android|ios|ci-*|e2e|ui-pack|check-ui-pack|-j*)' '* ]]; then
+      exec "$real" "$@"
+    fi ;;
+  xcodebuild)
+    case " $* " in
+      *' -version '*|*' -list '*|*' -show'*|*' test-without-building '*AgentDevice*|*AgentDevice*' test-without-building '*) exec "$real" "$@" ;;
+    esac
+    [[ " $* " == *' -jobs '* ]] || set -- -jobs 4 "$@" ;;
+  gradle|ninja)
+    case ${1-} in
+      --version|-v|--status|--stop|--help) exec "$real" "$@" ;;
+    esac
+    if [[ $tool == ninja && " $* " != *' -j'* ]]; then
+      set -- -j4 "$@"
+    fi ;;
+  *)
+    # Do not hold a build slot for a dev server or a watch session.
+    case " $* " in
+      *' --watch '*|*' --watchAll '*|*':watch '*|*' -w '*|*' --ui '*|*' dev '*|*' start '*) exec "$real" "$@" ;;
+    esac
+    case "$tool ${1-} " in
+      'tsc '*|'vue-tsc '*|'vitest run '|'playwright test ') ;;
+      *)
+        case " $* " in
+          *' '(build|test|typecheck|type-check|check:types|e2e|build:*|test:*|tsc|vue-tsc)' '*) ;;
+          *) exec "$real" "$@" ;;
+        esac ;;
+    esac ;;
+esac
+
+lock=$HOME/.local/state/agent-build.lock
+# Older sessions already wrap whole scripts with lockf. Never queue behind an ancestor.
+ancestors=$(/bin/ps -A -o pid=,ppid=,ucomm= | /usr/bin/awk -v pid=$PPID '
+  { parent[$1]=$2; if ($3=="lockf") candidate[$1]=1 }
+  END { while (pid>1 && !seen[pid]++) {
+    if (candidate[pid]) print pid
+    pid=parent[pid]
+  } }
+')
+if [[ -n $ancestors ]] && /usr/sbin/lsof -nP -a -p "${ancestors//$'\n'/,}" -t "$lock" >/dev/null 2>&1; then
+  exec "$real" "$@"
+fi
+exec /usr/bin/lockf -k "$lock" "$real" "$@"
