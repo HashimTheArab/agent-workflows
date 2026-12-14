@@ -14,7 +14,7 @@ class BuildQueue(unittest.TestCase):
         self.home = Path(tmp.name)
         self.env = dict(HOME=tmp.name, PATH=f"{tmp.name}:/usr/bin:/bin:/usr/sbin")
         self.lock = self.home / ".local/state/agent-build.lock"
-        for tool in ("go", "make", "npm", "xcodebuild", "gradlew", "gradle"):
+        for tool in ("go", "make", "npm", "npx", "pnpm", "tsc", "xcodebuild", "gradlew", "gradle"):
             path = self.home / tool
             path.write_text("""#!/bin/sh
 if [ "$1" = check ]; then exec go test; fi
@@ -39,7 +39,19 @@ echo "$? $*${GOMAXPROCS:+ CPUs=$GOMAXPROCS}"
             ("make MODE=dev", "75 MODE=dev"),
             ("make -C test serve", "0 -C test serve"),
             ("make -j4 serve", "0 -j4 serve"),
-            ("make --directory project serve test", "75 --directory project serve test"),
+            ("make --directory project serve test", "0 --directory project serve test"),
+            ("make test serve", "0 test serve"),
+            ("npm run build -w web", "75 run build -w web"),
+            ("npm test -w pkg", "75 test -w pkg"),
+            ("pnpm -w build", "75 -w build"),
+            ("npm run build -- --mode dev", "75 run build -- --mode dev"),
+            ("npm run dev -- build", "0 run dev -- build"),
+            ("tsc -w", "0 -w"), ("npx tsc -w", "0 tsc -w"),
+            ("./gradlew runServer", "0 runServer"),
+            ("gradle build :app:run", "0 build :app:run"),
+            ("./gradlew :client:runClient", "0 :client:runClient"),
+            ("gradle bootRun", "0 bootRun"),
+            ("gradle assemble -Ptask=:app:run", "75 assemble -Ptask=:app:run"),
             ("npm run check:types", "75 run check:types"),
             ("./gradlew test --continuous", "0 test --continuous"),
             ("gradle -t test", "0 -t test"),
@@ -53,6 +65,33 @@ echo "$? $*${GOMAXPROCS:+ CPUs=$GOMAXPROCS}"
         ]:
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.run_cmd("/bin/zsh", "-c", cmd), expected)
+
+    def test_make_default_goal(self):
+        project = self.home / "project"
+        project.mkdir()
+        (project / "Makefile").write_text(".PHONY: run\nrun: build\nbuild:\n")
+        (project / "custom.mk").write_text(".DEFAULT_GOAL := serve\nall:\nserve:\n")
+        for cmd in ("make -C project", "make -f project/custom.mk", "make -Cproject -fcustom.mk"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.run_cmd("/bin/zsh", "-c", cmd), "0 " + cmd[5:])
+        (project / "Makefile").write_text("all: build\nrun:\n")
+        self.assertEqual(self.run_cmd("/bin/zsh", "-c", "make -C project"), "75 -C project")
+
+    def test_reused_daemon_inherits_only_the_live_lock(self):
+        # The daemon launches npm outside the Gradle client's process tree.
+        wrapper = self.home / "gradlew"
+        wrapper.write_text('#!/bin/sh\necho "${AGENT_BUILD_LOCK_PID-}"\nread release\n')
+        with subprocess.Popen(["/bin/zsh", "-c", "./gradlew build"], cwd=self.home,
+                              env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as client:
+            try:
+                owner = client.stdout.readline().strip()
+                self.assertTrue(owner.isdigit())
+                self.env["AGENT_BUILD_LOCK_PID"] = owner
+                self.assertEqual(self.run_cmd("/bin/zsh", "-c", "npm run build"), "75 run build")
+            finally:
+                client.communicate("done\n", timeout=10)
+        self.assertEqual(self.run_cmd("/bin/zsh", "-c", "npm run build"), "75 run build")
 
     def test_interactive_child_drops_inherited_queue(self):
         original = self.env["PATH"]

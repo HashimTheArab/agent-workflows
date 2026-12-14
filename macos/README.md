@@ -22,8 +22,11 @@ for p in macos/*/*.plist; do launchctl bootstrap gui/$(id -u) ~/Library/LaunchAg
 Run `macos/build-queue/install` on each Mac. It adds a startup line to
 `~/.zshenv`, `~/.zlogin`, `~/.bash_profile` and `~/.bashrc`. New non-interactive
 shells that load these files queue common Go, Make, Xcode, Gradle and JS builds
-and tests behind one per-user lock. Interactive shells and continuous Gradle
-builds stay outside the queue. A new `.bash_profile` loads the first readable
+and tests behind one per-user lock. Interactive shells, Gradle run tasks and continuous
+builds stay outside the queue. Make skips common server goals. It checks literal
+defaults without evaluating the Makefile and queues unknown defaults.
+
+A new `.bash_profile` loads the first readable
 `.bash_login` or `.profile`. Rerun after installing a new tool.
 
 Absolute paths, existing shells and custom scripts can bypass the queue.
