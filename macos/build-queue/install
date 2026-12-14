@@ -1,0 +1,31 @@
+#!/bin/zsh -f
+set -eu
+cd "${0:a:h}"
+dir=$HOME/.local/share/agent-build/bin
+mkdir -p "$dir" "$HOME/.local/state"
+install -m 755 queue "$dir/../queue"
+for tool in go golangci-lint make gmake ninja xcodebuild gradle npm npx pnpm yarn bun bunx tsc vue-tsc playwright vitest; do
+  if whence -p "$tool" >/dev/null; then
+    ln -sfn ../queue "$dir/$tool"
+  fi
+done
+
+# Login shells can reset PATH after .zshenv.
+install -m 644 activate "$dir/../activate"
+line='[[ ! -f "$HOME/.local/share/agent-build/activate" ]] || source "$HOME/.local/share/agent-build/activate"'
+# Bash only reads the first available login file.
+if [[ ! -e $HOME/.bash_profile ]]; then
+  cat > "$HOME/.bash_profile" <<'EOF'
+if [[ -r ~/.bash_login ]]; then
+  source ~/.bash_login
+elif [[ -r ~/.profile ]]; then
+  source ~/.profile
+fi
+EOF
+fi
+for file in .zshenv .zlogin .bash_profile .bashrc; do
+  target=$HOME/$file
+  if [[ ! -e $target ]] || ! grep -Fqx "$line" "$target"; then
+    printf '\n%s\n' "$line" >> "$target"
+  fi
+done
