@@ -134,10 +134,10 @@ const remember = (findings) => findings.forEach((f) => { if (!reported.has(f.id)
 const decide = (f, status, verdict) => decisions.set(f.id, { status, verdict })
 const cell = (value) => oneLine(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\|/g, '&#124;').replace(/`/g, '&#96;')
 const findingKey = (f) => JSON.stringify([f.file, f.line || 0, oneLine(f.title)])
+const unrecorded = () => [...reviews, ...deepReviews].flatMap((v, at) =>
+  v.recorded ? [] : v.findings.map((f, i) => ({ ...f, id: `unsettled-${at + 1}.${i + 1}` })))
 function handoff(r, commits) {
-  for (const [at, v] of [...reviews, ...deepReviews].entries()) {
-    if (!v.recorded) remember(v.findings.map((f, i) => ({ ...f, id: `unsettled:${at}:${i}` })))
-  }
+  remember(unrecorded())
   remember(carried)
   const open = new Map(carried.map((f) => [f.id, f]))
   const grouped = new Map()
@@ -153,7 +153,7 @@ function handoff(r, commits) {
     const status = pending ? (decision?.status === 'Fix undone' ? 'Fix undone' : 'Open') : decision?.status || 'Open'
     const verdict = status === 'Open' && decision?.status !== status ? 'Still unresolved.' : decision?.verdict || 'Still unresolved.'
     const repeat = group.length > 1 ? ' (reported twice or more)' : ''
-    const location = f.line ? ` (${f.file}:${f.line})` : ''
+    const location = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : ''
     return `| ${cell(`${f.severity} ${f.title}${location}`)} | ${status}${repeat} | ${cell(verdict)} |`
   })
   const whole = reviews.findLast((v) => !v.since)
@@ -209,6 +209,17 @@ async function writeBody(text, head) {
   } catch { return { ok: false } }
 }
 const result = async (extra) => {
+  if (extra.handBack) {
+    const pending = unrecorded().filter(mandatory)
+    if (pending.length && !roundsUsed) {
+      risks.forEach((f, i) => {
+        if (!carried.some((report) => report.id === `R${i + 1}`)) {
+          carried.push({ ...f, id: `R${i + 1}`, correctness: true, scenario: 'Verify the saved report.' })
+        }
+      })
+    }
+    carried.push(...pending)
+  }
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
   // A failed first review before any findings are collected must leave the prior review section intact for the next run.
@@ -392,7 +403,7 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
     carried.push(...proposals.map((f, i) => ({ ...f, id: `S${i + 1}` })))
   } else if (!small) history.push('Size check: skipped')
   budget()
-  carried.push(...priorRisks())
+  carried = [...carried.filter((f) => !f.id.startsWith('R')), ...priorRisks()]
 
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
   phase('Review')

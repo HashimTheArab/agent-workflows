@@ -433,9 +433,9 @@ signal.pause()
         self.assertIn(f"Last whole-PR review: Codex at `{'a' * 40}`, 0 finding(s).", handoff)
         self.assertIn(f"Last partial review: Codex at `{'1' * 40}`", handoff)
         self.assertIn("| Finding | Status | Was it right? |", handoff)
-        self.assertIn("| P1 loses the edit | Fixed | ok |", handoff)
-        self.assertIn("| P2 misreads the edit | Rejected | rejected D1.2 |", handoff)
-        self.assertIn("| P3 duplicated &#124; separator | Follow-up (reported twice or more) |", handoff)
+        self.assertIn("| P1 loses the edit (a.go) | Fixed | ok |", handoff)
+        self.assertIn("| P2 misreads the edit (a.go) | Rejected | rejected D1.2 |", handoff)
+        self.assertIn("| P3 duplicated &#124; separator (a.go) | Follow-up (reported twice or more) |", handoff)
         self.assertEqual(handoff.count("duplicated &#124; separator"), 1)
 
     def test_handoff_includes_open_bot_findings(self) -> None:
@@ -448,15 +448,17 @@ signal.pause()
         bug = {"severity": "P1", "file": "a.go", "title": "drops data", "scenario": "saving drops data"}
         result = self.run_workflow([[]], codex={"1": [bug]}, nulls=["deep review r1"])["result"]
         self.assertFalse(result["ready"])
-        self.assertIn("| P1 drops data | Open | Still unresolved. |", result["handoff"])
+        self.assertIn("| P1 drops data (a.go) | Open | Still unresolved. |", result["handoff"])
 
     def test_handoff_keeps_completed_deep_findings_when_independent_review_fails(self) -> None:
-        bug = {"severity": "P1", "file": "a.go", "title": "drops data", "scenario": "saving drops data"}
+        bug = {"severity": "P1", "correctness": True, "file": "a.go", "title": "drops data", "scenario": "saving drops data"}
         result = self.run_workflow(
             [[]], base=self.size_repo(extra=55), deep={"1": [bug]}, codex_fail=["codex r1"],
         )["result"]
         self.assertFalse(result["ready"])
-        self.assertIn("| P1 drops data | Open | Still unresolved. |", result["handoff"])
+        self.assertIn("| P1 drops data (a.go) | Open | Still unresolved. |", result["handoff"])
+        self.assertEqual([f["title"] for f in result["open"]], ["drops data"])
+        self.assertIn(": [correctness] drops data", result["review"])
 
     def test_handoff_distinguishes_a_shared_title_at_different_lines(self) -> None:
         report = {"severity": "P2", "file": "a.go", "title": "loses the edit", "scenario": "edit a cell"}
