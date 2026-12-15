@@ -27,15 +27,16 @@ const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase
 let head, commits = 0
 const setHead = (h) => fs.writeFileSync(path.join(S.fake, 'head'), head = h) // the PR head the fake gh reports
 setHead('a'.repeat(40))
-const calls = [], prompts = {}, agentTypes = {}
+const calls = [], prompts = {}, agentTypes = {}, models = {}
 // With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
   const r = spawnSync(S.zsh ? 'zsh' : '/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
     { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
-async function agent(prompt, { label, agentType }) {
+async function agent(prompt, { label, agentType, model }) {
   calls.push(label)
+  models[label] = model
   if (agentType) agentTypes[label] = agentType
   prompts[label] = prompt
   if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
@@ -75,7 +76,7 @@ async function agent(prompt, { label, agentType }) {
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
 run(S.args, agent, parallel, () => {}, () => {})
   .then((result) => ({ result }), (e) => ({ error: String(e.message || e) }))
-  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, agentTypes })))
+  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, agentTypes, models })))
 """
 
 # Stands in for scripts/codex-review.js at its marketplace path: prints $FAKE/codex.json and logs its arguments.
@@ -910,6 +911,13 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         for i in range(1, 26):
             self.assertIn(f'"id": "C1.{i}"', out["prompts"]["fixer r1"])
+
+    def test_only_command_steps_run_on_haiku(self) -> None:
+        out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        judges = ("deep review", "fixer", "closure")
+        self.assertEqual({m for c, m in out["models"].items() if c.startswith(judges)}, {"opus"})
+        self.assertEqual({m for c, m in out["models"].items() if not c.startswith(judges)}, {"haiku"})
 
     def test_small_change_that_grows_gets_round_two(self) -> None:
         p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}

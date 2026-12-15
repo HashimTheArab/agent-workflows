@@ -57,7 +57,7 @@ async function sh(label, cmd, phase) {
 Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
-Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
+Return its exit code and the last 6000 characters of its output.`, { label, model: 'haiku', effort: 'low', schema: SH, phase }), label)
 }
 // A shell step's output is cut to its last 6000 characters, so a step prints the first PAGE entries of a list and the rest
 // are read PAGE at a time.
