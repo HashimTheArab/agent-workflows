@@ -89,6 +89,7 @@ size check, and gets the session's one independent review. A diagnose-only reque
   the code it targets is gone or no longer behaves that way at the current head. Round 3 starts no new fix cycle.
 - Carry the state with the PR: round number, reviewed head SHA, open findings and their dispositions.
 - Both hosts run `converge-pr`. In Codex, run `node <checkout>/scripts/converge-pr.js` with JSON on stdin (`wt` absolute worktree path, `base` target branch, `pr` number, `gate` shell command, `done` outcome text): Opus 5.5 reviews independently, Node runs shell steps directly, and Astra handles the other roles. Child `codex exec` sessions use CLI settings and do not inherit session-only grants.
+- When `converge-pr` returns `handoff`, paste its reviewer status and findings table into the user-facing response. Update rows for any findings adjudicated since the run and add later commits, verification and remaining gates. The PR's Review section is a separate record.
 - A missing, crashed, timed-out or empty review is not clean: run it again or hand back; never count it as no findings.
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A missing test has the effect of the bug it would miss.
 - Trace a finding to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if the change copies it or newly reaches it; otherwise list it as a follow-up.

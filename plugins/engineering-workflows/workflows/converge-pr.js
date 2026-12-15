@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines?, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart, with the files changed; tests, fixtures, snapshots, lockfiles and generated files are left out by path. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 50 non-test lines that Codex judges low-risk gets only the Codex review, one round and an uncounted check of its fixes. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten. Needs node, codex, gh, jq and the hashim-workflows marketplace checkout.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines?, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart, with the files changed; tests, fixtures, snapshots, lockfiles and generated files are left out by path. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 50 non-test lines that Codex judges low-risk gets only the Codex review, one round and an uncounted check of its fixes. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review. It also returns a ready-to-paste handoff with reviewer status and a findings table; include that handoff in the final response; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten. Needs node, codex, gh, jq and the hashim-workflows marketplace checkout.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less; a refusal and smaller cuts go to round 1 as P2 findings' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -129,6 +129,45 @@ const said = (c) => `${c.lines} non-test lines (${c.added} added, ${c.deleted} d
 let roundsUsed = 0, reviewedHead = null, carried = []
 let gatedHead = null // readiness holds only for the commit the last gate passed on: round 1's own, or a fixer's
 const fixed = [], rejected = [], followUps = [], history = [], bots = []
+const reviews = [], reported = new Map(), decisions = new Map()
+const remember = (findings) => findings.forEach((f) => { if (!reported.has(f.id)) reported.set(f.id, f) })
+const decide = (f, status, verdict) => decisions.set(f.id, { status, verdict })
+const cell = (value) => oneLine(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\|/g, '&#124;').replace(/`/g, '&#96;')
+const findingKey = (f) => JSON.stringify([f.file, oneLine(f.title)])
+function handoff(r, commits) {
+  remember(carried)
+  const open = new Map(carried.map((f) => [f.id, f]))
+  const grouped = new Map()
+  for (const f of reported.values()) {
+    const key = findingKey(f)
+    if (!grouped.has(key)) grouped.set(key, [])
+    grouped.get(key).push(f)
+  }
+  const rows = [...grouped.values()].map((group) => {
+    const pending = group.findLast((f) => open.has(f.id))
+    const f = pending || group.at(-1)
+    const decision = decisions.get(f.id)
+    const status = pending && decision?.status !== 'Fix undone' ? 'Open' : decision?.status || 'Open'
+    const verdict = status === 'Open' && decision?.status !== status ? 'Still unresolved.' : decision?.verdict || 'Still unresolved.'
+    const repeat = group.length > 1 ? ' (reported twice or more)' : ''
+    return `| ${cell(`${f.severity} ${f.title}`)} | ${status}${repeat} | ${cell(verdict)} |`
+  })
+  const whole = reviews.findLast((v) => !v.since)
+  const partial = reviews.findLast((v) => v.since)
+  const describe = (v) => `${cell(v.reviewer)} at \`${v.head}\`, ${v.count} finding(s)`
+  const reviewStatus = [
+    whole ? `Last whole-PR review: ${describe(whole)}.` : 'No whole-PR review completed by this run.',
+    ...(partial && (!whole || reviews.indexOf(partial) > reviews.indexOf(whole)) ? [`Last partial review: ${describe(partial)} on the changes since \`${partial.since}\`, ${partial.repeats} repeated.`] : []),
+    ...(r.reviewedHead ? [`Workflow reviewed head: \`${r.reviewedHead}\` after ${r.roundsUsed} round(s).`] : []),
+    ...commits.map(({ head, subject }) => {
+      const reviewed = reviews.findLast((v) => v.head === head)
+      const check = reviewed ? reviewed.reviewer : head === r.reviewedHead && r.ready ? 'workflow closure checks' : 'review coverage not recorded here'
+      return `\`${head}\` ${cell(subject)}. Review: ${cell(check)}.`
+    }),
+  ]
+  const table = rows.length ? ['| Finding | Status | Was it right? |', '| --- | --- | --- |', ...rows].join('\n') : 'No findings recorded.'
+  return `**Independent reviewer status**\n\n${bullets(reviewStatus)}\n\n${table}\n\n${r.ready ? 'The workflow finished review. Check remaining gates before calling the PR ready to merge.' : cell(r.handBack.split('\n')[0])}`
+}
 // Only a hand-back's first line is published: failures put raw command output after it.
 const section = (r) => `${START}
 ### Review
@@ -153,17 +192,18 @@ ${END}`
 // and reports a move during the write so the caller rewrites it as not ready.
 // A failed write is reported, never thrown.
 async function writeBody(text, head) {
-  const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; } && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null${head ? ` && p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; }` : ''} && echo WROTE`
+  const since = reviews.findLast((v) => !v.since)?.head
+  const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; } && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null${head ? ` && p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; }` : ''}${since ? ` && { git log --reverse --format="COMMIT=%H %s" ${since}..HEAD 2>/dev/null || :; }` : ''} && echo WROTE`
   try {
     const w = await sh('write PR body', cmd, 'Bots')
-    return { ok: w.exitCode === 0 && /WROTE/.test(w.output), moved: w.output.match(/^MOVED=(\w+)\s*$/m)?.[1] }
+    return { ok: w.exitCode === 0 && /WROTE/.test(w.output), moved: w.output.match(/^MOVED=(\w+)\s*$/m)?.[1], commits: [...w.output.matchAll(/^COMMIT=([0-9a-f]{40}) (.*)$/gm)].map(([, head, subject]) => ({ head, subject })) }
   } catch { return { ok: false } }
 }
 const result = async (extra) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
   // A failed first review before any findings are collected must leave the prior review section intact for the next run.
-  if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
+  if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false, handoff: handoff(r, []) }
   let w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head moved to ${w.moved} after the review of ${r.reviewedHead}` })
@@ -173,7 +213,7 @@ const result = async (extra) => {
   r.bodyWritten = w.ok
   // Without the saved count a later run would start the rounds over.
   if (!r.bodyWritten) Object.assign(r, { ready: false, handBack: `the PR body was not updated; save the returned review in it before any rerun${r.handBack ? `. ${r.handBack}` : ''}` })
-  return r
+  return { ...r, handoff: handoff(r, w.commits || []) }
 }
 if (USED > 0) return usedUp(USED)
 
@@ -229,6 +269,9 @@ try {
     const g = out.match(/^GATED=([0-9a-f]{40})\s*$/m)?.[1]
     if (g !== v.head) throw new Error(`${label} reviewed ${v.head}, but the gate passed on ${g}`)
     const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, fields, 'Review')
+    const earlier = new Set(reviews.flatMap((r) => r.keys))
+    const keys = findings.map(findingKey)
+    reviews.push({ head: v.head, since, reviewer: v.reviewer, count: findings.length, keys, repeats: keys.filter((key) => earlier.has(key)).length })
     return { ...v, findings, count: count ? counted(out, label) : null }
   }
   const sizeCheck = async () => must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
@@ -374,13 +417,20 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
         by.set(f.id, { ...d, action: 'parked' })
         continue
       }
-      if (d.action === 'follow-up') followUps.push(`${brief(f)}: ${d.reason}`)
-      if (d.action === 'rejected' && !mandatory(f)) rejected.push(`${brief(f)}: ${d.reason}`)
+      if (d.action === 'follow-up') {
+        followUps.push(`${brief(f)}: ${d.reason}`)
+        decide(f, 'Follow-up', d.reason)
+      }
+      if (d.action === 'rejected' && !mandatory(f)) {
+        rejected.push(`${brief(f)}: ${d.reason}`)
+        decide(f, 'Rejected', d.reason)
+      }
       if (d.action !== 'reverted') continue
       // A fix that caused a new finding is reverted; its original finding is open again.
       history.push(`${f.id} reverted ${cause}: ${d.reason}`)
       if (!fixed.includes(orig)) continue
       fixed.splice(fixed.indexOf(orig), 1)
+      decide(orig, 'Fix undone', d.reason)
       if (mandatory(orig)) reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
       else followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
     }
@@ -412,17 +462,26 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     for (const f of claims) {
       const c = results.get(f.id)
       if (!c || !c.closed) left.push({ ...f, mustFix: true, title: `${f.title.replace(/ \(verification failed: .*\)$/, '')} (verification failed: ${oneLine(c?.reason || 'not checked')})` })
-      else if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
+      else {
+        decide(f, 'Fixed', c.reason)
+        if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
+      }
     }
     for (const f of stale) {
       const c = results.get(f.id)
-      if (c?.closed) history.push(`${f.id} closed at HEAD: ${c.reason}`)
+      if (c?.closed) {
+        history.push(`${f.id} closed at HEAD: ${c.reason}`)
+        decide(f, 'Fixed', c.reason)
+      }
       else left.push({ ...f, scenario: `${f.scenario} [closure at HEAD: ${c ? c.reason : 'not checked'}]` })
     }
     disputed.forEach((f, i) => {
       const v = verdicts[i]
       if (v.verdict === 'finding-stands') left.push({ ...f, mustFix: true, scenario: `${f.scenario} [arbiter: ${v.reason}]` })
-      else rejected.push(`${brief(f)}: ${by.get(f.id).reason} (arbiter agreed: ${v.reason})`)
+      else {
+        rejected.push(`${brief(f)}: ${by.get(f.id).reason} (arbiter agreed: ${v.reason})`)
+        decide(f, 'Rejected', v.reason)
+      }
     })
     return left
   }
@@ -435,7 +494,11 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     reviewedHead = head
     const open = found.filter((f) => mandatory(f) || f.severity !== 'P3')
     carried = open
-    followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
+    remember(found)
+    for (const f of found.filter((f) => !open.includes(f))) {
+      followUps.push(brief(f))
+      decide(f, 'Follow-up', 'Advisory finding. The workflow did not require a fix.')
+    }
     history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, ${DEEP} ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) break
@@ -529,6 +592,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(B
   if (threads.some((t, i) => t.id !== `B${i + 1}`)) throw new Error(`bot threads: read ${threads.map((t) => t.id).join(' ')} of ${m[4]}`)
   const botHead = gatedHead, open = threads.map((f) => ({ ...f, before: botHead, scenario: `the bot's comment is entry ${f.id} in ${file}` }))
   carried = open
+  remember(open)
   // Bot labels alone cannot rule out a correctness problem.
   const serious = open.filter(mandatory)
   if (serious.length) return result({ handBack: `unresolved P0/P1 bot thread(s), which may predate the last fixes: ${serious.map((f) => f.id).join(', ')}` })

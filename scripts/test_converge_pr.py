@@ -416,6 +416,34 @@ signal.pause()
         self.assertEqual(out["result"]["fixed"], [])
         self.assertEqual([f["id"] for f in out["result"]["open"]], ["D1.1", "D1.2"])
 
+    def test_handoff_renders_findings_and_independent_review_status(self) -> None:
+        bug = {"severity": "P1", "file": "a.go", "title": "loses the edit", "scenario": "edit a cell"}
+        wrong = {**bug, "severity": "P2", "title": "misreads the edit"}
+        note = {**bug, "severity": "P3", "title": "duplicated | separator"}
+        out = self.run_workflow(
+            [[]], deep={"1": [bug, wrong, note], "2": [note]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [
+                disp("D1.1", "fixed", test="test edit"), disp("D1.2", "rejected"),
+            ]}},
+        )
+        result = out["result"]
+        self.assertTrue(result["ready"], result)
+        handoff = result["handoff"]
+        self.assertTrue(handoff.startswith("**Independent reviewer status**"))
+        self.assertIn(f"Last whole-PR review: Codex at `{'a' * 40}`, 0 finding(s).", handoff)
+        self.assertIn(f"Last partial review: Codex at `{'1' * 40}`", handoff)
+        self.assertIn("| Finding | Status | Was it right? |", handoff)
+        self.assertIn("| P1 loses the edit | Fixed | ok |", handoff)
+        self.assertIn("| P2 misreads the edit | Rejected | rejected D1.2 |", handoff)
+        self.assertIn("| P3 duplicated &#124; separator | Follow-up (reported twice or more) |", handoff)
+        self.assertEqual(handoff.count("duplicated &#124; separator"), 1)
+
+    def test_handoff_includes_open_bot_findings(self) -> None:
+        result = self.run_workflow([[thread(1, "_Major_ \n\n**Race**")]])["result"]
+        self.assertFalse(result["ready"])
+        self.assertIn("| P1 Race | Open | Still unresolved. |", result["handoff"])
+        self.assertIn("unresolved P0/P1 bot thread", result["handoff"])
+
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
             [[thread(1, "**Undo this**")]],

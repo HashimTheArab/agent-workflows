@@ -39,7 +39,7 @@ Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for 
 run read-only. Check that standalone `codex exec` sessions can write to the worktree
 and Git directory, run the gate, and push, and that Node has access to Git, the network, and `gh`. A permission granted only to the parent session does
 not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
-stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
+stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error. The workflow result includes a Markdown `handoff` with reviewer status and finding dispositions. Use it in the final response and add verification and decisions made after the workflow.
 
 ### Review rules
 
