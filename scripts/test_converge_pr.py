@@ -381,13 +381,13 @@ class ConvergeBotsTest(unittest.TestCase):
     def test_review_section_is_written_to_the_pr_body_and_read_back(self) -> None:
         body = self.fake / "body.md"
         fixers = {"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]},
-                  "fixer r2": {"commit": True, "dispositions": [disp("D2.1", "fixed", test="t2")]}}
+                  "fixer r2": {"commit": True, "dispositions": [disp("C2.1", "fixed", test="t2")]}}
         deep = {"1": [{"severity": "P1", "file": "a.go", "line": 3, "title": "bug", "scenario": "s"},
                       {"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"},
-                      {"severity": "P3", "file": "a.go", "title": "nit", "scenario": "s"}],
-                "2": [{"severity": "P2", "file": "a.go", "title": "c", "scenario": "s"}]}
+                      {"severity": "P3", "file": "a.go", "title": "nit", "scenario": "s"}]}
+        codex = {"2": [{"severity": "P2", "file": "a.go", "title": "c", "scenario": "s"}]}
         for before in ("Intro\r\n", "Intro\n\n<!-- converge-pr:review:start -->\nold\n<!-- converge-pr:review:end -->\nOutro\n"):
-            r = self.run_workflow([[]], deep=deep, fixers=fixers, body=before)["result"]
+            r = self.run_workflow([[]], deep=deep, codex=codex, fixers=fixers, body=before)["result"]
             self.assertTrue(r["ready"] and r["bodyWritten"], r)
             text = body.read_text()
             self.assertEqual(text.count("<!-- converge-pr:review:start -->"), 1, text)
@@ -412,10 +412,10 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def test_round_three_records_the_gated_commit_it_checked(self) -> None:
         out = self.run_workflow([[]], moves=["closure r2"],
-                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}],
-                                      "2": [{"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"}]},
+                                deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                codex={"2": [{"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
-                                        "fixer r2": {"commit": True, "dispositions": [disp("D2.1", "fixed", test="t")]}})
+                                        "fixer r2": {"commit": True, "dispositions": [disp("C2.1", "fixed", test="t")]}})
         r = out["result"]
         self.assertIn("worktree add --detach <tmp> " + "2" * 40, out["prompts"]["closure r2"])
         self.assertEqual(r["reviewedHead"], "2" * 40)
@@ -424,10 +424,10 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def test_failed_closure_keeps_a_reopened_finding_open(self) -> None:
         out = self.run_workflow([[]], nulls=["closure r2"],
-                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}],
-                                      "2": [{"severity": "P2", "file": "a.go", "title": "fix broke", "scenario": "s", "causedBy": "D1.1"}]},
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                                codex={"2": [{"severity": "P2", "file": "a.go", "title": "fix broke", "scenario": "s"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
-                                        "fixer r2": {"commit": True, "dispositions": [disp("D2.1", "reverted", causedBy="D1.1")]}})
+                                        "fixer r2": {"commit": True, "dispositions": [disp("C2.1", "reverted", causedBy="D1.1")]}})
         r = out["result"]
         self.assertIn("closure r2", r["handBack"])
         self.assertIn("D1.1", [f["id"] for f in r["open"]])
@@ -486,12 +486,13 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(len(self.mutations()), 2)
 
-    def test_round_two_reviewer_sees_rejections(self) -> None:
-        out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"},
-                                                  {"severity": "P2", "file": "a.go", "title": "b", "scenario": "s"}]},
-                                fixers={"fixer r1": {"commit": True, "dispositions": [
-                                    disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}})
-        self.assertIn("D1.2 P2 a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
+    def test_opus_reviews_the_whole_head_once(self) -> None:
+        out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        self.assertEqual([c for c in out["calls"] if c.startswith("deep review")], ["deep review r1"])
+        self.assertEqual(self.reviews()[-1].split()[3:], ["--since", "a" * 40])
+        self.assertIn("Round 2 at 111111111111: Codex 0, 0 to fix", out["result"]["review"])
+        self.assertTrue(out["result"]["ready"], out["result"])
 
     def size_repo(self, extra: int = 0) -> str:
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
@@ -916,7 +917,8 @@ exec {shutil.which("git")} "$@"
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
                                 codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 50, "dispositions": [disp("C1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertIn("deep review r2", out["calls"])
+        self.assertIn("git diff main...HEAD", out["prompts"]["deep review r2"])
+        self.assertIn("Codex 0, Opus 0, 0 to fix", out["result"]["review"])
         self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50; round 2 adds the Opus review.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
 

@@ -17,8 +17,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 ## Workflows (Claude Code)
 
 - `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (Codex Sol
-  and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. Before round 1 a blind
-  reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder rewrites once, and
+  and Opus reviewers, a separate fixer, closure checks and arbiters). Opus reviews the whole
+  head once; Codex alone reviews the fixes. It stops at three rounds. Before round 1 a blind reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder rewrites once, and
   a refused rewrite or a smaller cut goes to round 1 as a P2 finding. Size never hands back, only a much smaller home
   elsewhere does. A change of at most 50 non-test lines that Codex calls low-risk gets only the Codex review and an
   uncounted check of its fixes: four agents when clean. On every ending after its start-up checks it writes a Review
