@@ -23,7 +23,9 @@ const USED = A.roundsUsed || 0
 const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The same script a small change's session runs; it ships in the marketplace checkout, beside this plugin.
-const REVIEWER = '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
+const host = typeof codexHost === 'undefined' ? null : codexHost
+const DEEP = host ? host.deep : 'Opus'
+const REVIEWER = host ? `${q(host.reviewer)} --opus-first` : '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
@@ -42,7 +44,7 @@ const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) 
 const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
 // A subagent's prompt cache lasts 5 minutes, so a longer foreground wait pays for the whole context again.
 const WAITS = 'Limit each foreground wait to 4 minutes (Bash timeout 240000 ms for foreground calls only). Start anything that may take longer, such as the gate, once in the background without a 4-minute cap, then check on that same job in bounded 3–4 minute intervals (no rapid polling or sleep loops) until it finishes. Confirm its final exit status, never restart it merely because a wait expired, and never return while a job you still need is running.'
-const opus = (prompt, label, schema, phase) => agent(`${prompt}\n${WAITS}`, { label, model: 'opus', effort: 'high', schema, phase })
+const opus = (prompt, label, schema, phase) => agent(host ? prompt : `${prompt}\n${WAITS}`, { label, model: 'opus', effort: 'high', schema, phase })
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
@@ -55,6 +57,7 @@ const all = async (...fns) => {
 }
 
 async function sh(label, cmd, phase) {
+  if (host?.sh) return must(await host.sh(label, cmd, phase), label)
   return must(await agent(`You run one step of a scripted workflow. Do exactly this and nothing else; never fix or interpret anything.
 Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
@@ -229,14 +232,14 @@ That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` fo
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
 
-  // ---- Round 1's reviews. Codex judges the risk: a change of at most 50 non-test lines it calls low-risk gets only Codex.
+  // ---- Round 1's reviews. The independent reviewer judges risk and reviews small, low-risk changes alone.
   // A bigger one starts the size check and both reviews together; a size rewrite reviews its new head again.
   let cx, dp = [], est = null, at = first, small = false, reviewFrom = 0
   const before = first.lines
   if (before <= SMALL_LINES) {
     cx = await codex('codex r1')
     small = !cx.risky
-    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, Codex review only, one round` : `Not small: ${said(first)}, ${cx.risk}`)
+    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, ${cx.reviewer} review only, one round` : `Not small: ${said(first)}, ${cx.risk}`)
     if (!small) [est, dp] = await all(async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   } else {
     history.push(`Not small: ${said(first)}, over ${SMALL_LINES}`)
@@ -349,6 +352,12 @@ No fix is claimed for these: ${JSON.stringify(stale)}
 For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),
     ])
+    disputed.forEach((f, i) => {
+      const v = must(verdicts[i], `arbiter ${f.id}`)
+      if (!VERDICT.properties.verdict.enum.includes(v.verdict) || typeof v.reason !== 'string' || !v.reason.trim()) {
+        throw new Error(`arbiter ${f.id} returned an invalid verdict or missing reason`)
+      }
+    })
     const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
     const left = []
     for (const f of claims) {
@@ -362,7 +371,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
       else left.push({ ...f, scenario: `${f.scenario} [closure at HEAD: ${c ? c.reason : 'not checked'}]` })
     }
     disputed.forEach((f, i) => {
-      const v = must(verdicts[i], `arbiter ${f.id}`)
+      const v = verdicts[i]
       if (v.verdict === 'finding-stands') left.push({ ...f, mustFix: true, scenario: `${f.scenario} [arbiter: ${v.reason}]` })
       else rejected.push(`${brief(f)}: ${by.get(f.id).reason} (arbiter agreed: ${v.reason})`)
     })
@@ -382,7 +391,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const open = found.filter((f) => f.mustFix || f.severity !== 'P3')
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
-    history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
+    history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, ${DEEP} ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) break
 
@@ -400,7 +409,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
       if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
       else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
         small = false
-        history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the Opus review`)
+        history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the ${DEEP} review`)
       } else last = true
     }
     if (last) {

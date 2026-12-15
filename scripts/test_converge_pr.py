@@ -69,7 +69,7 @@ async function agent(prompt, { label, agentType }) {
     return { outcome: fx.outcome || 'done', reason: fx.reason || '', head, dispositions: fx.dispositions || [] }
   }
   if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
-  if (/^arbiter/.test(label)) return { verdict: 'rejection-valid', reason: 'ok' }
+  if (/^arbiter/.test(label)) return S.arbiter ?? { verdict: 'rejection-valid', reason: 'ok' }
   throw new Error(`unexpected agent ${label}`)
 }
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
@@ -202,7 +202,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, gated_head: dict | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", **args) -> dict:
+                     codex_fail: list | None = None, gated_head: dict | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -211,7 +211,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
+            "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -221,6 +221,131 @@ class ConvergeBotsTest(unittest.TestCase):
                              env={**os.environ, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
+
+    def test_codex_host_runs_the_workflow_with_astra_and_opus(self) -> None:
+        codex = self.bin / "codex"
+        codex.write_text(r"""#!/usr/bin/env python3
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+
+def check_schema(s):
+    if s["type"] == "object":
+        assert s["additionalProperties"] is False and set(s["required"]) == set(s["properties"])
+        for prop in s["properties"].values():
+            check_schema(prop)
+    if s["type"] == "array":
+        check_schema(s["items"])
+
+prompt = sys.stdin.read()
+assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
+schema = json.loads(Path(arg("--output-schema")).read_text())
+check_schema(schema)
+props = schema["properties"]
+assert "exitCode" not in props, "shell steps should run directly in Node, not via codex exec"
+model, effort = "gpt-6.3-astra", "high"
+if "smallestLines" in props:
+    role = "size"
+    assert arg("--sandbox") == "read-only"
+    answer = dict(smallestLines=1, design="", elsewhere=False, where="", elsewhereLines=0, cuts=[])
+elif "findings" in props:
+    role = "deep"
+    assert arg("--sandbox") == "read-only"
+    first = not Path(os.environ["FAKE"], "deep-seen").exists()
+    Path(os.environ["FAKE"], "deep-seen").write_text("1")
+    answer = dict(findings=[
+        dict(severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
+        dict(severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+    ] if first else [])
+elif "dispositions" in props:
+    role = "fixer"
+    assert "--sandbox" not in sys.argv
+    wt = Path(arg("-C"))
+    (wt / "a.go").write_text("fixed\n")
+    subprocess.run(["git", "-C", str(wt), "add", "a.go"], check=True)
+    subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix"], check=True)
+    subprocess.run(["git", "-C", str(wt), "push", "-q"], check=True)
+    head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+    Path(os.environ["FAKE"], "head").write_text(head)
+    threads = Path(os.environ["FAKE"], "threads.json")
+    threads.write_text(re.sub(r'"headRefOid":\s*"[0-9a-f]{40}"', f'"headRefOid": "{head}"', threads.read_text()))
+    answer = dict(outcome="done", reason="ok", head=head, dispositions=[
+        dict(id="D1.1", action="rejected", reason="not real", test="", causedBy=""),
+        dict(id="D1.2", action="fixed", reason="fixed", test="t", causedBy=""),
+    ])
+elif "results" in props:
+    role = "closure"
+    ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
+    answer = dict(results=[dict(id=i, closed=True, reason="ok") for i in ids])
+elif "verdict" in props:
+    role = "arbiter"
+    answer = dict(verdict="rejection-valid", reason="confirmed")
+else:
+    raise AssertionError(f"unexpected schema: {props}")
+assert arg("-m") == model and arg("-c") == f'model_reasoning_effort="{effort}"'
+with Path(os.environ["FAKE"], "roles").open("a") as log:
+    print(role, file=log)
+Path(arg("-o")).write_text(json.dumps(answer))
+""")
+        codex.chmod(0o755)
+        claude = self.bin / "claude"
+        claude.write_text("""#!/bin/sh
+[ "$2" = --model ] && [ "$3" = claude-opus-5-5 ] && [ "$5" = high ] || exit 1
+echo review >> "$FAKE/roles"
+jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risky: true, risk: "state", findings: []}}'
+""")
+        claude.chmod(0o755)
+        subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/main"], check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
+        (self.fake / "head").write_text(head)
+        (self.fake / "threads.json").write_text(self.snapshot([], []).replace("a" * 40, head))
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")
+        env = {**os.environ, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+                             env=env, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"review", "size", "deep", "fixer", "closure", "arbiter"})
+        self.assertTrue(json.loads(run.stdout)["ready"])
+        final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("gpt-6.3-astra 2", body)
+        self.assertIn(f"Clean head: {final_head}", body)
+        self.assertIn("Claude Opus 5.5 (high) 0", body)
+
+        (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
+        denied = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+                                env=env, capture_output=True)
+        self.assertEqual(denied.returncode, 1)
+        self.assertIn("network denied", json.loads(denied.stdout)["handBack"])
+        self.assertIn("standalone codex exec", denied.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), body)
+
+    def test_invalid_arbitration_cannot_clear_a_disputed_p1(self) -> None:
+        for reply in ({}, {"verdict": "unknown", "reason": "?"}, {"verdict": "rejection-valid", "reason": " "}):
+            with self.subTest(reply=reply):
+                out = self.run_workflow(
+                    [[]], deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                    fixers={"fixer r1": {"dispositions": [disp("D1.1", "rejected")]}}, arbiter=reply,
+                )
+                result = out["result"]
+                self.assertFalse(result["ready"])
+                self.assertIn("arbiter D1.1", result["handBack"])
+                self.assertEqual([f["id"] for f in result["open"]], ["D1.1"])
+                self.assertIn("Clean head: none yet", result["review"])
+
+    def test_failed_arbitration_does_not_publish_partial_closures(self) -> None:
+        bug = {"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}
+        out = self.run_workflow(
+            [[]], deep={"1": [bug, {**bug, "title": "other"}]}, arbiter={},
+            fixers={"fixer r1": {"dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}},
+        )
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual(out["result"]["fixed"], [])
+        self.assertEqual([f["id"] for f in out["result"]["open"]], ["D1.1", "D1.2"])
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
