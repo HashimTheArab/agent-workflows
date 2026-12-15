@@ -239,7 +239,7 @@ smallestLines: your estimate for the smallest correct version that meets every d
 cuts: each smaller removal that keeps every done line, including a new concept (state, lock, layer, option, dependency) no done line needs: file, title (what goes and what replaces it), scenario (which done line still holds, and the lines it saves). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
   // Bare on purpose: no rules, focus list or builder narrative. Round 2+ adds only the review history, fix ids and rejections.
   const deepReview = async (r, base, fixIds = []) => must(await opus(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
-That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixIds.join(', ') || 'none'}
+${base === BASE ? 'This PR outgrew the small-change limit in round 1; review the whole diff.' : `That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context.`} If a finding is caused by one of these fixes, set causedBy to its id: ${fixIds.join(', ') || 'none'}
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
@@ -259,8 +259,8 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   const before = first.lines
   if (before <= SMALL_LINES) {
     cx = await codex('codex r1')
-    small = !cx.risky && !risks.length
-    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, ${cx.reviewer} review only, one round` : `Not small: ${said(first)}, ${cx.risky ? cx.risk : 'prior correctness finding'}`)
+    small = cx.risky === false && !risks.length
+    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, ${cx.reviewer} review only, one round` : `Not small: ${said(first)}, ${cx.risky === false ? 'prior correctness finding' : (cx.risk || 'risk unknown')}`)
     if (!small) [est, dp] = await all(async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   } else {
     history.push(`Not small: ${said(first)}, over ${SMALL_LINES}`)
@@ -350,6 +350,11 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       if (!known.has(d.id)) return { handBack: `${label} returned unknown id ${d.id}` }
       if (by.has(d.id)) return { handBack: `${label} duplicated ${d.id}` }
       if (typeof d.correctness !== 'boolean') return { handBack: `${label} omitted correctness` }
+      const f = open.find((x) => x.id === d.id)
+      const cause = d.causedBy || f.causedBy
+      if (d.action === 'reverted' && !fixed.some((x) => x.id === cause)) {
+        return { handBack: `${label} reverted ${d.id} without naming a valid fix id` }
+      }
       by.set(d.id, d)
     }
     const missed = open.filter((f) => !by.has(f.id))
@@ -364,8 +369,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       if (d.correctness) f.correctness = true
       const cause = d.causedBy || f.causedBy
       const orig = d.action === 'reverted' && start.find((x) => x.id === cause)
-      // A revert must name a fix this run made.
-      if ((d.action === 'follow-up' && mandatory(f)) || (d.action === 'reverted' && !orig)) {
+      if (d.action === 'follow-up' && mandatory(f)) {
         reopened.push({ ...f, mustFix: true, scenario: `${f.scenario} [fixer said ${d.action}: ${d.reason}]` })
         by.set(f.id, { ...d, action: 'parked' })
         continue
@@ -444,12 +448,18 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     carried = [...open, ...reopened] // what a failed check below hands back
     // A small change keeps its one round only while the fixed head still qualifies, and only when a claimed fix gives
     // the closure check a reason to read the new commit; otherwise round 2 reviews the fixes.
-    let last = r === MAX_ROUNDS - 1, still = null
+    let last = r === MAX_ROUNDS - 1, still = null, grew = false
     if (small && r === 1) {
       const unread = gatedHead !== head && !open.some((f) => by.get(f.id).action === 'fixed')
-      if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
-      else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
+      if (unread) {
+        if ((still = await gate('gate unclaimed fix', { count: true })).lines > SMALL_LINES) {
+          small = false
+          grew = true
+          history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the ${DEEP} review`)
+        } else history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
+      } else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
         small = false
+        grew = true
         history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the ${DEEP} review`)
       } else last = true
     }
@@ -476,7 +486,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     // The closure check of these fixes needs nothing from the next round's reviews, so all three run together.
     const fixIds = [...fixed.map((f) => f.id), ...open.filter((f) => by.get(f.id).action === 'fixed').map((f) => f.id)]
     let left
-    ;[left, cx, dp] = await all(() => verify(r, open, by, []), () => codex(`codex r${r + 1}`, { since: head }), async () => small ? [] : deepReview(r + 1, head, fixIds))
+    ;[left, cx, dp] = await all(() => verify(r, open, by, []), () => codex(`codex r${r + 1}`, { since: head }), async () => small ? [] : deepReview(r + 1, grew ? BASE : head, fixIds))
     if (cx.head !== gatedHead) throw new Error(`codex r${r + 1} reviewed ${cx.head}, not the fixer's head ${gatedHead}`)
     carried = [...left, ...reopened]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
