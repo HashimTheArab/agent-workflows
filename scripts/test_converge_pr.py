@@ -261,7 +261,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.git("reset", "--hard", starting_head)
         out = self.run_workflow([[]], base=base, real_heads=True, risk={"risky": False, "reason": "none"},
                                 codex={"1": [{**finding, "severity": "P2"}]},
-                                fixers={"fixer r1": {"edit": "git checkout base -- a.go && echo x >> e.go && git commit -qam move",
+                                fixers={"fixer r1": {"edit": "git checkout base -- a.go && echo x >> e.go && git -c user.name=t -c user.email=t commit -qam move",
                                                       "dispositions": [disp("C1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(out["models"]["closure r1"], "opus")
