@@ -223,6 +223,34 @@ class ConvergeBotsTest(unittest.TestCase):
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
+    def test_focused_review_fixes_use_sonnet(self) -> None:
+        base = self.size_repo()
+        self.git("reset", "--hard", base)
+        (self.wt / "a.go").write_text("a\nb\n")
+        self.git("commit", "-qam", "edit one file")
+        finding = {"file": "a.go", "line": 1, "title": "bug", "scenario": "trigger"}
+        for severity, risk, test, fixer, closure in (
+            ("P2", False, "test fix", "sonnet", "sonnet"),
+            ("P2", False, "", "sonnet", "opus"),
+            ("P1", False, "test fix", "opus", "opus"),
+            ("P2", True, "test fix", "opus", "opus"),
+        ):
+            with self.subTest(severity=severity, risk=risk, test=test):
+                out = self.run_workflow([[]], base=base, risk={"risky": risk, "reason": "state" if risk else "none"},
+                                        codex={"1": [{**finding, "severity": severity}]},
+                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test=test)]}})
+                self.assertTrue(out["result"]["ready"], out["result"])
+                self.assertEqual(out["models"]["fixer r1"], fixer)
+                self.assertEqual(out["models"]["closure r1"], closure)
+
+        out = self.run_workflow([[]], base=base, risk={"risky": False, "reason": "none"},
+                                codex={"1": [{**finding, "severity": "P2"}]},
+                                fixers={"fixer r1": {"outcome": "blocked", "reason": "needs two production files"},
+                                        "fixer r1 (Opus)": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(out["models"]["fixer r1 (Opus)"], "opus")
+        self.assertEqual(out["models"]["closure r1"], "opus")
+
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
             [[thread(1, "**Undo this**")]],
@@ -738,34 +766,6 @@ class ConvergeBotsTest(unittest.TestCase):
                                 size={**SIZE, "smallestLines": 1})
         self.assertIn("size check", out["calls"])
         self.assertIn("Not small: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), changes state.\nSize check: 1 lines", out["result"]["review"])
-
-    def test_focused_review_fixes_use_sonnet(self) -> None:
-        base = self.size_repo()
-        self.git("reset", "--hard", base)
-        (self.wt / "a.go").write_text("a\nb\n")
-        self.git("commit", "-qam", "edit one file")
-        finding = {"file": "a.go", "line": 1, "title": "bug", "scenario": "trigger"}
-        for severity, risk, test, fixer, closure in (
-            ("P2", False, "test fix", "sonnet", "sonnet"),
-            ("P2", False, "", "sonnet", "opus"),
-            ("P1", False, "test fix", "opus", "opus"),
-            ("P2", True, "test fix", "opus", "opus"),
-        ):
-            with self.subTest(severity=severity, risk=risk, test=test):
-                out = self.run_workflow([[]], base=base, risk={"risky": risk, "reason": "state" if risk else "none"},
-                                        codex={"1": [{**finding, "severity": severity}]},
-                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test=test)]}})
-                self.assertTrue(out["result"]["ready"], out["result"])
-                self.assertEqual(out["models"]["fixer r1"], fixer)
-                self.assertEqual(out["models"]["closure r1"], closure)
-
-        out = self.run_workflow([[]], base=base, risk={"risky": False, "reason": "none"},
-                                codex={"1": [{**finding, "severity": "P2"}]},
-                                fixers={"fixer r1": {"outcome": "blocked", "reason": "needs two production files"},
-                                        "fixer r1 (Opus)": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
-        self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertEqual(out["models"]["fixer r1 (Opus)"], "opus")
-        self.assertEqual(out["models"]["closure r1"], "opus")
 
     def test_over_50_lines_is_never_small(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
