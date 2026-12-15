@@ -109,8 +109,9 @@ END {
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
   ['*_test.*', '*.test.*', '*.spec.*', 'test_*.py', '*Test.*', '*Tests.*', '*.snap', '*.lock', '*.lockb', 'package-lock.json', 'pnpm-lock.yaml', 'go.sum', '*.pb.go', '*_pb2.py', '*.gen.*', '*.generated.*', '*_generated.*', '*.min.js'].map((f) => `**/${f}`))
 // Prints COUNT=<added> <deleted> <moved> <files>. --no-renames counts both sides of a rename apart, so a renamed line is moved, not added.
+const excluded = SKIP.map((p) => q(`:(exclude,glob)${p}`)).join(' ')
 const countCmd = (base) => {
-  const paths = `${base}...HEAD -- . ${SKIP.map((p) => q(`:(exclude,glob)${p}`)).join(' ')}`
+  const paths = `${base}...HEAD -- . ${excluded}`
   return `c="$(git -c core.quotePath=false diff --no-renames --no-color --no-ext-diff --full-index -U0 --inter-hunk-context=0 ${paths} | awk ${q(MOVED)})" && n="$(git -c core.quotePath=false diff -M --name-only ${paths} | awk 'END { print NR }')" && echo "COUNT=$c $n"`
 }
 const counted = (out, label) => {
@@ -196,11 +197,14 @@ try {
     if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode})${/GATE FAILED/.test(r.output) ? ': gate failed' : ''}\n${r.output.slice(-1500)}`)
     return r.output
   }
-  const gate = async (label, { count, phase } = {}) => {
-    const out = await gated(label, count ? countCmd(BASE) : 'true', phase)
+  const gate = async (label, { count, phase, fix } = {}) => {
+    const checkFix = fix
+      ? `git diff --name-only --no-renames -z ${q(fix.before)} HEAD -- . ${excluded} | jq -Rs --arg file ${q(fix.file)} -r '"FIX_SCOPED=" + (((split([0] | implode) | map(select(length > 0))) == [$file]) | tostring)'`
+      : ''
+    const out = await gated(label, [count && countCmd(BASE), checkFix].filter(Boolean).join(' && ') || 'true', phase)
     const h = out.match(/^GATED=([0-9a-f]{40})\s*$/m)?.[1]
     if (h !== gatedHead) throw new Error(`${label} ran on ${h}, not the fixer's head ${gatedHead}`)
-    return count ? counted(out, label) : null
+    return count ? { ...counted(out, label), focusedFix: /^FIX_SCOPED=true$/m.test(out) } : null
   }
   // The review waits what is left of 540 s after the gate, under the 600 s Bash timeout; exit 75 reruns the step, and the gate's marker skips it.
   // A finding's full text stays in the step's file; the step prints a short form of the first PAGE, then the header, which the
@@ -394,6 +398,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
       : ''
     let fx = await fixer(`fixer r${r}`, `Review round ${r} left these findings.${focus}`, open, 'Review', focused ? 'sonnet' : 'opus')
     if (focused && fx.handBack && fx.head === head) {
+      await gate('gate Sonnet handoff')
       focused = false
       fx = await fixer(`fixer r${r} (Opus)`, `Review round ${r} left these findings:`, open, 'Review')
     }
@@ -408,7 +413,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     if (small && r === 1) {
       const unread = gatedHead !== head && !open.some((f) => by.get(f.id).action === 'fixed')
       if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
-      else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
+      else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true, fix: focused ? { before: head, file: open[0].file } : null })).lines > SMALL_LINES) {
         small = false
         history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the Opus review`)
       } else last = true
@@ -416,7 +421,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     if (last) {
       if (gatedHead !== head && !still) await gate(`gate r${r}`)
       // The closure check verifies the last fixes and judges every other open finding at the gated commit; round 3, or uncounted for a small change.
-      carried = await verify(r, open, by, reopened, 'Review', focused && still?.files === 1)
+      carried = await verify(r, open, by, reopened, 'Review', focused && still?.focusedFix && still.files === 1)
       const counted3 = r === MAX_ROUNDS - 1
       if (counted3) roundsUsed = MAX_ROUNDS
       reviewedHead = gatedHead

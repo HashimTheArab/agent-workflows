@@ -26,7 +26,6 @@ const src = fs.readFileSync(wf, 'utf8').replace(/^export const meta/m, 'const me
 const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase', 'log', src)
 let head, commits = 0
 const setHead = (h) => fs.writeFileSync(path.join(S.fake, 'head'), head = h) // the PR head the fake gh reports
-setHead('a'.repeat(40))
 const calls = [], prompts = {}, agentTypes = {}, models = {}
 // With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
@@ -34,6 +33,8 @@ const shell = (cmd) => {
     { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
+const realHead = () => shell('git -C ' + JSON.stringify(S.args.wt) + ' rev-parse HEAD').output.trim()
+setHead(S.realHeads ? realHead() : 'a'.repeat(40))
 async function agent(prompt, { label, agentType, model }) {
   calls.push(label)
   models[label] = model
@@ -65,8 +66,13 @@ async function agent(prompt, { label, agentType, model }) {
   if (label === 'size check') return S.size
   if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
   if (fx) {
-    if (fx.commit) setHead(String(++commits).repeat(40))
+    if (fx.commit && !S.realHeads) setHead(String(++commits).repeat(40))
     if (fx.grow) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow} >> a.go && git -c user.name=t -c user.email=t@t commit -qam grow`) // real non-test lines
+    if (fx.edit) {
+      const edit = shell('cd ' + JSON.stringify(S.args.wt) + ' && ' + fx.edit)
+      if (edit.exitCode !== 0) throw new Error(edit.output)
+    }
+    if (S.realHeads) setHead(realHead())
     return { outcome: fx.outcome || 'done', reason: fx.reason || '', head, dispositions: fx.dispositions || [] }
   }
   if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
@@ -203,7 +209,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, gated_head: dict | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", **args) -> dict:
+                     codex_fail: list | None = None, gated_head: dict | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", real_heads: bool = False, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -212,7 +218,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
+            "realHeads": real_heads, "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -228,6 +234,7 @@ class ConvergeBotsTest(unittest.TestCase):
         self.git("reset", "--hard", base)
         (self.wt / "a.go").write_text("a\nb\n")
         self.git("commit", "-qam", "edit one file")
+        starting_head = self.git("rev-parse", "HEAD").strip()
         finding = {"file": "a.go", "line": 1, "title": "bug", "scenario": "trigger"}
         for severity, risk, test, fixer, closure in (
             ("P2", False, "test fix", "sonnet", "sonnet"),
@@ -236,20 +243,36 @@ class ConvergeBotsTest(unittest.TestCase):
             ("P2", True, "test fix", "opus", "opus"),
         ):
             with self.subTest(severity=severity, risk=risk, test=test):
-                out = self.run_workflow([[]], base=base, risk={"risky": risk, "reason": "state" if risk else "none"},
+                out = self.run_workflow([[]], base=base, real_heads=True, risk={"risky": risk, "reason": "state" if risk else "none"},
                                         codex={"1": [{**finding, "severity": severity}]},
-                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test=test)]}})
+                                        fixers={"fixer r1": {"grow": 1, "dispositions": [disp("C1.1", "fixed", test=test)]}})
                 self.assertTrue(out["result"]["ready"], out["result"])
                 self.assertEqual(out["models"]["fixer r1"], fixer)
                 self.assertEqual(out["models"]["closure r1"], closure)
 
-        out = self.run_workflow([[]], base=base, risk={"risky": False, "reason": "none"},
+        out = self.run_workflow([[]], base=base, real_heads=True, risk={"risky": False, "reason": "none"},
                                 codex={"1": [{**finding, "severity": "P2"}]},
                                 fixers={"fixer r1": {"outcome": "blocked", "reason": "needs two production files"},
-                                        "fixer r1 (Opus)": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+                                        "fixer r1 (Opus)": {"grow": 1, "dispositions": [disp("C1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(out["models"]["fixer r1 (Opus)"], "opus")
         self.assertEqual(out["models"]["closure r1"], "opus")
+
+        self.git("reset", "--hard", starting_head)
+        out = self.run_workflow([[]], base=base, real_heads=True, risk={"risky": False, "reason": "none"},
+                                codex={"1": [{**finding, "severity": "P2"}]},
+                                fixers={"fixer r1": {"edit": "git checkout base -- a.go && echo x >> e.go && git commit -qam move",
+                                                      "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(out["models"]["closure r1"], "opus")
+
+        self.git("reset", "--hard", starting_head)
+        out = self.run_workflow([[]], base=base, real_heads=True, risk={"risky": False, "reason": "none"},
+                                codex={"1": [{**finding, "severity": "P2"}]},
+                                fixers={"fixer r1": {"edit": "echo x >> a.go", "outcome": "blocked"}})
+        self.assertFalse(out["result"]["ready"], out["result"])
+        self.assertIn("uncommitted changes", out["result"]["handBack"])
+        self.assertNotIn("fixer r1 (Opus)", out["calls"])
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
