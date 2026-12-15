@@ -392,11 +392,12 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     carried = [...open, ...reopened] // what a failed check below hands back
     // A small change keeps its one round only while the fixed head still qualifies, and only when a claimed fix gives
     // the closure check a reason to read the new commit; otherwise round 2 reviews the fixes.
-    let last = r === MAX_ROUNDS - 1, still = null
-    if (small && r === 1) {
+    const unchangedWide = small && r === 1 && gatedHead === head && first.lines > SMALL_LINES
+    let last = r === MAX_ROUNDS - 1 || unchangedWide, still = null
+    if (small && r === 1 && !last) {
       const unread = gatedHead !== head && !open.some((f) => by.get(f.id).action === 'fixed')
       if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
-      else if (gatedHead !== head && (still = await gate('gate r1', { count: true })).lines > SMALL_LINES) {
+      else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
         small = false
         history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the Opus review`)
       } else last = true
