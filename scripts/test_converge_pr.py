@@ -222,7 +222,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
-    def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
+    def test_codex_host_runs_the_workflow_with_sol_astra_and_opus(self) -> None:
         codex = self.bin / "codex"
         codex.write_text(r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -247,9 +247,6 @@ if "exitCode" in props:
     command = sys.stdin.read().split("600000 ms timeout:\n")[1].split("\nExit 75 means")[0]
     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
     answer = dict(exitCode=result.returncode, output=result.stdout + result.stderr)
-elif "risky" in props:
-    role, model, effort = "review", "gpt-6.2-sol", "high"
-    answer = dict(head=Path(os.environ["FAKE"], "head").read_text(), risky=True, risk="state", findings=[])
 else:
     role, model, effort = "deep", "gpt-6.3-astra", "high"
     assert arg("--sandbox") == "read-only"
@@ -264,6 +261,13 @@ with Path(os.environ["FAKE"], "roles").open("a") as log:
 Path(arg("-o")).write_text(json.dumps(answer))
 """)
         codex.chmod(0o755)
+        claude = self.bin / "claude"
+        claude.write_text("""#!/bin/sh
+[ "$2" = --model ] && [ "$3" = claude-opus-5-5 ] && [ "$5" = high ] || exit 1
+echo review >> "$FAKE/roles"
+jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risky: true, risk: "state", findings: []}}'
+""")
+        claude.chmod(0o755)
         subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
         subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/main"], check=True, capture_output=True)
         head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
@@ -280,7 +284,7 @@ Path(arg("-o")).write_text(json.dumps(answer))
         body = (self.fake / "body.md").read_text()
         self.assertIn("gpt-6.3-astra 0", body)
         self.assertIn(f"Clean head: {head}", body)
-        self.assertNotIn("Opus", body)
+        self.assertIn("Claude Opus 5.5 (high) 0", body)
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(

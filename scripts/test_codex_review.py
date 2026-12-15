@@ -28,7 +28,7 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
 # Answers like `claude -p --output-format json` with the same answer as structured_output, and logs its arguments.
 CLAUDE = """#!/bin/sh
 echo "$*" | tr '\\n' ' ' >> "$FAKE/claude-calls"; echo >> "$FAKE/claude-calls"
-[ ! -f "$FAKE/claude-fails" ] || exit 1
+[ ! -f "$FAKE/claude-fails" ] || { jq -n --rawfile msg "$FAKE/claude-fails" '{is_error:true,result:$msg}'; exit 1; }
 sed "s/HEAD_SHA/$(git rev-parse HEAD)/" "$FAKE/answer.json" | jq -c '{is_error: false, structured_output: .}'
 """
 GH = """#!/bin/sh
@@ -128,14 +128,23 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(self.review().returncode, 3)
         self.assertEqual(len(self.claude_calls()), 1)
 
-    def test_codex_only_uses_astra_even_with_a_cached_claude_review(self) -> None:
-        (self.fake / "limit").write_text("usage limit")
-        self.assertEqual(json.loads(self.review().stdout)["reviewer"], CLAUDE_NAME)
-        r = self.review("--codex-only", "--pr", "1")
+    def test_opus_first_ignores_cached_sol_review(self) -> None:
+        self.assertEqual(json.loads(self.review().stdout)["reviewer"], CODEX_NAME)
+        r = self.review("--opus-first", "--pr", "1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.3-astra"])
-        self.assertIn("gpt-6.3-astra", (self.fake / "body.md").read_text())
-        self.assertEqual(len(self.claude_calls()), 1)
+        self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
+        self.assertIn("Claude Opus 5.5 (high) reviewed", (self.fake / "body.md").read_text())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_opus_first_only_uses_astra_on_limit(self) -> None:
+        (self.fake / "claude-fails").write_text("disconnected")
+        self.assertEqual(self.review("--opus-first").returncode, 3)
+        self.assertEqual(self.calls(), [])
+        (self.fake / "claude-fails").write_text("usage limit")
+        r = self.review("--opus-first")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("gpt-6.3-astra", json.loads(r.stdout)["reviewer"])
+        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.3-astra"])
 
     def test_a_long_review_exits_75_and_a_rerun_collects_it(self) -> None:
         (self.fake / "sleep").write_text("3")

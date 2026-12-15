@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// codex-review <base> [--codex-only] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]: one Codex (gpt-6.2-sol, high) review of the
-// pushed, clean HEAD of the checkout it runs in; when Codex is over its usage or rate limit, and only then, a fresh
-// Claude Opus 5.5 (or Astra with --codex-only) runs the same review. Prints {head, base, since, reviewer, risky, risk, counted, findings};
+// codex-review <base> [--opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
+// Review the pushed, clean HEAD with Sol or, with --opus-first, Opus 5.5. Only usage limits trigger a fallback. Prints {head, base, since, reviewer, risky, risk, counted, findings};
 // reviewer names the one that ran, and counted leaves out P3. --since reviews only what changed after that commit.
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
 // Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
@@ -10,8 +9,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 
-const MODEL = 'gpt-6.2-sol', ASTRA = 'gpt-6.3-astra', FALLBACK = 'claude-opus-5-5'
-const NAMES = { astra: `Codex (${ASTRA}, high, Sol was over its usage limit)`, codex: `Codex (${MODEL}, high)`, claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
+const MODEL = 'gpt-6.2-sol', ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
+const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
 const SMALL_LINES = 50
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
@@ -30,11 +29,11 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (['--since', '--pr', '--wait', '--now'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
-  else if (a[i] === '--codex-only') o.codexOnly = true
+  else if (a[i] === '--opus-first') o.opusFirst = true
   else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
-if (o._.length !== 1) die(2, 'usage: codex-review <base> [--codex-only] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+if (o._.length !== 1) die(2, 'usage: codex-review <base> [--opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 
 const root = git('rev-parse', '--show-toplevel')
 const sha = (r) => git('rev-parse', '--verify', '--end-of-options', `${r}^{commit}`)
@@ -43,7 +42,7 @@ const head = o['--now'] ? sha(o['--now']) : git('rev-parse', 'HEAD')
 if (!o['--now'] && git('status', '--porcelain')) die(2, 'commit first: the checkout has uncommitted changes')
 if (!o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
-const dir = path.join(git('rev-parse', '--path-format=absolute', '--git-common-dir'), o.codexOnly ? 'codex-review-only' : 'codex-review', [head, base, since].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
+const dir = path.join(git('rev-parse', '--path-format=absolute', '--git-common-dir'), o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
@@ -64,40 +63,45 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   fs.writeFileSync(at('schema.json'), JSON.stringify(REVIEW))
   // An empty, prose or wrong-commit answer is no review.
   const usable = (v) => v && v.head === head && Array.isArray(v.findings) ? v : null
-  const parse = (text, pick = (v) => v) => { try { return usable(pick(JSON.parse(text))) } catch { return null } }
-  let reviewer = 'codex'
-  const review = (model, name) => {
+  const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
+  const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
+  const codex = (model, name) => {
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
     const log = fs.openSync(at(`${name}.log`), 'w')
     const c = spawnSync('codex', ['exec', '--sandbox', 'read-only', '-m', model, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', answer, '--', prompt],
       { stdio: ['ignore', 'ignore', log], timeout: 3 * 3600000 })
     fs.closeSync(log)
-    return c.status === 0 ? parse(read(answer)) : null
+    const result = c.status === 0 ? usable(parse(read(answer))) : null
+    return { result, limited: !result && limit.test(read(at(`${name}.log`))) }
   }
-  let r = review(MODEL, reviewer)
-  const limited = !r && /usage limit|rate.?limit|too many requests|\b429\b/i.test(read(at('codex.log')))
-  if (limited && o.codexOnly) {
-    reviewer = 'astra'
-    r = review(ASTRA, reviewer)
-  } else if (limited) {
+  const opus = () => {
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
     // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
-    reviewer = 'claude'
-    const c = spawnSync('claude', ['-p', '--model', FALLBACK, '--effort', 'high', '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
+    const c = spawnSync('claude', ['-p', '--model', OPUS, '--effort', 'high', '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
       '--restricted', '--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob,Bash',
       '--allowedTools', 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(git status:*)', '--', prompt],
     { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', fs.openSync(at('claude.log'), 'w')], timeout: 3 * 3600000 })
-    r = c.status === 0 ? parse(c.stdout, (v) => v.structured_output) : null
+    const response = parse(c.stdout)
+    const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
+    const error = response?.is_error ? response.result : response ? '' : c.stdout
+    return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
+  }
+  const { result, limited } = o.opusFirst ? opus() : codex(MODEL, 'codex')
+  let reviewer = o.opusFirst ? 'opus' : 'codex'
+  let r = result
+  if (limited) {
+    reviewer = o.opusFirst ? 'astra' : 'claude'
+    r = o.opusFirst ? codex(ASTRA, reviewer).result : opus().result
   }
   spawnSync('git', ['worktree', 'remove', '--force', tree])
-  if (!r) die(3, `no usable review${limited ? ` (Sol was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
+  if (!r) die(3, `no usable review${limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   console.log(JSON.stringify({ head, base, since, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${head} ${base} ${since} ${MODEL}`
+const key = `${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -110,7 +114,7 @@ if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another re
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   for (const f of ['exit', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(o.codexOnly ? ['--codex-only'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }

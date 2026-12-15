@@ -25,7 +25,7 @@ const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:revie
 // The same script a small change's session runs; it ships in the marketplace checkout, beside this plugin.
 const host = typeof codexHost === 'undefined' ? null : codexHost
 const DEEP = host ? host.deep : 'Opus'
-const REVIEWER = host ? `${q(host.reviewer)} --codex-only` : '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
+const REVIEWER = host ? `${q(host.reviewer)} --opus-first` : '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
@@ -229,14 +229,14 @@ That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` fo
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
 
-  // ---- Round 1's reviews. Codex judges the risk: a change of at most 50 non-test lines it calls low-risk gets only Codex.
+  // ---- Round 1's reviews. The independent reviewer judges risk and reviews small, low-risk changes alone.
   // A bigger one starts the size check and both reviews together; a size rewrite reviews its new head again.
   let cx, dp = [], est = null, at = first, small = false, reviewFrom = 0
   const before = first.lines
   if (before <= SMALL_LINES) {
     cx = await codex('codex r1')
     small = !cx.risky
-    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, Codex review only, one round` : `Not small: ${said(first)}, ${cx.risk}`)
+    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, ${cx.reviewer} review only, one round` : `Not small: ${said(first)}, ${cx.risk}`)
     if (!small) [est, dp] = await all(async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   } else {
     history.push(`Not small: ${said(first)}, over ${SMALL_LINES}`)
