@@ -42,7 +42,8 @@ const head = o['--now'] ? sha(o['--now']) : git('rev-parse', 'HEAD')
 if (!o['--now'] && git('status', '--porcelain')) die(2, 'commit first: the checkout has uncommitted changes')
 if (!o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
-const dir = path.join(git('rev-parse', '--path-format=absolute', '--git-common-dir'), o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
+const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
+const dir = path.join(common, o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
@@ -106,9 +107,13 @@ const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
 fs.mkdirSync(dir, { recursive: true })
-const lock = fs.openSync(at('lock'), 'a')
-const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
-if (held.status !== 0) die(2, `could not lock ${at('lock')}${held.error ? `: ${held.error.message}` : ''}`)
+function acquire(file) {
+  const lock = fs.openSync(file, 'a')
+  const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
+  if (held.status !== 0) die(2, `could not lock ${file}${held.error ? `: ${held.error.message}` : ''}`)
+  return lock
+}
+const lock = acquire(at('lock'))
 const same = read(at('key')) === key
 if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
@@ -128,6 +133,7 @@ const code = Number(read(at('exit')))
 if (code !== 0) { fs.writeFileSync(at('seen'), 'yes'); die(code, `${read(at('out')).slice(-1500)}\n${read(at('log')).slice(-2500)}`) }
 const out = read(at('out')).trim()
 if (o['--pr']) {
+  const bodyLock = acquire(path.join(common, 'codex-review-body.lock'))
   const v = JSON.parse(out)
   const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
@@ -139,6 +145,7 @@ if (o['--pr']) {
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
   // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
   const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^.* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
+  if (used && !prev) die(2, 'this PR already has a workflow review; the owner decides what runs next')
   const again = !o.last && used === 1 && prev === head
   if (used >= 2 || (o.last && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
@@ -150,13 +157,14 @@ if (o['--pr']) {
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again ? used : used + 1} of 3.`].filter(Boolean)
   const section = [START, '### Review', '', said, ...lines, ...size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
-  if (prev === head && old !== section) die(2, 'this head already has a different review; preserve it until the fix is pushed')
-  if (old === section) {
-    console.log(out)
-    process.exit(0)
+  if (prev === head && old !== section && !old.split('\n').includes(`Clean head: ${head}`)) {
+    die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
-  const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
-  fs.writeFileSync(at('body.md'), next)
-  run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
+  if (old !== section) {
+    const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
+    fs.writeFileSync(at('body.md'), next)
+    run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
+  }
+  fs.closeSync(bodyLock)
 }
 console.log(out)

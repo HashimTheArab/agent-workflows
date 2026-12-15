@@ -307,6 +307,16 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
                 self.assertEqual([f["id"] for f in result["open"]], ["D1.1"])
                 self.assertIn("Clean head: none yet", result["review"])
 
+    def test_failed_arbitration_does_not_publish_partial_closures(self) -> None:
+        bug = {"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}
+        out = self.run_workflow(
+            [[]], deep={"1": [bug, {**bug, "title": "other"}]}, arbiter={},
+            fixers={"fixer r1": {"dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}},
+        )
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual(out["result"]["fixed"], [])
+        self.assertEqual([f["id"] for f in out["result"]["open"]], ["D1.1", "D1.2"])
+
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
             [[thread(1, "**Undo this**")]],

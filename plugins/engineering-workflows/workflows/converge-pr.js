@@ -349,6 +349,12 @@ No fix is claimed for these: ${JSON.stringify(stale)}
 For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),
     ])
+    disputed.forEach((f, i) => {
+      const v = must(verdicts[i], `arbiter ${f.id}`)
+      if (!VERDICT.properties.verdict.enum.includes(v.verdict) || typeof v.reason !== 'string' || !v.reason.trim()) {
+        throw new Error(`arbiter ${f.id} returned an invalid verdict or missing reason`)
+      }
+    })
     const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
     const left = []
     for (const f of claims) {
@@ -362,10 +368,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
       else left.push({ ...f, scenario: `${f.scenario} [closure at HEAD: ${c ? c.reason : 'not checked'}]` })
     }
     disputed.forEach((f, i) => {
-      const v = must(verdicts[i], `arbiter ${f.id}`)
-      if (!VERDICT.properties.verdict.enum.includes(v.verdict) || typeof v.reason !== 'string' || !v.reason.trim()) {
-        throw new Error(`arbiter ${f.id} returned an invalid verdict or missing reason`)
-      }
+      const v = verdicts[i]
       if (v.verdict === 'finding-stands') left.push({ ...f, mustFix: true, scenario: `${f.scenario} [arbiter: ${v.reason}]` })
       else rejected.push(`${brief(f)}: ${by.get(f.id).reason} (arbiter agreed: ${v.reason})`)
     })

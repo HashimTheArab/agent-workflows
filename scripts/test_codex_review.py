@@ -283,6 +283,28 @@ exec {real} "$@"
         self.assertEqual(self.review("--opus-first", "--pr", "1", "--last").returncode, 0)
         self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
 
+    def test_changing_reviewers_can_revoke_a_clean_head(self) -> None:
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.assertIn(f"Clean head: {self.git('rev-parse', 'HEAD')}", (self.fake / "body.md").read_text())
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
+    def test_concurrent_hosts_preserve_a_blocking_review(self) -> None:
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review().returncode, 0)
+        self.answer([])
+        self.assertEqual(self.review("--opus-first").returncode, 0)
+        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5"', 'grep -q "Claude Opus" "$5" && sleep 1; cp "$5"')
+                                            .replace("baseRefOid: $o}' ;;", "baseRefOid: $o}'; sleep 1 ;;"))
+        runs = [subprocess.Popen(["node", SCRIPT, self.base, "--pr", "1", *flags], cwd=self.wt, env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for flags in ([], ["--opus-first"])]
+        for run in runs:
+            run.communicate(timeout=15)
+        self.assertEqual(runs[0].returncode, 0)
+        self.assertIn(runs[1].returncode, [0, 2])
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
         self.answer([P2])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
@@ -297,8 +319,9 @@ exec {real} "$@"
         (self.fake / "body.md").write_text("Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\nRound 1 at abcdef012345: Codex 1, 1 to fix.\n"
                                            "Rounds used: 1 of 3. Handed back: findings still open\nClean head: none yet\n<!-- converge-pr:review:end -->\n")
         before = (self.fake / "body.md").read_text()
-        self.answer([P2])
+        self.answer([])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        self.assertEqual(self.review("--pr", "1", "--opus-first").returncode, 2)
         self.assertEqual((self.fake / "body.md").read_text(), before)
 
     def test_leaving_the_small_path_keeps_the_rounds_used(self) -> None:
