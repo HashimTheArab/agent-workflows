@@ -42,7 +42,9 @@ const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejec
 const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) })
 
 const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
-const opus = (prompt, label, schema, phase) => agent(prompt, { label, model: 'opus', effort: 'high', schema, phase })
+// A subagent's prompt cache lasts 5 minutes, so a longer foreground wait pays for the whole context again.
+const WAITS = 'Limit each foreground wait to 4 minutes (Bash timeout 240000 ms for foreground calls only). Start anything that may take longer, such as the gate, once in the background without a 4-minute cap, then check on that same job in bounded 3–4 minute intervals (no rapid polling or sleep loops) until it finishes. Confirm its final exit status, never restart it merely because a wait expired, and never return while a job you still need is running.'
+const opus = (prompt, label, schema, phase) => agent(host ? prompt : `${prompt}\n${WAITS}`, { label, model: 'opus', effort: 'high', schema, phase })
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
@@ -55,8 +57,9 @@ const all = async (...fns) => {
 }
 
 async function sh(label, cmd, phase) {
+  if (host?.sh) return must(await host.sh(label, cmd, phase), label)
   return must(await agent(`You run one step of a scripted workflow. Do exactly this and nothing else; never fix or interpret anything.
-Run this command with ${host ? 'bash via your shell tool' : 'the Bash tool'} and a 600000 ms timeout:
+Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
 Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)

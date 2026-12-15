@@ -79,10 +79,12 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   const opus = () => {
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
     // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
+    const log = fs.openSync(at('claude.log'), 'w')
     const c = spawnSync('claude', ['-p', '--model', OPUS, '--effort', 'high', '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
       '--restricted', '--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob,Bash',
       '--allowedTools', 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(git status:*)', '--', prompt],
-    { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', fs.openSync(at('claude.log'), 'w')], timeout: 3 * 3600000 })
+    { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', log], timeout: 3 * 3600000 })
+    fs.closeSync(log)
     const response = parse(c.stdout)
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
     const error = response?.is_error ? response.result : response ? '' : c.stdout
@@ -147,17 +149,20 @@ if (o['--pr']) {
   const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^.* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
   if (used && !prev) die(2, 'this PR already has a workflow review; the owner decides what runs next')
   const again = !o.last && used === 1 && prev === head
-  if (used >= 2 || (o.last && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
+  const cleanBefore = old.split('\n').includes(`Clean head: ${head}`)
+  const revoke = used >= 2 && prev === head && cleanBefore
+  if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
   const small = n <= SMALL_LINES && !v.risky
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and only a P0 or P1 keeps the head unclean.
-  const blocks = o.last ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
+  const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1') : v.counted > 0
+  if (revoke && !(blocks || since || !small)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
-  const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again ? used : used + 1} of 3.`].filter(Boolean)
+  const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
   const section = [START, '### Review', '', said, ...lines, ...size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
-  if (prev === head && old !== section && !old.split('\n').includes(`Clean head: ${head}`)) {
+  if (prev === head && old !== section && !cleanBefore) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
   if (old !== section) {

@@ -290,6 +290,23 @@ exec {real} "$@"
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
 
+    def test_late_blocker_can_revoke_a_clean_last_review(self) -> None:
+        self.answer([P2])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        (self.wt / "a.go").write_text("fixed\n")
+        head = self.commit("fix")
+        self.answer([])
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
+        # Another clean review cannot run an extra round once both small-change reviews are used.
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 2)
+        self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
+        # A blocking P1 on that same head revokes readiness without incrementing rounds past 2.
+        shutil.rmtree(Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "opus-review")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
     def test_concurrent_hosts_preserve_a_blocking_review(self) -> None:
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review().returncode, 0)

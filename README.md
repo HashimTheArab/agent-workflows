@@ -23,7 +23,7 @@ Both use [the same workflow](plugins/engineering-workflows/workflows/converge-pr
 | Role | Claude Code | Codex |
 | --- | --- | --- |
 | Size check, deep review, rewrite, fixes, closure and arbitration | Opus, high | GPT-6.3 Astra, high |
-| Shell steps | Sonnet, low | GPT-6.2 Sol, low |
+| Shell steps | Sonnet, low | Direct bash (Node) |
 | Independent review | GPT-6.2 Sol, high | Opus 5.5, high |
 | Independent review on a usage limit | Opus 5.5, high | GPT-6.3 Astra, high |
 
@@ -35,9 +35,9 @@ jq -n --arg wt "$PWD" '{wt: $wt, base: "main", pr: 123, gate: "warmrack run -- n
   node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
 ```
 
-Codex starts fresh `codex exec` sessions and uses the signed-in `claude` CLI for independent reviews. The size and code reviews
-run read-only. Check that standalone `codex exec` sessions have network access and can write to the worktree
-and Git directory, run the gate, push and edit the PR. A permission granted only to the parent session does
+Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps, and uses the signed-in `claude` CLI for independent reviews. The size and code reviews
+run read-only. Check that standalone `codex exec` sessions can write to the worktree
+and Git directory, run the gate, and push, and that Node has access to Git, the network, and `gh`. A permission granted only to the parent session does
 not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
 stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
 

@@ -222,10 +222,10 @@ class ConvergeBotsTest(unittest.TestCase):
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
-    def test_codex_host_runs_the_workflow_with_sol_astra_and_opus(self) -> None:
+    def test_codex_host_runs_the_workflow_with_astra_and_opus(self) -> None:
         codex = self.bin / "codex"
         codex.write_text(r"""#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys
 from pathlib import Path
 
 def arg(flag):
@@ -239,22 +239,51 @@ def check_schema(s):
     if s["type"] == "array":
         check_schema(s["items"])
 
+prompt = sys.stdin.read()
+assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
 schema = json.loads(Path(arg("--output-schema")).read_text())
 check_schema(schema)
 props = schema["properties"]
-if "exitCode" in props:
-    role, model, effort = "shell", "gpt-6.2-sol", "low"
-    command = sys.stdin.read().split("600000 ms timeout:\n")[1].split("\nExit 75 means")[0]
-    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
-    answer = dict(exitCode=result.returncode, output=result.stdout + result.stderr)
-else:
-    role, model, effort = "deep", "gpt-6.3-astra", "high"
+assert "exitCode" not in props, "shell steps should run directly in Node, not via codex exec"
+model, effort = "gpt-6.3-astra", "high"
+if "smallestLines" in props:
+    role = "size"
     assert arg("--sandbox") == "read-only"
-    if "smallestLines" in props:
-        role = "size"
-        answer = dict(smallestLines=1, design="", elsewhere=False, where="", elsewhereLines=0, cuts=[])
-    else:
-        answer = dict(findings=[])
+    answer = dict(smallestLines=1, design="", elsewhere=False, where="", elsewhereLines=0, cuts=[])
+elif "findings" in props:
+    role = "deep"
+    assert arg("--sandbox") == "read-only"
+    first = not Path(os.environ["FAKE"], "deep-seen").exists()
+    Path(os.environ["FAKE"], "deep-seen").write_text("1")
+    answer = dict(findings=[
+        dict(severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
+        dict(severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+    ] if first else [])
+elif "dispositions" in props:
+    role = "fixer"
+    assert "--sandbox" not in sys.argv
+    wt = Path(arg("-C"))
+    (wt / "a.go").write_text("fixed\n")
+    subprocess.run(["git", "-C", str(wt), "add", "a.go"], check=True)
+    subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix"], check=True)
+    subprocess.run(["git", "-C", str(wt), "push", "-q"], check=True)
+    head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+    Path(os.environ["FAKE"], "head").write_text(head)
+    threads = Path(os.environ["FAKE"], "threads.json")
+    threads.write_text(re.sub(r'"headRefOid":\s*"[0-9a-f]{40}"', f'"headRefOid": "{head}"', threads.read_text()))
+    answer = dict(outcome="done", reason="ok", head=head, dispositions=[
+        dict(id="D1.1", action="rejected", reason="not real", test="", causedBy=""),
+        dict(id="D1.2", action="fixed", reason="fixed", test="t", causedBy=""),
+    ])
+elif "results" in props:
+    role = "closure"
+    ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
+    answer = dict(results=[dict(id=i, closed=True, reason="ok") for i in ids])
+elif "verdict" in props:
+    role = "arbiter"
+    answer = dict(verdict="rejection-valid", reason="confirmed")
+else:
+    raise AssertionError(f"unexpected schema: {props}")
 assert arg("-m") == model and arg("-c") == f'model_reasoning_effort="{effort}"'
 with Path(os.environ["FAKE"], "roles").open("a") as log:
     print(role, file=log)
@@ -279,11 +308,12 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
                              env=env, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
-        self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"shell", "review", "size", "deep"})
+        self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"review", "size", "deep", "fixer", "closure", "arbiter"})
         self.assertTrue(json.loads(run.stdout)["ready"])
+        final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         body = (self.fake / "body.md").read_text()
-        self.assertIn("gpt-6.3-astra 0", body)
-        self.assertIn(f"Clean head: {head}", body)
+        self.assertIn("gpt-6.3-astra 2", body)
+        self.assertIn(f"Clean head: {final_head}", body)
         self.assertIn("Claude Opus 5.5 (high) 0", body)
 
         (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
@@ -587,6 +617,16 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
                                 fixers={"fixer r1": {"commit": True, "dispositions": [
                                     disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}})
         self.assertIn("D1.2 P2 a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
+
+    def test_every_judging_agent_is_told_to_keep_waits_under_the_cache_lifetime(self) -> None:
+        out = self.run_workflow([[thread(1, "**A**")]], base=self.size_repo(), skipSizeCheck=False, size={**SIZE, "smallestLines": 1},
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "a", "scenario": "s"},
+                                            {"severity": "P1", "file": "a.go", "title": "b", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]},
+                                        "bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        for label in ("size check", "deep review r1", "fixer r1", "closure r1", "arbiter D1.2", "bot fixer"):
+            self.assertIn("240000 ms for foreground calls only", out["prompts"][label], label)
+            self.assertIn("Confirm its final exit status", out["prompts"][label], label)
 
     def size_repo(self, extra: int = 0) -> str:
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
