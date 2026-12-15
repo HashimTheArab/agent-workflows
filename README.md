@@ -55,9 +55,10 @@ stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
 - [`scripts/codex-review.js`](scripts/codex-review.js): the one independent review a small change gets from the session
   that built it, and the review `converge-pr` runs each round. The Codex runner passes `--opus-first` automatically.
   In Codex, include it on standalone reviews and reruns too. Each host caches its results separately.
-  The output names the reviewer that ran. `--pr <n>` writes the
-  result into the PR body, with `Clean head:` naming HEAD only for a small, low-risk change with nothing counted, or,
-  on the one `--last` re-review of a fixed head, with no P0 or P1 left. Needs `node`, `perl`, `git`, the `codex` CLI and, for `--pr`, `gh`.
+  The output names the reviewer that ran. `--pr <n>` records the result in the PR body. A first-pass correctness
+  finding sends the unchanged head to `converge-pr` for verification; other small changes get `Clean head:` naming HEAD
+  only when nothing counts or, on the one `--last` re-review of a fixed head, when no P0, P1 or correctness risk is
+  left. Needs `node`, `perl`, `git`, the `codex` CLI and, for `--pr`, `gh`.
 
 ## Principles
 

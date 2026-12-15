@@ -34,13 +34,15 @@ const shell = (cmd) => {
     { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
-async function agent(prompt, { label, agentType }) {
+async function agent(prompt, { label, agentType, schema }) {
   calls.push(label)
   if (agentType) agentTypes[label] = agentType
   prompts[label] = prompt
   if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
+  if (label === 'bot fixer' && !schema.properties.dispositions.items.required.includes('correctness')) throw new Error('bot schema permits missing correctness')
+  const rewritten = calls.includes('size rewrite') && /^((codex|deep review) r1)/.test(label)
   // Shell steps run for real; a Codex review answers through the fake reviewer script with this round's findings.
   if (/^(fetch base|read bots|read bot threads|reply to bot threads|write PR body|gate |codex r|read codex r)/.test(label)) {
     if (label === 'read bots') {
@@ -50,9 +52,9 @@ async function agent(prompt, { label, agentType }) {
     }
     const c = label.match(/^codex r(\d)/)
     if (c) {
-      const findings = (S.codex || {})[c[1]] || [], risk = S.risk || { risky: true, reason: 'changes state' }
+      const findings = ((S.codex || {})[rewritten ? 'rewrite' : c[1]] || []).map((f) => ({ correctness: false, ...f })), risk = S.risk || { risky: true, reason: 'changes state' }
       fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
-        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.severity !== 'P3').length, findings }))
+        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
     }
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
     // The commit the fake PR is at, or the one a scenario says the gate saw before HEAD moved.
@@ -62,7 +64,7 @@ async function agent(prompt, { label, agentType }) {
     return r
   }
   if (label === 'size check') return S.size
-  if (/^deep review r(\d)/.test(label)) return { findings: (S.deep || {})[label.slice(-1)] || [] }
+  if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[rewritten ? 'rewrite' : label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
   if (fx) {
     if (fx.commit) setHead(String(++commits).repeat(40))
     if (fx.grow) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow} >> a.go && git -c user.name=t -c user.email=t@t commit -qam grow`) // real non-test lines
@@ -155,7 +157,7 @@ def auth_server(test: unittest.TestCase, repo: Path | None = None, moved: str = 
 
 
 def disp(id_: str, action: str, **extra) -> dict:
-    return {"id": id_, "action": action, "reason": f"{action} {id_}", **extra}
+    return {"id": id_, "action": action, "reason": f"{action} {id_}", "correctness": False, **extra}
 
 
 @unittest.skipUnless(shutil.which("node") and shutil.which("jq") and shutil.which("git"), "needs node, jq and git")
@@ -256,8 +258,8 @@ elif "findings" in props:
     first = not Path(os.environ["FAKE"], "deep-seen").exists()
     Path(os.environ["FAKE"], "deep-seen").write_text("1")
     answer = dict(findings=[
-        dict(severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
-        dict(severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+        dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
+        dict(correctness=False, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
     ] if first else [])
 elif "dispositions" in props:
     role = "fixer"
@@ -272,8 +274,8 @@ elif "dispositions" in props:
     threads = Path(os.environ["FAKE"], "threads.json")
     threads.write_text(re.sub(r'"headRefOid":\s*"[0-9a-f]{40}"', f'"headRefOid": "{head}"', threads.read_text()))
     answer = dict(outcome="done", reason="ok", head=head, dispositions=[
-        dict(id="D1.1", action="rejected", reason="not real", test="", causedBy=""),
-        dict(id="D1.2", action="fixed", reason="fixed", test="t", causedBy=""),
+        dict(id="D1.1", correctness=True, action="rejected", reason="not real", test="", causedBy=""),
+        dict(id="D1.2", correctness=False, action="fixed", reason="fixed", test="t", causedBy=""),
     ])
 elif "results" in props:
     role = "closure"
@@ -359,6 +361,14 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         self.assertIn("D1.1", [f["id"] for f in r["open"]])
         self.assertFalse(any(f.startswith("D1.1") for f in r["fixed"]))
 
+    def test_reverting_a_low_priority_correctness_fix_reopens_it(self) -> None:
+        out = self.run_workflow([[thread(1, "**Undo**")]],
+                                deep={"1": [{"severity": "P3", "correctness": True, "file": "a.go", "title": "loss", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
+                                        "bot fixer": {"commit": True, "dispositions": [disp("B1", "reverted", causedBy="D1.1")]}})
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual([f["id"] for f in out["result"]["open"]], ["D1.1"])
+
     def test_p1_bot_thread_is_not_parked_as_follow_up(self) -> None:
         out = self.run_workflow([[thread(1, "_Major_ **Race**")]], replyBots=True,
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
@@ -375,9 +385,15 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         self.assertTrue(out["result"]["ready"])
         self.assertEqual(len(self.mutations()), 1)
 
-    def test_nit_threads_are_listed_without_a_fixer(self) -> None:
-        out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True)
-        self.assertNotIn("bot fixer", out["calls"])
+    def test_bot_priority_alone_cannot_clear_a_correctness_finding(self) -> None:
+        out = self.run_workflow([[thread(1, "_🧹 Nitpick_\n\n**Lost write**")]], replyBots=True,
+                                fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up", correctness=True)]}})
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual(self.mutations(), [])
+
+    def test_cosmetic_bot_nits_are_listed_after_triage(self) -> None:
+        out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True,
+                                fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
         self.assertTrue(out["result"]["ready"])
         self.assertTrue(any("Rename x" in f for f in out["result"]["followUps"]))
 
@@ -425,7 +441,8 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
 
     def test_bot_fix_head_is_the_clean_head(self) -> None:
         out = self.run_workflow([[thread(1, "**A**"), thread(2, "_🧹 Nitpick_\n\n**Rename y**")]],
-                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t"),
+                                                                                    disp("B2", "follow-up")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
         # The record names the head the bot fix moved to, which the closure check verified.
@@ -543,6 +560,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
                                         "fixer r2": {"commit": True, "dispositions": [disp("D2.1", "fixed", test="t")]}})
         r = out["result"]
         self.assertIn("worktree add --detach <tmp> " + "2" * 40, out["prompts"]["closure r2"])
+        self.assertIn("any new correctness risk for a permitted caller", out["prompts"]["closure r2"])
         self.assertEqual(r["reviewedHead"], "2" * 40)
         self.assertIn("Round 3 (verify only) at 222222222222", r["review"])
         self.assertIn("the PR head is " + "f" * 40 + ", not the reviewed " + "2" * 40, r["handBack"])
@@ -610,6 +628,43 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "rejected"), disp("B2", "rejected")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(len(self.mutations()), 2)
+
+    def test_correctness_at_p3_requires_evidence_from_both_reviewers(self) -> None:
+        nit = {"severity": "P3", "correctness": False, "file": "a.go", "title": "nit", "scenario": "s"}
+        risk = {**nit, "correctness": True, "title": "A second record overwrites the first"}
+        out = self.run_workflow([[]], codex={"1": [nit] * 10 + [risk]}, deep={"1": [risk]},
+                                fixers={"fixer r1": {"dispositions": [disp("C1.11", "rejected"), disp("D1.1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("arbiter")), ["arbiter C1.11", "arbiter D1.1"])
+        self.assertIn("[correctness] A second record overwrites the first", out["result"]["review"])
+        self.assertEqual(len(out["result"]["followUps"]), 10)
+
+    def test_standalone_risk_survives_a_cache_miss(self) -> None:
+        body = ("<!-- converge-pr:review:start -->\n### Review\n"
+                "- [P3] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
+                "<!-- converge-pr:review:end -->\n")
+        failed = self.run_workflow([[]], body=body, codex_fail=["codex r1"])
+        self.assertFalse(failed["result"]["ready"])
+        self.assertEqual((self.fake / "body.md").read_text(), body)
+        out = self.run_workflow([[]], body=body, risk={"risky": False, "reason": "none"},
+                                fixers={"fixer r1": {"outcome": "blocked"}})
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("Shared records overlap", out["prompts"]["fixer r1"])
+        self.assertIn("Shared records overlap", out["result"]["review"])
+
+    def test_the_fixer_can_identify_a_missed_correctness_risk(self) -> None:
+        out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "loss", "scenario": "s"}]},
+                                fixers={"fixer r1": {"dispositions": [disp("D1.1", "rejected", correctness=True)]}})
+        self.assertIn("arbiter D1.1", out["calls"])
+
+    def test_a_correctness_follow_up_cannot_clear_the_head(self) -> None:
+        risk = {"severity": "P3", "correctness": True, "file": "a.go", "title": "Adjacent data overwritten", "scenario": "s"}
+        out = self.run_workflow([[]], codex={"1": [risk]},
+                                fixers={"fixer r1": {"dispositions": [disp("C1.1", "follow-up")]},
+                                        "fixer r2": {"outcome": "blocked"}})
+        self.assertFalse(out["result"]["ready"], out)
+        self.assertIn("Clean head: none yet", out["result"]["review"])
+        self.assertIn("[correctness] Adjacent data overwritten", out["result"]["review"])
 
     def test_round_two_reviewer_sees_rejections(self) -> None:
         out = self.run_workflow([[]], deep={"1": [{"severity": "P2", "file": "a.go", "title": "a", "scenario": "s"},
@@ -789,6 +844,72 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
             self.assertIn('"severity": "P2"', judged)
             self.assertIn(f"inline the helper [rewrite refused: {why}]", judged)
             self.assertIn('"title": "Needless complexity: drop x"', judged)
+
+    def test_rewrite_keeps_both_reviewers_correctness_findings(self) -> None:
+        risk = {"severity": "P3", "correctness": True, "file": "a.go", "title": "overlap", "scenario": "s"}
+        out = self.run_workflow([[]], base=self.size_repo(extra=47), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},
+                                codex={"1": [risk]}, deep={"1": [{**risk, "title": "retained result"}]},
+                                fixers={"size rewrite": {"commit": True, "dispositions": [disp("size", "fixed")]},
+                                        "fixer r1": {"dispositions": [disp("C1a.1", "rejected"), disp("D1a.1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        for id_ in ("C1a.1", "D1a.1"):
+            self.assertIn(f"arbiter {id_}", out["calls"])
+            self.assertIn('"before":"' + "a" * 40 + '"', out["prompts"][f"arbiter {id_}"])
+        self.assertIn("converge-codex-r1.json", out["prompts"]["arbiter C1a.1"])
+        self.assertIn("retained result", out["prompts"]["arbiter D1a.1"])
+
+    def test_failed_rewrite_retry_preserves_original_correctness_findings(self) -> None:
+        prior_body = ("<!-- converge-pr:review:start -->\n### Review\n"
+                      "- [P3] [correctness] Earlier standalone risk (b.go:9)\nClean head: none yet\n"
+                      "<!-- converge-pr:review:end -->\n")
+        risk = {"severity": "P3", "correctness": True, "file": "a.go", "title": "overlap", "scenario": "s"}
+        failed = self.run_workflow([[]], base=self.size_repo(extra=47), body=prior_body, skipSizeCheck=False,
+                                   size={**SIZE, "smallestLines": 20},
+                                   codex={"1": [risk]}, deep={"1": [{**risk, "title": "retained result"}]},
+                                   codex_fail=["codex r1 after rewrite"],
+                                   fixers={"size rewrite": {"commit": True, "dispositions": [disp("size", "fixed")]}})
+        self.assertFalse(failed["result"]["ready"])
+        self.assertEqual(failed["result"]["roundsUsed"], 0)
+        saved_body = (self.fake / "body.md").read_text()
+        self.assertIn("overlap", saved_body)
+        self.assertIn("retained result", saved_body)
+        self.assertIn("Earlier standalone risk", saved_body)
+        retried = self.run_workflow([[]], body=saved_body, risk={"risky": False, "reason": "none"},
+                                    fixers={"fixer r1": {"outcome": "blocked"}})
+        self.assertFalse(retried["result"]["ready"])
+        self.assertIn("overlap", retried["prompts"]["fixer r1"])
+        self.assertIn("retained result", retried["prompts"]["fixer r1"])
+        self.assertIn("Earlier standalone risk", retried["prompts"]["fixer r1"])
+        self.assertNotIn("(prior review)", retried["prompts"]["fixer r1"])
+
+    def test_placement_handoff_preserves_prior_and_current_correctness_findings(self) -> None:
+        prior_body = ("<!-- converge-pr:review:start -->\n### Review\n"
+                      "- [P3] [correctness] Earlier standalone risk (b.go:9)\nClean head: none yet\n"
+                      "<!-- converge-pr:review:end -->\n")
+        current = {"severity": "P3", "correctness": True, "file": "a.go", "title": "current risk", "scenario": "s"}
+        handed = self.run_workflow([[]], base=self.size_repo(), body=prior_body, skipSizeCheck=False,
+                                   size={**SIZE, "elsewhere": True, "where": "the API", "elsewhereLines": 0},
+                                   deep={"1": [current]})
+        self.assertIn("belongs elsewhere", handed["result"]["handBack"])
+        saved_body = (self.fake / "body.md").read_text()
+        self.assertIn("Earlier standalone risk", saved_body)
+        self.assertIn("current risk", saved_body)
+        retried = self.run_workflow([[]], body=saved_body, risk={"risky": False, "reason": "none"},
+                                    fixers={"fixer r1": {"outcome": "blocked"}})
+        self.assertFalse(retried["result"]["ready"])
+        self.assertIn("Earlier standalone risk", retried["prompts"]["fixer r1"])
+        self.assertIn("current risk", retried["prompts"]["fixer r1"])
+
+    def test_duplicate_dispositions_cannot_overwrite_correctness_classification(self) -> None:
+        out = self.run_workflow(
+            [[thread(1, "_🧹 Nitpick_\n\n**Lost write**")]],
+            fixers={"bot fixer": {"dispositions": [
+                disp("B1", "rejected", correctness=True),
+                disp("B1", "follow-up", correctness=False),
+            ]}},
+        )
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("duplicated B1", out["result"]["handBack"])
 
     def test_a_failed_review_after_the_rewrite_keeps_its_disposition(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},
