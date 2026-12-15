@@ -925,10 +925,10 @@ exec {shutil.which("git")} "$@"
     def test_small_change_that_grows_gets_round_two(self) -> None:
         p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
-                                codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 75, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+                                codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 50, "dispositions": [disp("C1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertIn("deep review r2", out["calls"])
-        self.assertIn("No longer small after round 1 fixes: 76 non-test lines (76 added, 0 deleted, 50 moved; 2 files), over 75; round 2 adds the Opus review.", out["result"]["review"])
+        self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50; round 2 adds the Opus review.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
 
 

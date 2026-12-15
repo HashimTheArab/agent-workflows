@@ -21,7 +21,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
   reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder rewrites once, and
   a refused rewrite or a smaller cut goes to round 1 as a P2 finding. Size never hands back, only a much smaller home
   elsewhere does. Within the workflow, a change of at most 75 non-test lines that Codex calls low-risk gets only the Codex review and an
-  uncounted check of its fixes: four agents when clean. On every ending after its start-up checks it writes a Review
+  uncounted check of its fixes: four agents when clean. If a fixer changes the head and the resulting diff exceeds
+  50 non-test lines, Codex and Opus review the fixes. On every ending after its start-up checks it writes a Review
   section into the PR body, ending in `Clean head:` with the ready head SHA or `none yet`, and returns it as `review`.
   Rounds never resume: a PR whose body shows rounds used is handed back untouched. Review bots are read once on the
   final head, with no wait. Needs `node`, `perl`, the `codex` CLI, `gh`, `jq` and the marketplace checkout at
