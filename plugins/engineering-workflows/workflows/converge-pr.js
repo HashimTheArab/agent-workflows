@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Blind size check, then at most 3 review rounds (Codex Sol + Opus) with a fresh fixer, closure checks and arbiters, on one open PR branch',
-  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines?, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart, with the files changed; tests, fixtures, snapshots, lockfiles and generated files are left out by path. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 50 non-test lines that Codex judges low-risk gets only the Codex review, one round and an uncounted check of its fixes. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten. Needs node, codex, gh, jq and the hashim-workflows marketplace checkout.',
+  whenToUse: 'Take a built PR branch to ready under the delivery-loop rules. args: {wt, base, pr, gate, done, budget? ({lines?, files?, concepts?}, set before code; shown against the actual size, never a gate), rules?, notes? (builder context, not decisions), roundsUsed?, skipSizeCheck?, replyBots? (true only where the repo rules allow PR replies)}. Non-test lines count added, deleted and moved apart, with the files changed; tests, fixtures, snapshots, lockfiles and generated files are left out by path. A refused size rewrite and smaller cuts go to round 1 as P2 findings; only a much smaller home elsewhere hands back. A change of at most 75 non-test lines that Codex judges low-risk gets only the Codex review, one round and an uncounted check of its fixes. Every ending after the start-up checks writes a Review section (size check, rounds, fixed, remaining, not counted, bots, rounds used, clean head) into the PR body between converge-pr:review markers and returns it as review; a failed write hands back, and the caller saves review in the body. One run per PR: a PR whose body or roundsUsed arg shows rounds used, or a failed start-up (fetch, jq), is handed back with the body untouched, so a saved count is never overwritten. Needs node, codex, gh, jq and the hashim-workflows marketplace checkout.',
   phases: [
     { title: 'Size check', detail: 'a fresh reviewer sees only the done lines and the diff; one rewrite if the smallest version is 2/3 or less; a refusal and smaller cuts go to round 1 as P2 findings' },
     { title: 'Review', detail: 'round 1 the whole head, round 2 the fixes, round 3 verify only; fresh fixer, closure checks, arbiters' },
@@ -17,7 +17,7 @@ const WTQ = q(WT)
 if (!WT || !BASE_ARG || !PR || !GATE || !DONE) throw new Error('args.wt, base, pr, gate and done are required')
 // Only the owner's quoted words settle a decision; builder notes stay open to challenge.
 const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them like any other claim, and treat one as the owner's decision only where it quotes the owner): ${A.notes}` : ''
-const MAX_ROUNDS = 3, SMALL_LINES = 50
+const MAX_ROUNDS = 3, SMALL_LINES = 75
 // The round count belongs to the PR. Rounds never resume: a PR that already used any goes back to the owner.
 const USED = A.roundsUsed || 0
 const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
@@ -227,13 +227,13 @@ That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` fo
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
 
-  // ---- Round 1's reviews. Codex judges the risk: a change of at most 50 non-test lines it calls low-risk gets only Codex.
+  // ---- Round 1's reviews. Codex judges the risk: a change of at most 75 non-test lines it calls low-risk gets only Codex.
   // A bigger one starts the size check and both reviews together; a size rewrite reviews its new head again.
   let cx, dp = [], est = null, at = first, small = false, reviewFrom = 0
   const before = first.lines
   if (before <= SMALL_LINES) {
     cx = await codex('codex r1')
-    small = !cx.risky
+    small = cx.risky === false
     history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, Codex review only, one round` : `Not small: ${said(first)}, ${cx.risk}`)
     if (!small) [est, dp] = await all(async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   } else {

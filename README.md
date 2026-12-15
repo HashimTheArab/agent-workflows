@@ -20,7 +20,7 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
   and Opus reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. Before round 1 a blind
   reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder rewrites once, and
   a refused rewrite or a smaller cut goes to round 1 as a P2 finding. Size never hands back, only a much smaller home
-  elsewhere does. A change of at most 50 non-test lines that Codex calls low-risk gets only the Codex review and an
+  elsewhere does. Within the workflow, a change of at most 75 non-test lines that Codex calls low-risk gets only the Codex review and an
   uncounted check of its fixes: four agents when clean. On every ending after its start-up checks it writes a Review
   section into the PR body, ending in `Clean head:` with the ready head SHA or `none yet`, and returns it as `review`.
   Rounds never resume: a PR whose body shows rounds used is handed back untouched. Review bots are read once on the
