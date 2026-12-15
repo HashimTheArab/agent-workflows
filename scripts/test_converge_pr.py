@@ -441,12 +441,20 @@ signal.pause()
     def test_handoff_includes_open_bot_findings(self) -> None:
         result = self.run_workflow([[thread(1, "_Major_ \n\n**Race**")]])["result"]
         self.assertFalse(result["ready"])
-        self.assertIn("| P1 Race | Open | Still unresolved. |", result["handoff"])
+        self.assertIn("| P1 Race (a.go:11) | Open | Still unresolved. |", result["handoff"])
         self.assertIn("unresolved P0/P1 bot thread", result["handoff"])
 
     def test_handoff_keeps_report_when_deep_review_fails(self) -> None:
         bug = {"severity": "P1", "file": "a.go", "title": "drops data", "scenario": "saving drops data"}
         result = self.run_workflow([[]], codex={"1": [bug]}, nulls=["deep review r1"])["result"]
+        self.assertFalse(result["ready"])
+        self.assertIn("| P1 drops data | Open | Still unresolved. |", result["handoff"])
+
+    def test_handoff_keeps_completed_deep_findings_when_independent_review_fails(self) -> None:
+        bug = {"severity": "P1", "file": "a.go", "title": "drops data", "scenario": "saving drops data"}
+        result = self.run_workflow(
+            [[]], base=self.size_repo(extra=55), deep={"1": [bug]}, codex_fail=["codex r1"],
+        )["result"]
         self.assertFalse(result["ready"])
         self.assertIn("| P1 drops data | Open | Still unresolved. |", result["handoff"])
 
@@ -457,7 +465,8 @@ signal.pause()
             nulls=["fixer r1"],
         )["result"]
         self.assertFalse(result["ready"])
-        self.assertEqual(result["handoff"].count("| P2 loses the edit | Open |"), 2)
+        self.assertIn("| P2 loses the edit (a.go:2) | Open |", result["handoff"])
+        self.assertIn("| P2 loses the edit (a.go:9) | Open |", result["handoff"])
         self.assertNotIn("reported twice", result["handoff"])
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:

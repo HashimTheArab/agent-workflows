@@ -135,8 +135,8 @@ const decide = (f, status, verdict) => decisions.set(f.id, { status, verdict })
 const cell = (value) => oneLine(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\|/g, '&#124;').replace(/`/g, '&#96;')
 const findingKey = (f) => JSON.stringify([f.file, f.line || 0, oneLine(f.title)])
 function handoff(r, commits) {
-  for (const v of reviews) {
-    if (!v.recorded) remember(v.findings.map((f, i) => ({ ...f, id: `${v.head}:${v.since || 'whole'}:${i}` })))
+  for (const [at, v] of [...reviews, ...deepReviews].entries()) {
+    if (!v.recorded) remember(v.findings.map((f, i) => ({ ...f, id: `unsettled:${at}:${i}` })))
   }
   remember(carried)
   const open = new Map(carried.map((f) => [f.id, f]))
@@ -153,13 +153,14 @@ function handoff(r, commits) {
     const status = pending ? (decision?.status === 'Fix undone' ? 'Fix undone' : 'Open') : decision?.status || 'Open'
     const verdict = status === 'Open' && decision?.status !== status ? 'Still unresolved.' : decision?.verdict || 'Still unresolved.'
     const repeat = group.length > 1 ? ' (reported twice or more)' : ''
-    return `| ${cell(`${f.severity} ${f.title}`)} | ${status}${repeat} | ${cell(verdict)} |`
+    const location = f.line ? ` (${f.file}:${f.line})` : ''
+    return `| ${cell(`${f.severity} ${f.title}${location}`)} | ${status}${repeat} | ${cell(verdict)} |`
   })
   const whole = reviews.findLast((v) => !v.since)
   const partial = reviews.findLast((v) => v.since)
   const deepWhole = deepReviews.findLast((v) => !v.since)
   const deepPartial = deepReviews.findLast((v) => v.since)
-  const describe = (v) => `${cell(v.reviewer)} at \`${v.head}\`, ${v.count} finding(s)`
+  const describe = (v) => `${cell(v.reviewer)}${v.head ? ` at \`${v.head}\`` : ' on a head the workflow did not confirm'}, ${v.count} finding(s)`
   const reviewStatus = [
     whole ? `Last whole-PR review: ${describe(whole)}.` : 'No whole-PR review completed by this run.',
     ...(partial && (!whole || reviews.indexOf(partial) > reviews.indexOf(whole)) ? [`Last partial review: ${describe(partial)} on the changes since \`${partial.since}\`, ${partial.repeats} repeated.`] : []),
@@ -289,36 +290,37 @@ First check placement: does another component in the workspace (another repo, se
 smallestLines: your estimate for the smallest correct version that meets every done line here, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace).
 cuts: each smaller removal that keeps every done line, including a new concept (state, lock, layer, option, dependency) no done line needs: file, title (what goes and what replaces it), scenario (which done line still holds, and the lines it saves). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
   // Bare on purpose: no rules, focus list or builder narrative. Round 2+ adds only the review history, fix ids and rejections.
-  const deepReview = async (r, base, fixIds = []) => must(await opus(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
+  const deepReview = async (r, base, fixIds = []) => {
+    const findings = must(await opus(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
 ${base === BASE ? 'This PR outgrew the small-change limit in round 1; review the whole diff.' : `That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context.`} If a finding is caused by one of these fixes, set causedBy to its id: ${fixIds.join(', ') || 'none'}
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
+    deepReviews.push({ since: base === BASE ? undefined : base, reviewer: DEEP, count: findings.length, findings })
+    return findings
+  }
 
   // ---- Round 1's reviews. The independent reviewer judges risk and reviews small, low-risk changes alone.
   // A bigger one starts the size check and both reviews together; a size rewrite reviews its new head again.
-  let cx, dp = [], dpSince, est = null, at = first, small = false, reviewFrom = 0
+  let cx, dp = [], est = null, at = first, small = false, reviewFrom = 0
   function reports(r) {
     if ([...cx.findings, ...dp].some((f) => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification: update the review script')
     const head = cx.head
-    const review = reviews.findLast((v) => v.findings === cx.findings)
-    if (review) review.recorded = true
-    if (!small && !deepReviews.some((v) => v.findings === dp)) {
-      deepReviews.push({ head, since: dpSince, reviewer: DEEP, count: dp.length, findings: dp })
-    }
-    const entries = [
-      ...cx.findings.map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head, scenario: `The full finding is .findings[${i}] in ${cx.out}` })),
-      ...dp.map((f, i) => ({ ...f, id: `D${r}.${i + 1}`, before: head })),
-    ]
-    // A rewrite proposal can read round one's same reviewer results under two sets of IDs.
-    // If it returns the same head, the normal round owns those observations.
-    if (r !== '1a') {
-      for (const f of entries) {
-        const prior = f.id.replace(/^(C|D)1\./, (match, reviewer) => `${reviewer}1a.`)
-        if (reported.get(prior)?.before === f.before) reported.delete(prior)
+    const sources = [[reviews.findLast((v) => v.findings === cx.findings), cx.findings, 'C'],
+      [deepReviews.findLast((v) => v.findings === dp), dp, 'D']]
+    const entries = sources.flatMap(([review, findings, prefix]) => {
+      if (review) {
+        review.head = head
+        for (const id of review.ids || []) reported.delete(id)
+        review.recorded = true
+        review.ids = findings.map((_, i) => `${prefix}${r}.${i + 1}`)
       }
-    }
+      return findings.map((f, i) => ({
+        ...f, id: `${prefix}${r}.${i + 1}`, before: head,
+        ...(prefix === 'C' ? { scenario: `The full finding is .findings[${i}] in ${cx.out}` } : {}),
+      }))
+    })
     remember(entries)
     return entries
   }
@@ -375,11 +377,14 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
       }
       const changed = cx.head !== h0
       if (changed) {
+        for (const f of reported.values()) {
+          if (f.before === h0 && !mandatory(f)) decide(f, 'Follow-up', 'Reported before the size rewrite. No decision on the rewritten head.')
+        }
         gatedHead = cx.head
         at = cx.count
         history.push(`After the rewrite: ${said(at)}`)
         carried = carried.filter((f) => !f.id.startsWith('R'))
-      } else carried = []
+      } else if (rw.head === h0) carried = []
       const took = changed && rw.outcome === 'done' && rw.dispositions.length === 1 && rw.dispositions[0].id === 'size' && rw.dispositions[0].action === 'fixed'
       // Anything short of one confirmed rewrite is judged in round 1: the proposal and each separate cut, like any finding.
       if (!took) proposals.push(cut({ file: 'whole diff', title: `about ${est.smallestLines} lines against ${before}`, scenario: `${est.design} [rewrite refused: ${why}]` }), ...est.cuts.map(cut))
@@ -453,6 +458,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       history.push(`${f.id} reverted ${cause}: ${d.reason}`)
       if (!fixed.includes(orig)) continue
       fixed.splice(fixed.indexOf(orig), 1)
+      decide(orig, 'Open', 'The fixer reported a revert. It still needs verification.')
       if (mandatory(orig)) reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
       else followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
     }
@@ -577,7 +583,6 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const fixIds = [...fixed.map((f) => f.id), ...open.filter((f) => by.get(f.id).action === 'fixed').map((f) => f.id)]
     let left
     ;[left, cx, dp] = await all(() => verify(r, open, by, []), () => codex(`codex r${r + 1}`, { since: head }), async () => small ? [] : deepReview(r + 1, grew ? BASE : head, fixIds))
-    dpSince = grew ? undefined : head
     if (cx.head !== gatedHead) throw new Error(`codex r${r + 1} reviewed ${cx.head}, not the fixer's head ${gatedHead}`)
     carried = [...left, ...reopened]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
