@@ -67,6 +67,12 @@ files, the reviewer gets a fresh checkout. To reclaim the space between reviews,
 `git worktree remove "$(git rev-parse --path-format=absolute --git-common-dir)/codex-review-idle"`.
 Codex runs with `--ephemeral` and the review script keeps its logs and structured results.
 
+On Linux, run `python3 scripts/bench_codex_review.py` to compare write volume for fresh and reused checkouts.
+It uses a temporary 32 MiB repository, a stub reviewer and Git, Node and Perl. It reports Linux process I/O
+counters for the first checkout and the median of three runs each for one-file and 256-file changes.
+The counters include Git child processes and measure logical and accounted writes. Physical device throughput
+requires a separate measurement.
+
 ## Principles
 
 - Cut before code: at most five done lines and an optional size budget. Only the owner settles product decisions.
