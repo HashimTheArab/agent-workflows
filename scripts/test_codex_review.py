@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -17,6 +18,7 @@ WORKFLOW = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "workflows"
 CODEX_NAME, CLAUDE_NAME = "Codex (gpt-6.2-sol, high)", "Claude Opus 5.5 (high; Codex was over its usage limit)"
 # Answers with $FAKE/answer.json, HEAD_SHA replaced by the checkout's HEAD, and logs the directory it reviewed.
 CODEX = """#!/bin/sh
+case " $* " in *" --ephemeral "*) ;; *) exit 1 ;; esac
 while [ $# -gt 0 ]; do case "$1" in -m) model="$2"; shift ;; -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
 echo "$c" >> "$FAKE/calls"
 echo "$model" >> "$FAKE/models"
@@ -107,6 +109,106 @@ class CodexReviewTest(unittest.TestCase):
     def claude_calls(self) -> list[str]:
         f = self.fake / "claude-calls"
         return f.read_text().splitlines() if f.exists() else []
+
+    def test_reuses_unchanged_files_on_a_new_head(self) -> None:
+        self.assertEqual(self.review().returncode, 0)
+        idle = self.wt / ".git" / "codex-review-idle"
+        saved = self.tmp / "saved"
+        os.link(idle / "a.go", saved)
+        (self.wt / "b.go").write_text("new\n")
+        head = self.commit("add b")
+        r = self.review("--since", self.base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["head"], head)
+        self.assertTrue(saved.samefile(idle / "a.go"))
+        self.assertEqual((idle / "b.go").read_text(), "new\n")
+        self.assertEqual(len(set(self.calls())), 2)
+        self.assertTrue(all(not Path(c).exists() for c in self.calls()))
+
+    def test_discards_contaminated_checkout(self) -> None:
+        (self.wt / ".gitignore").write_text("ignored\n")
+        self.commit("ignore")
+        idle = self.wt / ".git" / "codex-review-idle"
+        self.assertEqual(self.review().returncode, 0)
+        for name in ("ignored", "untracked", "a.go", "assume-unchanged", "skip-worktree"):
+            with self.subTest(name=name):
+                hidden = name in ("assume-unchanged", "skip-worktree")
+                if hidden:
+                    self.git("-C", str(idle), "update-index", f"--{name}", "a.go")
+                (idle / ("a.go" if hidden else name)).write_text("left over\n")
+                (self.wt / "b.go").write_text(name)
+                self.commit(name)
+                r = self.review()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((idle / "a.go").read_text(), "a\n")
+                self.assertFalse((idle / "untracked").exists())
+                self.assertFalse((idle / "ignored").exists())
+
+    def test_symlinked_idle_does_not_move_or_delete_another_worktree(self) -> None:
+        other = self.tmp / "other-wt"
+        self.git("worktree", "add", "-q", "--detach", str(other), "HEAD")
+        (other / "dirty.txt").write_text("keep me\n")
+        idle = self.wt / ".git" / "codex-review-idle"
+        os.symlink(other, idle)
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(idle.is_symlink())
+        self.assertEqual((other / "dirty.txt").read_text(), "keep me\n")
+
+    def test_discards_files_left_inside_uninitialized_submodule(self) -> None:
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},sub")
+        (self.wt / "sub").mkdir()
+        self.git("commit", "-qm", "add submodule")
+        self.git("push", "-q", "origin", "HEAD")
+        idle = self.wt / ".git" / "codex-review-idle"
+        self.assertEqual(self.review().returncode, 0)
+        (idle / "sub" / "stale.txt").write_text("stale\n")
+        (self.wt / "b.go").write_text("next\n")
+        self.commit("next")
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((idle / "sub" / "stale.txt").exists())
+
+    def test_reuses_checkout_when_show_stash_is_enabled(self) -> None:
+        self.git("config", "status.showStash", "true")
+        (self.wt / "a.go").write_text("stashed\n")
+        self.git("stash", "push", "-q")
+        self.assertEqual(self.review().returncode, 0)
+        idle = self.wt / ".git" / "codex-review-idle"
+        saved = self.tmp / "saved-stash"
+        os.link(idle / "a.go", saved)
+        (self.wt / "b.go").write_text("next\n")
+        self.commit("next")
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(saved.samefile(idle / "a.go"))
+
+    def test_overlapping_heads_keep_their_own_checkout(self) -> None:
+        self.assertEqual(self.review().returncode, 0)
+        (self.wt / "a.go").write_text("first\n")
+        first = self.commit("first")
+        (self.tmp / "bin" / "codex").write_text(CODEX.replace('echo "$c"', '''
+if [ "$(cat "$c/a.go")" = first ]; then
+    touch "$FAKE/started"
+    while [ ! -f "$FAKE/release" ]; do sleep 0.1; done
+fi
+echo "$c"'''))
+        run = subprocess.Popen(["node", SCRIPT, self.base], cwd=self.wt, env=self.env, stdout=subprocess.PIPE, text=True)
+        try:
+            until = time.monotonic() + 10
+            while not (self.fake / "started").exists() and time.monotonic() < until:
+                time.sleep(0.05)
+            self.assertTrue((self.fake / "started").exists())
+            (self.wt / "a.go").write_text("second\n")
+            second = self.commit("second")
+            r = self.review("--wait", "8")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["head"], second)
+        finally:
+            (self.fake / "release").touch()
+            out, _ = run.communicate(timeout=10)
+        self.assertEqual(json.loads(out)["head"], first)
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 2)
 
     def test_claude_reviews_only_when_codex_is_over_its_limit(self) -> None:
         (self.fake / "limit").write_text("You've hit your usage limit. Try again at Dec 11th.")

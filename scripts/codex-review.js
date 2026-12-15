@@ -53,8 +53,32 @@ const REVIEW = { type: 'object', additionalProperties: false, required: ['head',
 if (o['--now']) {
   // A detached checkout of that head, so edits made while the review runs never reach it.
   const tree = at('tree')
-  spawnSync('git', ['worktree', 'remove', '--force', tree])
-  git('worktree', 'add', '-q', '--detach', '--force', tree, head)
+  const idle = path.join(common, 'codex-review-idle')
+  const removeTree = () => spawnSync('git', ['worktree', 'remove', '--force', tree])
+  function moveTree(from, to) {
+    const lock = acquire(`${idle}.lock`)
+    try {
+      return Boolean(fs.lstatSync(from, { throwIfNoEntry: false })?.isDirectory()) && !fs.lstatSync(to, { throwIfNoEntry: false }) && spawnSync('git', ['worktree', 'move', from, to]).status === 0
+    } finally {
+      fs.closeSync(lock)
+    }
+  }
+  function reuseTree() {
+    if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE || !moveTree(idle, tree)) return false
+    const inTree = (...args) => spawnSync('git', ['-C', tree, ...args], { encoding: 'utf8', maxBuffer: 1 << 28 })
+    if (inTree('switch', '-q', '--detach', head).status !== 0) return false
+    const tracked = inTree('ls-files', '-v', '-z')
+    if (tracked.status !== 0 || tracked.stdout.split('\0').some((entry) => entry && !entry.startsWith('H '))) return false
+    const nonEmpty = (p) => { try { return fs.readdirSync(path.join(tree, p)).length > 0 } catch { return true } }
+    const staged = inTree('ls-files', '-s', '-z')
+    if (staged.status !== 0 || staged.stdout.split('\0').some((entry) => entry.startsWith('160000 ') && nonEmpty(entry.slice(entry.indexOf('\t') + 1)))) return false
+    const state = inTree('-c', 'status.showStash=false', 'status', '--porcelain=v2', '--branch', '--ignored', '--untracked-files=all', '--ignore-submodules=none')
+    return state.status === 0 && state.stdout.trim() === `# branch.oid ${head}\n# branch.head (detached)`
+  }
+  if (!reuseTree()) {
+    removeTree()
+    git('worktree', 'add', '-q', '--detach', '--force', tree, head)
+  }
   const prompt = `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
 ${since ? `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.` : `Read git diff ${base}...HEAD and the code around it.`}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.
@@ -72,7 +96,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
     const log = fs.openSync(at(`${name}.log`), 'w')
-    const c = spawnSync('codex', ['exec', '--sandbox', 'read-only', '-m', model, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', answer, '--', prompt],
+    const c = spawnSync('codex', ['exec', '--ephemeral', '--sandbox', 'read-only', '-m', model, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', answer, '--', prompt],
       { stdio: ['ignore', 'ignore', log], timeout: 3 * 3600000 })
     fs.closeSync(log)
     const result = c.status === 0 ? usable(parse(read(answer))) : null
@@ -99,7 +123,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     reviewer = o.opusFirst ? 'astra' : 'claude'
     r = o.opusFirst ? codex(ASTRA, reviewer).result : opus().result
   }
-  spawnSync('git', ['worktree', 'remove', '--force', tree])
+  if (!r || !moveTree(tree, idle)) removeTree()
   if (!r) die(3, `no usable review${limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   // The standalone re-review has no closure step. Keep these findings for converge-pr on this head.
   if (!r.risky && r.findings.some((f) => f.correctness)) {
