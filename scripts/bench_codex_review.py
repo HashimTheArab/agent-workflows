@@ -12,6 +12,7 @@ from pathlib import Path
 REVIEW = Path(__file__).with_name("codex-review.js").resolve()
 CODEX = r"""#!/bin/sh
 set -e
+if [ "$1" = "--self-test" ]; then exit 0; fi
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o) output="$2"; shift ;;
@@ -30,6 +31,10 @@ def benchmark(directory: Path) -> None:
     stub = directory / "codex"
     stub.write_text(CODEX)
     stub.chmod(0o755)
+    try:
+        subprocess.run([str(stub), "--self-test"], check=True)
+    except PermissionError:
+        sys.exit(f"Temporary directory {directory} cannot execute the stub reviewer; set TMPDIR to an executable directory.")
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(PATH=f"{directory}{os.pathsep}{os.environ['PATH']}",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")

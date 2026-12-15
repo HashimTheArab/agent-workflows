@@ -144,6 +144,45 @@ class CodexReviewTest(unittest.TestCase):
                 self.assertFalse((idle / "untracked").exists())
                 self.assertFalse((idle / "ignored").exists())
 
+    def test_symlinked_idle_does_not_move_or_delete_another_worktree(self) -> None:
+        other = self.tmp / "other-wt"
+        self.git("worktree", "add", "-q", "--detach", str(other), "HEAD")
+        (other / "dirty.txt").write_text("keep me\n")
+        idle = self.wt / ".git" / "codex-review-idle"
+        os.symlink(other, idle)
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(idle.is_symlink())
+        self.assertEqual((other / "dirty.txt").read_text(), "keep me\n")
+
+    def test_discards_files_left_inside_uninitialized_submodule(self) -> None:
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},sub")
+        (self.wt / "sub").mkdir()
+        self.git("commit", "-qm", "add submodule")
+        self.git("push", "-q", "origin", "HEAD")
+        idle = self.wt / ".git" / "codex-review-idle"
+        self.assertEqual(self.review().returncode, 0)
+        (idle / "sub" / "stale.txt").write_text("stale\n")
+        (self.wt / "b.go").write_text("next\n")
+        self.commit("next")
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((idle / "sub" / "stale.txt").exists())
+
+    def test_reuses_checkout_when_show_stash_is_enabled(self) -> None:
+        self.git("config", "status.showStash", "true")
+        (self.wt / "a.go").write_text("stashed\n")
+        self.git("stash", "push", "-q")
+        self.assertEqual(self.review().returncode, 0)
+        idle = self.wt / ".git" / "codex-review-idle"
+        saved = self.tmp / "saved-stash"
+        os.link(idle / "a.go", saved)
+        (self.wt / "b.go").write_text("next\n")
+        self.commit("next")
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(saved.samefile(idle / "a.go"))
+
     def test_overlapping_heads_keep_their_own_checkout(self) -> None:
         self.assertEqual(self.review().returncode, 0)
         (self.wt / "a.go").write_text("first\n")

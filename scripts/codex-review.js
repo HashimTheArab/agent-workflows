@@ -58,7 +58,7 @@ if (o['--now']) {
   function moveTree(from, to) {
     const lock = acquire(`${idle}.lock`)
     try {
-      return fs.existsSync(from) && !fs.existsSync(to) && spawnSync('git', ['worktree', 'move', from, to]).status === 0
+      return Boolean(fs.lstatSync(from, { throwIfNoEntry: false })?.isDirectory()) && !fs.lstatSync(to, { throwIfNoEntry: false }) && spawnSync('git', ['worktree', 'move', from, to]).status === 0
     } finally {
       fs.closeSync(lock)
     }
@@ -69,7 +69,10 @@ if (o['--now']) {
     if (inTree('switch', '-q', '--detach', head).status !== 0) return false
     const tracked = inTree('ls-files', '-v', '-z')
     if (tracked.status !== 0 || tracked.stdout.split('\0').some((entry) => entry && !entry.startsWith('H '))) return false
-    const state = inTree('status', '--porcelain=v2', '--branch', '--ignored', '--untracked-files=all', '--ignore-submodules=none')
+    const nonEmpty = (p) => { try { return fs.readdirSync(path.join(tree, p)).length > 0 } catch { return true } }
+    const staged = inTree('ls-files', '-s', '-z')
+    if (staged.status !== 0 || staged.stdout.split('\0').some((entry) => entry.startsWith('160000 ') && nonEmpty(entry.slice(entry.indexOf('\t') + 1)))) return false
+    const state = inTree('-c', 'status.showStash=false', 'status', '--porcelain=v2', '--branch', '--ignored', '--untracked-files=all', '--ignore-submodules=none')
     return state.status === 0 && state.stdout.trim() === `# branch.oid ${head}\n# branch.head (detached)`
   }
   if (!reuseTree()) {
