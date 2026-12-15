@@ -196,7 +196,7 @@ const risks = fetched.output.split('\n').flatMap((l) => {
   const s = l.match(/^PRIOR=- \[(P[0-3])\] \[correctness\] (.+)$/)
   if (s) return [{ severity: s[1], file: 'prior review', title: s[2] }]
   const w = l.match(/^PRIOR=- \S+ (P[0-3]) (.+?): \[correctness\] (.+)$/)
-  return w ? [{ severity: w[1], file: w[2], title: w[2] === 'prior review' ? w[3] : `${w[3]} (${w[2]})` }] : []
+  return w ? [{ severity: w[1], file: w[2], title: w[2] === 'prior review' || w[3].endsWith(` (${w[2]})`) ? w[3] : `${w[3]} (${w[2]})` }] : []
 })
 
 try {
@@ -294,6 +294,8 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     const cut = (f) => ({ ...f, severity: 'P2', title: `Needless complexity: ${f.title}`, scenario: `The blind size reviewer proposes: ${f.scenario}. Make it only if it gives up nothing these done lines (${oneLine(DONE)}) or the PR body's required items name (\`gh pr view ${PR}\`). Fixed means that complexity is gone and the existing tests pass; name them as the test.` })
     // An estimate that is not smaller, or a diff with no non-test lines, has nothing to cut.
     if (before > 0 && est.smallestLines < before && est.smallestLines <= (before * 2) / 3) {
+      // Preserve pre-rewrite correctness findings even if the rewriter or post-rewrite review fails.
+      carried = [...reports('1a').filter(mandatory), ...priorRisks()]
       const rw = must(await opus(`${rules}
 A blind size check puts a correct version at about ${est.smallestLines} non-test lines against ${before} now. Rewrite the change once to that design, keeping every done line:\n${DONE}\nDesign:\n${est.design}
 The size reviewer saw only these done lines. Read the PR body (\`cd ${WTQ} && gh pr view ${PR}\`) and also keep everything its done lines or any list of required items name.
@@ -303,8 +305,6 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
       // The rewriter's head is a claim; the Codex step's is what HEAD is.
       const h0 = cx.head
       if (rw.head !== h0) {
-        // A clean review of the rewrite cannot establish what happened to an earlier finding.
-        carried = [...reports('1a').filter(mandatory), ...priorRisks()]
         ;[cx, dp] = await all(() => codex('codex r1 after rewrite', { count: true }), () => deepReview(1, BASE))
       }
       const changed = cx.head !== h0
