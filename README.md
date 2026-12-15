@@ -7,18 +7,13 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 
 - `delivery-loop`: cut a change to done lines and an optional size budget, build the smallest version, run a blind size
   check, then at most three review rounds. Loads on ordinary coding tasks.
-- `simplify-diff`: find the smallest correct version of an overgrown diff; the method behind the size check.
+- `simplify-diff`: find the smallest correct version of an overgrown diff during the size check.
+  [Compare 12 pairs of Claude Code edits with and without the skill](evals/simplify-diff/README.md).
 - `best-practice-research`: answer version-sensitive questions from primary sources, or run a panel of different models
   on how leading companies handle a design question and settle on one recommendation.
 - `design-product-identity`: design and ship a product logo or app-icon family.
 - `service-dashboard-design`: lay out and check an operational dashboard for a live service, with sourced rules.
 - `macos-resource-triage`: find what is making a Mac hot or slow.
-
-## Evidence
-
-[Replay 12 paired Claude Code edits](evals/simplify-diff/README.md) with and without `simplify-diff`.
-Both groups passed every current behavior check. After a schema change, 11 of 12 plain edits
-and 12 of 12 skill edits passed. The archive includes every edited program.
 
 ## Workflows
 

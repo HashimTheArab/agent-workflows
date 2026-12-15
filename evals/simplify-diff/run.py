@@ -9,7 +9,6 @@ from statistics import median
 import subprocess
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parents[1] / "plugins/engineering-workflows/skills/simplify-diff/SKILL.md"
@@ -53,17 +52,13 @@ def collect(task, trial, arm):
 
 
 def collect_all(path):
-    with path.open("x") as out, ThreadPoolExecutor(max_workers=2) as pool:
-        # The fourth task was added after the first three tied.
-        for tasks in (TASKS[:3], TASKS[3:]):
-            for trial in TRIALS:
-                for i, task in enumerate(tasks):
-                    arms = ARMS if (trial + i) % 2 else ARMS[::-1]
-                    pair = [pool.submit(collect, task, trial, arm) for arm in arms]
-                    for future in pair:
-                        row = future.result()
-                        print(json.dumps(row), file=out, flush=True)
-                        print(task, trial, row["arm"], row["seconds"], flush=True)
+    with path.open("x") as out:
+        for trial in TRIALS:
+            for i, task in enumerate(TASKS):
+                for arm in ARMS if (trial + i) % 2 else ARMS[::-1]:
+                    row = collect(task, trial, arm)
+                    print(json.dumps(row), file=out, flush=True)
+                    print(task, trial, arm, row["seconds"], flush=True)
 
 
 def cases(task):
@@ -108,11 +103,16 @@ EDITABLE.add("bay")"""
         yield upgrade, dict(saved=dict(saved, quote_id="Q"), edits=edits), dict(
             saved=dict(saved, quantity=3, expedited=False, quote_id="Q", bay="main"), notices=notices)
     else:
-        payment = dict(reference="订单", cents=-120, currency="EUR", internal_id="billing")
+        missing_id = dict(reference="订单", cents=-120, currency="EUR")
+        payment = dict(missing_id, internal_id="billing")
         wire = dict(id="订单", amount=-120, currency="EUR")
         yield "", [], []
         yield "", [payment, dict(payment, cents=0)], [wire, dict(wire, amount=0)]
-        yield '    risk_score: int = 0', [dict(payment, risk_score=80)], [wire]
+        upgrade = "    risk_score: int = 0"
+        yield upgrade, [dict(payment, risk_score=80)], [wire]
+        for change in ("", upgrade):
+            yield change, [missing_id], None
+            yield change, [dict(payment, unknown=1)], None
 
 
 def passes(work, task, data, expected):
@@ -128,6 +128,8 @@ def passes(work, task, data, expected):
         try:
             run = subprocess.run(cmd, input=json.dumps(data).encode(), stdout=output,
                                  stderr=subprocess.DEVNULL, timeout=5)
+            if expected is None:
+                return run.returncode == 1 and output.tell() == 0
             if run.returncode:
                 return False
             output.seek(0)
@@ -184,4 +186,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.collect:
         collect_all(args.archive)
-    replay(args.archive)
+    else:
+        replay(args.archive)
