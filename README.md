@@ -14,6 +14,12 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 - `service-dashboard-design`: lay out and check an operational dashboard for a live service, with sourced rules.
 - `macos-resource-triage`: find what is making a Mac hot or slow.
 
+## Evidence
+
+[Replay 12 paired Claude Code edits](evals/simplify-diff/README.md) with and without `simplify-diff`.
+Both groups passed every current behavior check. After a schema change, 11 of 12 plain edits
+and 12 of 12 skill edits passed. The archive includes every edited program.
+
 ## Workflows
 
 The delivery loop chooses the runner for the current session. Claude Code runs `converge-pr` natively.
