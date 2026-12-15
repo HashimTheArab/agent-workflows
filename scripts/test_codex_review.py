@@ -17,9 +17,10 @@ WORKFLOW = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "workflows"
 CODEX_NAME, CLAUDE_NAME = "Codex (gpt-6.2-sol, high)", "Claude Opus 5.5 (high; Codex was over its usage limit)"
 # Answers with $FAKE/answer.json, HEAD_SHA replaced by the checkout's HEAD, and logs the directory it reviewed.
 CODEX = """#!/bin/sh
-while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in -m) model="$2"; shift ;; -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
 echo "$c" >> "$FAKE/calls"
-[ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
+echo "$model" >> "$FAKE/models"
+[ "$model" = gpt-6.3-astra ] || [ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
 [ ! -f "$FAKE/sleep" ] || sleep "$(cat "$FAKE/sleep")"
 h="$(git -C "$c" rev-parse HEAD)"; [ ! -f "$FAKE/wrong" ] || h=0000
 sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
@@ -125,6 +126,15 @@ class CodexReviewTest(unittest.TestCase):
         (self.wt / "a.go").write_text("c\n")
         self.commit("other")
         self.assertEqual(self.review().returncode, 3)
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_codex_only_uses_astra_even_with_a_cached_claude_review(self) -> None:
+        (self.fake / "limit").write_text("usage limit")
+        self.assertEqual(json.loads(self.review().stdout)["reviewer"], CLAUDE_NAME)
+        r = self.review("--codex-only", "--pr", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.3-astra"])
+        self.assertIn("gpt-6.3-astra", (self.fake / "body.md").read_text())
         self.assertEqual(len(self.claude_calls()), 1)
 
     def test_a_long_review_exits_75_and_a_rerun_collects_it(self) -> None:

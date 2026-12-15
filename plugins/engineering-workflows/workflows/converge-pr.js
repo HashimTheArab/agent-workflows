@@ -23,7 +23,9 @@ const USED = A.roundsUsed || 0
 const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The same script a small change's session runs; it ships in the marketplace checkout, beside this plugin.
-const REVIEWER = '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
+const host = typeof codexHost === 'undefined' ? null : codexHost
+const DEEP = host ? host.deep : 'Opus'
+const REVIEWER = host ? `${q(host.reviewer)} --codex-only` : '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
 
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
@@ -54,7 +56,7 @@ const all = async (...fns) => {
 
 async function sh(label, cmd, phase) {
   return must(await agent(`You run one step of a scripted workflow. Do exactly this and nothing else; never fix or interpret anything.
-Run this command with the Bash tool and a 600000 ms timeout:
+Run this command with ${host ? 'bash via your shell tool' : 'the Bash tool'} and a 600000 ms timeout:
 ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
 Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
@@ -380,7 +382,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const open = found.filter((f) => f.mustFix || f.severity !== 'P3')
     carried = open
     followUps.push(...found.filter((f) => !open.includes(f)).map(brief))
-    history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, Opus ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
+    history.push(`Round ${r} at ${head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${small ? '' : `, ${DEEP} ${dp.length}`}, ${open.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) break
 
@@ -398,7 +400,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
       if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
       else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
         small = false
-        history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the Opus review`)
+        history.push(`No longer small after round 1 fixes: ${said(still)}, over ${SMALL_LINES}; round 2 adds the ${DEEP} review`)
       } else last = true
     }
     if (last) {

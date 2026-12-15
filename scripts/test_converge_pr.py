@@ -222,6 +222,66 @@ class ConvergeBotsTest(unittest.TestCase):
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
+    def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
+        codex = self.bin / "codex"
+        codex.write_text(r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+
+def check_schema(s):
+    if s["type"] == "object":
+        assert s["additionalProperties"] is False and set(s["required"]) == set(s["properties"])
+        for prop in s["properties"].values():
+            check_schema(prop)
+    if s["type"] == "array":
+        check_schema(s["items"])
+
+schema = json.loads(Path(arg("--output-schema")).read_text())
+check_schema(schema)
+props = schema["properties"]
+if "exitCode" in props:
+    role, model, effort = "shell", "gpt-6.2-sol", "low"
+    command = sys.stdin.read().split("600000 ms timeout:\n")[1].split("\nExit 75 means")[0]
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+    answer = dict(exitCode=result.returncode, output=result.stdout + result.stderr)
+elif "risky" in props:
+    role, model, effort = "review", "gpt-6.2-sol", "high"
+    answer = dict(head=Path(os.environ["FAKE"], "head").read_text(), risky=True, risk="state", findings=[])
+else:
+    role, model, effort = "deep", "gpt-6.3-astra", "high"
+    assert arg("--sandbox") == "read-only"
+    if "smallestLines" in props:
+        role = "size"
+        answer = dict(smallestLines=1, design="", elsewhere=False, where="", elsewhereLines=0, cuts=[])
+    else:
+        answer = dict(findings=[])
+assert arg("-m") == model and arg("-c") == f'model_reasoning_effort="{effort}"'
+with Path(os.environ["FAKE"], "roles").open("a") as log:
+    print(role, file=log)
+Path(arg("-o")).write_text(json.dumps(answer))
+""")
+        codex.chmod(0o755)
+        subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/main"], check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
+        (self.fake / "head").write_text(head)
+        (self.fake / "threads.json").write_text(self.snapshot([], []).replace("a" * 40, head))
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")
+        env = {**os.environ, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+                             env=env, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"shell", "review", "size", "deep"})
+        self.assertTrue(json.loads(run.stdout)["ready"])
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("gpt-6.3-astra 0", body)
+        self.assertIn(f"Clean head: {head}", body)
+        self.assertNotIn("Opus", body)
+
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
             [[thread(1, "**Undo this**")]],
