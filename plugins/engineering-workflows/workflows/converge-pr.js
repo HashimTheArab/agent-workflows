@@ -40,7 +40,8 @@ const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejec
 const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) })
 
 const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
-const opus = (prompt, label, schema, phase) => agent(prompt, { label, model: 'opus', effort: 'high', schema, phase })
+const reviewAgent = (prompt, label, schema, phase, model = 'opus') =>
+  agent(prompt, { label, model, effort: model === 'sonnet' ? 'medium' : 'high', schema, phase })
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
@@ -215,14 +216,14 @@ try {
     const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, '{severity, file, line, title: .title[:120]}', 'Review')
     return { ...v, findings, count: count ? counted(out, label) : null }
   }
-  const sizeCheck = async () => must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
+  const sizeCheck = async () => must(await reviewAgent(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
 Done lines:\n${DONE}
 The change is \`git -C ${WTQ} diff ${BASE}...HEAD\` (${said(first)}). If the simplify-diff skill (engineering-workflows) is available, apply it.
 First check placement: does another component in the workspace (another repo, service or API) already own or serve the data this change needs, so the done lines could be met there with much less? If so, elsewhere=true, where: that component and the change there, elsewhereLines: its size in the same units; otherwise elsewhere=false, where empty and elsewhereLines 0.
 smallestLines: your estimate for the smallest correct version that meets every done line here, in added plus removed non-test lines. design: that version, concretely (what to delete, merge or replace).
 cuts: each smaller removal that keeps every done line, including a new concept (state, lock, layer, option, dependency) no done line needs: file, title (what goes and what replaces it), scenario (which done line still holds, and the lines it saves). No bug or style findings.`, 'size check', SIZE, 'Size check'), 'size check')
   // Bare on purpose: no rules, focus list or builder narrative. Round 2+ adds only the review history, fix ids and rejections.
-  const deepReview = async (r, base, fixIds = []) => must(await opus(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
+  const deepReview = async (r, base, fixIds = []) => must(await reviewAgent(`Review PR ${PR} in ${WT}: \`git diff ${base}...HEAD\`. Read-only: never edit, commit or push.${r > 1 ? `
 That diff is the fixes since the last round; read \`git diff ${BASE}...HEAD\` for context. If a finding is caused by one of these fixes, set causedBy to its id: ${fixIds.join(', ') || 'none'}
 Earlier rounds:\n${history.slice(reviewFrom).join('\n')}\nRejected so far, with the reason:\n${rejected.join('\n') || 'none'}\nRaise a rejected finding again only with new evidence.` : ''}
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, `deep review r${r}`, FINDINGS, 'Review'), `deep review r${r}`).findings
@@ -258,7 +259,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     const cut = (f) => ({ ...f, severity: 'P2', title: `Needless complexity: ${f.title}`, scenario: `The blind size reviewer proposes: ${f.scenario}. Make it only if it gives up nothing these done lines (${oneLine(DONE)}) or the PR body's required items name (\`gh pr view ${PR}\`). Fixed means that complexity is gone and the existing tests pass; name them as the test.` })
     // An estimate that is not smaller, or a diff with no non-test lines, has nothing to cut.
     if (before > 0 && est.smallestLines < before && est.smallestLines <= (before * 2) / 3) {
-      const rw = must(await opus(`${rules}
+      const rw = must(await reviewAgent(`${rules}
 A blind size check puts a correct version at about ${est.smallestLines} non-test lines against ${before} now. Rewrite the change once to that design, keeping every done line:\n${DONE}\nDesign:\n${est.design}
 The size reviewer saw only these done lines. Read the PR body (\`cd ${WTQ} && gh pr view ${PR}\`) and also keep everything its done lines or any list of required items name.
 Keep the tests that check what you keep; delete code and tests for behavior nothing above needs. Return one disposition with id "size": fixed, or rejected with evidence naming the done line or required item the design drops.`, 'size rewrite', FIXED, 'Size check'), 'size rewrite')
@@ -284,14 +285,14 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
   phase('Review')
   reviewFrom = history.length // the deep reviewer sees review rounds only, not the size check
-  const arbiter = (f, reason, phase = 'Review') => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
+  const arbiter = (f, reason, phase = 'Review') => reviewAgent(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
 The implementer rejected it: ${reason}${NOTES}
 Check the code yourself. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}`, VERDICT, phase)
 
   // One fixer per batch; closure checks and arbiters judge what it did.
-  async function fixer(label, intro, open, phase) {
-    const fx = must(await opus(`${rules}
+  async function fixer(label, intro, open, phase, model) {
+    const fx = must(await reviewAgent(`${rules}
 ${intro}
 ${JSON.stringify(open, null, 1)}
 For each id, verify it against the code yourself, then pick one action:
@@ -299,8 +300,8 @@ For each id, verify it against the code yourself, then pick one action:
 - follow-up: a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for P0/P1.
 - reverted: the finding is caused by one of this run's earlier fixes (${fixed.map((f) => f.id).join(', ') || 'none yet'}; a reviewer may have set causedBy). Set causedBy to that fix's id and revert it instead of patching it.
 - rejected: not real; give concrete evidence.
-Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase), label)
-    if (fx.outcome !== 'done') return { handBack: `${label} blocked: ${fx.reason}` }
+Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase, model), label)
+    if (fx.outcome !== 'done') return { head: fx.head, handBack: `${label} blocked: ${fx.reason}` }
     if (!/^[0-9a-f]{40}$/.test(fx.head)) return { handBack: `${label} returned no head SHA` }
     const by = new Map(fx.dispositions.map((d) => [d.id, d]))
     const missed = open.filter((f) => !by.has(f.id))
@@ -335,16 +336,18 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
 
   // Verify fixes and reverts, and arbitrate disputed P0/P1s and must-fix findings; the rest carries over.
   // Checks the commit the last gate passed on. stale: findings with no fix claimed that round 3 still judges, since no round follows it.
-  async function verify(r, open, by, stale, phase = 'Review') {
+  async function verify(r, open, by, stale, phase = 'Review', focused = false) {
     const claims = open.filter((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))
     const disputed = open.filter((f) => by.get(f.id).action === 'rejected' && (f.severity <= 'P1' || f.mustFix))
+    const model = focused && !stale.length && claims.length === 1 &&
+      by.get(claims[0].id).action === 'fixed' && by.get(claims[0].id).test?.trim() ? 'sonnet' : 'opus'
     const [checked, ...verdicts] = await parallel([
-      () => claims.length || stale.length ? opus(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
+      () => claims.length || stale.length ? reviewAgent(`You check claimed fixes in fresh context, read-only in ${WT}: never edit, commit or push there.
 Each claim's "before" is the commit the finding was raised on; its change is \`git diff <before>...${gatedHead}\`.
 Claims: ${JSON.stringify(claims.map((f) => ({ ...f, action: by.get(f.id).action, causedBy: by.get(f.id).causedBy || f.causedBy, test: by.get(f.id).test || 'none named' })))}
 For each id decide from the code at ${gatedHead} whether the finding is resolved. A "Needless complexity" finding keeps behavior: for it, "fixed" means that complexity is gone, nothing its scenario says to keep was dropped, and its named tests pass at ${gatedHead}; no old-code failure is expected. For "reverted", check the earlier fix named in causedBy is fully undone and the finding is gone. For any other "fixed", run its named test on both versions in a throwaway copy (\`git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}\`; run the test; check out the non-test files from "before" and run it again; remove the copy); the old-code run must fail on an assertion about the reported behavior, not on build or setup. A P2 fix must only change, narrow or delete code: closed=false if it adds state, a timer, a flag, a lock or a layer. closed=false (with reason) also if unresolved, the test fails at ${gatedHead}, or a test was possible but none fails that way on the old code. Also read the lines each fix or revert changed: closed=false if they add a new P0/P1 bug (a realistic trigger and a material effect), with that bug as the reason; judge nothing else beyond the claim.${stale.length ? `
 No fix is claimed for these: ${JSON.stringify(stale)}
-For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase) : Promise.resolve({ results: [] }),
+For each, closed=true only when the code it targets no longer exists at ${gatedHead} or no longer behaves as described; the reason must cite the evidence (file:line there, or the commit that removed the code). If its scenario records a failed closure, the fix that failed it must also be gone. Otherwise closed=false.` : ''} One result per id.`, `closure r${r}`, CLOSURE, phase, model) : Promise.resolve({ results: [] }),
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase)),
     ])
     const results = new Map(must(checked, `closure r${r}`).results.map((c) => [c.id, c]))
@@ -384,7 +387,16 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     log(`round ${r} on ${head}: ${open.length} to settle of ${found.length}`)
     if (!open.length) break
 
-    const fx = await fixer(`fixer r${r}`, `Review round ${r} left these findings:`, open, 'Review')
+    let focused = small && r === 1 && cx.risky === false && first.files === 1 &&
+      open.length === 1 && open[0].severity === 'P2' && open[0].file && open[0].line > 0
+    const focus = focused
+      ? ' Keep the fix in the finding’s file and its tests. If it needs changes across production files, stop before editing and report the scope.'
+      : ''
+    let fx = await fixer(`fixer r${r}`, `Review round ${r} left these findings.${focus}`, open, 'Review', focused ? 'sonnet' : 'opus')
+    if (focused && fx.handBack && fx.head === head) {
+      focused = false
+      fx = await fixer(`fixer r${r} (Opus)`, `Review round ${r} left these findings:`, open, 'Review')
+    }
     if (fx.handBack) return result(fx)
     const by = fx.by
     gatedHead = fx.head // a gate step, or the next round's Codex step, gates it
@@ -404,7 +416,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     if (last) {
       if (gatedHead !== head && !still) await gate(`gate r${r}`)
       // The closure check verifies the last fixes and judges every other open finding at the gated commit; round 3, or uncounted for a small change.
-      carried = await verify(r, open, by, reopened)
+      carried = await verify(r, open, by, reopened, 'Review', focused && still?.files === 1)
       const counted3 = r === MAX_ROUNDS - 1
       if (counted3) roundsUsed = MAX_ROUNDS
       reviewedHead = gatedHead

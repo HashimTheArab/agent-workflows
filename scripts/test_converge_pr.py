@@ -27,15 +27,16 @@ const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase
 let head, commits = 0
 const setHead = (h) => fs.writeFileSync(path.join(S.fake, 'head'), head = h) // the PR head the fake gh reports
 setHead('a'.repeat(40))
-const calls = [], prompts = {}, agentTypes = {}
+const calls = [], prompts = {}, agentTypes = {}, models = {}
 // With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
   const r = spawnSync(S.zsh ? 'zsh' : '/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
     { encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: S.path, HOME: S.home, CMD: cmd } })
   return { exitCode: r.status, output: ((r.stdout || '') + (r.stderr || '')).slice(-6000) }
 }
-async function agent(prompt, { label, agentType }) {
+async function agent(prompt, { label, agentType, model }) {
   calls.push(label)
+  models[label] = model
   if (agentType) agentTypes[label] = agentType
   prompts[label] = prompt
   if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
@@ -75,7 +76,7 @@ async function agent(prompt, { label, agentType }) {
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
 run(S.args, agent, parallel, () => {}, () => {})
   .then((result) => ({ result }), (e) => ({ error: String(e.message || e) }))
-  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, agentTypes })))
+  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, agentTypes, models })))
 """
 
 # Stands in for scripts/codex-review.js at its marketplace path: prints $FAKE/codex.json and logs its arguments.
@@ -725,6 +726,8 @@ class ConvergeBotsTest(unittest.TestCase):
         self.assertNotIn("size check", out["calls"])
         self.assertFalse(any(c.startswith(("deep review", "codex r2")) for c in out["calls"]), out["calls"])
         self.assertIn("closure r1", out["calls"])
+        self.assertEqual(out["models"]["fixer r1"], "opus")
+        self.assertEqual(out["models"]["closure r1"], "opus")
         self.assertIn("codex-r1.json", out["prompts"]["fixer r1"])  # the fixer reads Codex's full finding there
         for want in ("Small change: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), low risk (none); size check skipped, Codex review only, one round.",
                      "Verify (not counted) at 111111111111: nothing open.",
@@ -735,6 +738,34 @@ class ConvergeBotsTest(unittest.TestCase):
                                 size={**SIZE, "smallestLines": 1})
         self.assertIn("size check", out["calls"])
         self.assertIn("Not small: 1 non-test lines (1 added, 0 deleted, 50 moved; 2 files), changes state.\nSize check: 1 lines", out["result"]["review"])
+
+    def test_focused_review_fixes_use_sonnet(self) -> None:
+        base = self.size_repo()
+        self.git("reset", "--hard", base)
+        (self.wt / "a.go").write_text("a\nb\n")
+        self.git("commit", "-qam", "edit one file")
+        finding = {"file": "a.go", "line": 1, "title": "bug", "scenario": "trigger"}
+        for severity, risk, test, fixer, closure in (
+            ("P2", False, "test fix", "sonnet", "sonnet"),
+            ("P2", False, "", "sonnet", "opus"),
+            ("P1", False, "test fix", "opus", "opus"),
+            ("P2", True, "test fix", "opus", "opus"),
+        ):
+            with self.subTest(severity=severity, risk=risk, test=test):
+                out = self.run_workflow([[]], base=base, risk={"risky": risk, "reason": "state" if risk else "none"},
+                                        codex={"1": [{**finding, "severity": severity}]},
+                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test=test)]}})
+                self.assertTrue(out["result"]["ready"], out["result"])
+                self.assertEqual(out["models"]["fixer r1"], fixer)
+                self.assertEqual(out["models"]["closure r1"], closure)
+
+        out = self.run_workflow([[]], base=base, risk={"risky": False, "reason": "none"},
+                                codex={"1": [{**finding, "severity": "P2"}]},
+                                fixers={"fixer r1": {"outcome": "blocked", "reason": "needs two production files"},
+                                        "fixer r1 (Opus)": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(out["models"]["fixer r1 (Opus)"], "opus")
+        self.assertEqual(out["models"]["closure r1"], "opus")
 
     def test_over_50_lines_is_never_small(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(extra=50), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
