@@ -7,9 +7,11 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -325,6 +327,71 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         self.assertIn("network denied", json.loads(denied.stdout)["handBack"])
         self.assertIn("standalone codex exec", denied.stderr)
         self.assertEqual((self.fake / "body.md").read_text(), body)
+
+    def test_codex_host_sigterm_kills_active_codex_child_and_cleans_tmpdir(self) -> None:
+        codex = self.bin / "codex"
+        codex.write_text(r"""#!/usr/bin/env python3
+import json, os, signal, sys
+from pathlib import Path
+spec = Path(sys.argv[sys.argv.index("--output-schema") + 1])
+tmp = Path(os.environ["FAKE"], "codex.started.tmp")
+tmp.write_text(json.dumps({"pid": os.getpid(), "dir": str(spec.parent)}))
+os.replace(tmp, Path(os.environ["FAKE"], "codex.started"))
+signal.pause()
+""")
+        codex.chmod(0o755)
+        claude = self.bin / "claude"
+        claude.write_text('#!/bin/sh\njq -n --arg head "$(git rev-parse HEAD)" \'{structured_output: {head: $head, risky: true, risk: "state", findings: []}}\'\n')
+        claude.chmod(0o755)
+        subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/main"], check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
+        (self.fake / "head").write_text(head)
+        (self.fake / "threads.json").write_text(self.snapshot([], []).replace("a" * 40, head))
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", skipSizeCheck=True)
+        env = {**os.environ, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        proc = subprocess.Popen(["node", ROOT / "scripts/converge-pr.js"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        started = self.fake / "codex.started"
+        codex_pid = None
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(args))
+            proc.stdin.close()
+            deadline = time.monotonic() + 10
+            while not started.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    self.fail(f"runner exited early ({proc.returncode}): {proc.stderr.read() if proc.stderr else ''}")
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "codex child never started")
+            info = json.loads(started.read_text())
+            codex_pid = info["pid"]
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=5), 143)
+            self.assertFalse(Path(info["dir"]).exists(), "codex temp dir leaked after SIGTERM")
+            dead_deadline = time.monotonic() + 3
+            alive = True
+            while time.monotonic() < dead_deadline:
+                try:
+                    os.kill(codex_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"orphaned codex child {codex_pid} survived SIGTERM")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
+            if codex_pid is not None:
+                try:
+                    os.killpg(codex_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_invalid_arbitration_cannot_clear_a_disputed_p1(self) -> None:
         for reply in ({}, {"verdict": "unknown", "reason": "?"}, {"verdict": "rejection-valid", "reason": " "}):

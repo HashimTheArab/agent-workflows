@@ -13,10 +13,10 @@ function strictSchema(key, value) {
   return { ...value, additionalProperties: false, required: Object.keys(value.properties) }
 }
 
-const activeShells = new Set()
+const activeCleanups = new Set()
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.once(sig, () => {
-    for (const kill of activeShells) kill(sig)
+    for (const cleanup of activeCleanups) cleanup(sig)
     process.exit(sig === 'SIGINT' ? 130 : 143)
   })
 }
@@ -27,7 +27,7 @@ async function runShell(label, cmd) {
     const child = spawn('bash', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
     let out = '', timedOut = false, killTimer = null
     const killGroup = (sig) => { if (child.pid) try { process.kill(-child.pid, sig) } catch {} }
-    activeShells.add(killGroup)
+    activeCleanups.add(killGroup)
     const timer = setTimeout(() => {
       timedOut = true
       killGroup('SIGTERM')
@@ -47,7 +47,7 @@ async function runShell(label, cmd) {
     try {
       ;[code, signal] = await once(child, 'close')
     } finally {
-      activeShells.delete(killGroup)
+      activeCleanups.delete(killGroup)
       clearTimeout(timer)
       if (killTimer) clearTimeout(killTimer)
       if (timedOut) killGroup('SIGKILL')
@@ -71,15 +71,21 @@ async function main() {
   const agent = async (prompt, { label, model, effort, schema }) => {
     if (!Object.hasOwn(models, model)) throw new Error(`Unknown model for ${label}: ${model}`)
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
+    let child = null
+    const cleanup = (sig) => {
+      if (child?.pid) try { process.kill(-child.pid, sig) } catch {}
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    activeCleanups.add(cleanup)
     try {
       const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
       fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
       const readOnly = schema.properties.findings || schema.properties.smallestLines
       console.error(`${label} (${models[model]}, ${effort})`)
-      const child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', models[model],
+      child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', models[model],
         '-c', `model_reasoning_effort="${effort}"`, ...(readOnly ? ['--sandbox', 'read-only'] : []),
-        '--output-schema', spec, '-o', out, '-'], { stdio: ['pipe', 'ignore', 'inherit'], timeout: 3 * 3600000 })
-      child.stdin.on('error', () => child.kill())
+        '--output-schema', spec, '-o', out, '-'], { stdio: ['pipe', 'ignore', 'inherit'], detached: true, timeout: 3 * 3600000 })
+      child.stdin.on('error', () => { if (child.pid) try { process.kill(-child.pid, 'SIGTERM') } catch {} })
       child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
       const [code, signal] = await once(child, 'close')
       if (code !== 0) throw new Error(`${label} failed (${signal || code})`)
@@ -87,6 +93,7 @@ async function main() {
     } catch (error) {
       throw new Error(`${label} returned no usable result\n${error.message}`)
     } finally {
+      activeCleanups.delete(cleanup)
       fs.rmSync(dir, { recursive: true, force: true })
     }
   }

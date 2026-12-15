@@ -260,7 +260,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   if (before <= SMALL_LINES) {
     cx = await codex('codex r1')
     small = cx.risky === false && !risks.length
-    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, ${cx.reviewer} review only, one round` : `Not small: ${said(first)}, ${cx.risky ? cx.risk : 'prior correctness finding'}`)
+    history.push(small ? `Small change: ${said(first)}, low risk (${cx.risk}); size check skipped, ${cx.reviewer} review only, one round` : `Not small: ${said(first)}, ${cx.risky === false ? 'prior correctness finding' : (cx.risk || 'risk unknown')}`)
     if (!small) [est, dp] = await all(async () => A.skipSizeCheck ? null : sizeCheck(), () => deepReview(1, BASE))
   } else {
     history.push(`Not small: ${said(first)}, over ${SMALL_LINES}`)
@@ -369,8 +369,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       if (d.correctness) f.correctness = true
       const cause = d.causedBy || f.causedBy
       const orig = d.action === 'reverted' && start.find((x) => x.id === cause)
-      // A revert must name a fix this run made.
-      if ((d.action === 'follow-up' && mandatory(f)) || (d.action === 'reverted' && !orig)) {
+      if (d.action === 'follow-up' && mandatory(f)) {
         reopened.push({ ...f, mustFix: true, scenario: `${f.scenario} [fixer said ${d.action}: ${d.reason}]` })
         by.set(f.id, { ...d, action: 'parked' })
         continue
