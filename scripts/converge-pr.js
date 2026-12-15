@@ -37,6 +37,7 @@ async function runShell(label, cmd) {
     const [code, signal] = await once(child, 'close')
     clearTimeout(timer)
     if (killTimer) clearTimeout(killTimer)
+    if (timedOut) killGroup('SIGKILL')
     if (code === 75 && !timedOut) continue
     return { exitCode: timedOut ? 124 : (code ?? (signal ? 128 : 1)), output: out.slice(-6000) }
   }
