@@ -135,7 +135,7 @@ if (o['--pr']) {
   const fork = (r) => spawnSync('git', ['merge-base', r, head], { encoding: 'utf8' }).stdout.trim()
   if (!fork(pr.baseRefOid) || fork(pr.baseRefOid) !== fork(base)) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
-  const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e).join('\n') : ''
+  const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e + 1).join('\n') : ''
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
   // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
   const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^.* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
@@ -150,6 +150,11 @@ if (o['--pr']) {
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again ? used : used + 1} of 3.`].filter(Boolean)
   const section = [START, '### Review', '', said, ...lines, ...size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
+  if (prev === head && old !== section) die(2, 'this head already has a different review; preserve it until the fix is pushed')
+  if (old === section) {
+    console.log(out)
+    process.exit(0)
+  }
   const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
   fs.writeFileSync(at('body.md'), next)
   run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])

@@ -35,8 +35,10 @@ jq -n --arg wt "$PWD" '{wt: $wt, base: "main", pr: 123, gate: "warmrack run -- n
   node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
 ```
 
-Codex starts fresh `codex exec` sessions and uses the signed-in `claude` CLI for independent reviews. The size and code reviews run read-only. Configure the CLI to allow
-the other steps to run the gate, fetch, commit, push and edit the PR as needed. The runner prints JSON on
+Codex starts fresh `codex exec` sessions and uses the signed-in `claude` CLI for independent reviews. The size and code reviews
+run read-only. Check that standalone `codex exec` sessions have network access and can write to the worktree
+and Git directory, run the gate, push and edit the PR. A permission granted only to the parent session does
+not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
 stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
 
 ### Review rules

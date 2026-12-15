@@ -363,6 +363,9 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     }
     disputed.forEach((f, i) => {
       const v = must(verdicts[i], `arbiter ${f.id}`)
+      if (!VERDICT.properties.verdict.enum.includes(v.verdict) || typeof v.reason !== 'string' || !v.reason.trim()) {
+        throw new Error(`arbiter ${f.id} returned an invalid verdict or missing reason`)
+      }
       if (v.verdict === 'finding-stands') left.push({ ...f, mustFix: true, scenario: `${f.scenario} [arbiter: ${v.reason}]` })
       else rejected.push(`${brief(f)}: ${by.get(f.id).reason} (arbiter agreed: ${v.reason})`)
     })

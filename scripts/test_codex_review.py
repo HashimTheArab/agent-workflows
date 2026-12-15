@@ -270,6 +270,19 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
         self.assertEqual(self.review("--pr", "1").returncode, 2)
 
+    def test_changing_reviewers_cannot_clear_a_finding_on_the_same_head(self) -> None:
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        first = (self.fake / "body.md").read_text()
+        self.assertIn("[P1]", first)
+        self.answer([])
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), first)
+        (self.wt / "a.go").write_text("fixed\n")
+        head = self.commit("fix")
+        self.assertEqual(self.review("--opus-first", "--pr", "1", "--last").returncode, 0)
+        self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
+
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
         self.answer([P2])
         self.assertEqual(self.review("--pr", "1").returncode, 0)

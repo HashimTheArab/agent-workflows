@@ -43,6 +43,9 @@ async function main() {
     }
   }
   const result = await run(args, agent, parallel, console.error, console.error, host)
+  if (result.handBack?.startsWith('failed: fetch base failed')) {
+    console.error('Check standalone codex exec access to Git, the network and gh. Parent session grants do not carry over.')
+  }
   console.log(JSON.stringify(result))
   if (!result.ready) process.exitCode = 1
 }

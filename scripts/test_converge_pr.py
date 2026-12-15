@@ -69,7 +69,7 @@ async function agent(prompt, { label, agentType }) {
     return { outcome: fx.outcome || 'done', reason: fx.reason || '', head, dispositions: fx.dispositions || [] }
   }
   if (/^closure/.test(label)) return { results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
-  if (/^arbiter/.test(label)) return { verdict: 'rejection-valid', reason: 'ok' }
+  if (/^arbiter/.test(label)) return S.arbiter ?? { verdict: 'rejection-valid', reason: 'ok' }
   throw new Error(`unexpected agent ${label}`)
 }
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
@@ -202,7 +202,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, size: dict | None = None,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, gated_head: dict | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", **args) -> dict:
+                     codex_fail: list | None = None, gated_head: dict | None = None, aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -211,7 +211,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "size": size, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "aliases": aliases, "zsh": zsh, "home": str(self.home),
+            "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -285,6 +285,27 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         self.assertIn("gpt-6.3-astra 0", body)
         self.assertIn(f"Clean head: {head}", body)
         self.assertIn("Claude Opus 5.5 (high) 0", body)
+
+        (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
+        denied = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+                                env=env, capture_output=True)
+        self.assertEqual(denied.returncode, 1)
+        self.assertIn("network denied", json.loads(denied.stdout)["handBack"])
+        self.assertIn("standalone codex exec", denied.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), body)
+
+    def test_invalid_arbitration_cannot_clear_a_disputed_p1(self) -> None:
+        for reply in ({}, {"verdict": "unknown", "reason": "?"}, {"verdict": "rejection-valid", "reason": " "}):
+            with self.subTest(reply=reply):
+                out = self.run_workflow(
+                    [[]], deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                    fixers={"fixer r1": {"dispositions": [disp("D1.1", "rejected")]}}, arbiter=reply,
+                )
+                result = out["result"]
+                self.assertFalse(result["ready"])
+                self.assertIn("arbiter D1.1", result["handBack"])
+                self.assertEqual([f["id"] for f in result["open"]], ["D1.1"])
+                self.assertIn("Clean head: none yet", result["review"])
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
