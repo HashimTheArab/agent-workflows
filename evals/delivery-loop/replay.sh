@@ -6,9 +6,10 @@ if [[ $# != 2 ]]; then
     echo "Usage: bash replay.sh REPO PR" >&2
     exit 2
 fi
-row=$(awk -v repo="$1" -v pr="$2" 'NR>1 && $1==repo && $2==pr {print}' cases.tsv)
+row=$(awk -F '[/\t]' -v repo="$1" -v pr="$2" '
+    NR>1 && $5==repo && $7==pr {print $5, $7, $8, $9}' cases.tsv)
 [[ -n $row ]] || { echo "Unknown case" >&2; exit 2; }
-read -r repo pr first final _ <<<"$row"
+read -r repo pr first final <<<"$row"
 case "$repo/$pr" in
     agent-workflows/44) check=(python3 scripts/validate.py) ;;
     agent-workflows/58) check=(python3 evals/simplify-diff/run.py evals/simplify-diff/results.jsonl) ;;

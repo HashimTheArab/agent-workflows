@@ -1,19 +1,19 @@
-repo	pr	first	final	rounds
-agent-workflows	27	e3affae3046ae6cc302574456167477e1637c81e	7cb3f80f4636aeb7084ae54642b79f9676522d58	3
-agent-workflows	29	3b1d7a6ec7ff31af5c8ffdda96a6e9f121fb7d09	0470e1c2623ab1e5d3dd0932143919e23abb1864	3
-agent-workflows	32	25b229002b27f7ef1673c20af11a525198b7371b	ddb28006e23842885f034bc916dd572174838f8c	3
-agent-workflows	35	2a196a409b00a7cf415c678bccbba0447c9e4add	88d3cff700465e816f24443a0129f1a12c8fdb37	3
-agent-workflows	36	69efc59ce48b4519e32053e5b4828308d45fb836	4f3c137eff1e93d2e0315557c76e65e227c7b4ba	3
-agent-workflows	38	83a7e227dbecf17c45dc423442fb4bc62916bca8	83a7e227dbecf17c45dc423442fb4bc62916bca8	1
-agent-workflows	43	f7f50a0bcc627995b8b691efed2ca0ff2c60af4c	a3600208074a5ecc89da8fca90367c21b22b5fa9	3
-agent-workflows	44	618eeb8e8e35f370b425e089d0f611e01141ab6a	618eeb8e8e35f370b425e089d0f611e01141ab6a	1
-agent-workflows	58	223b6dde1b884ac9764243e4a8fcacdf7e801a38	caad840247bd08ee5fe4491f0102c9416d3d22f4	2
-gophertunnel	313	a8284b705a317153b0694f29335f6b3060ac7392	a8284b705a317153b0694f29335f6b3060ac7392	1
-gophertunnel	328	dc919b56daf4b09d134d7406f1feeed2d6177ffa	88b86e027e005217c5696b8bf0ef62d4cbc80461	2
-gophertunnel	329	344e1be3d5b542c524e79f4b9b559a310acb57da	bfafe900d31c2725d0f6ea274589f52f92992640	3
-gophertunnel	333	a63b0bee65c1bdf50cbdda44f02bfee27264aba2	f0e582adc5200809016bfda42c50ed76d811d316	2
-go-nethernet	26	78ab4da66f41a67a751393ef8ff21b5ac94400e0	78ab4da66f41a67a751393ef8ff21b5ac94400e0	1
-go-nethernet	27	725e0419957f6e3c0aaaf0b38ce3e9ccad7c17ca	18c6d95e7850a1d8e805a0d9047ab0e62a08ec92	3
-go-nethernet	30	a7afe23ea80c4d0e2bd4e6803a9850113b0561d5	c27f5c911b16b66a8681363f286fab2eb101eada	3
-go-nethernet	31	05338170b6c986457d906a1529bb429e81569b56	05338170b6c986457d906a1529bb429e81569b56	1
-go-nethernet	32	42ea6f8cd8aeca428b7c48c159d184851154795e	42ea6f8cd8aeca428b7c48c159d184851154795e	1
+PR	First	Final	Rounds	Forward	Reverse	Case	Final side	Opus 5.5	GPT-6.3 Astra	Fable 5.2	Gemini 4 Neon	What differed
+https://github.com/HashimTheArab/agent-workflows/pull/27	e3affae3046ae6cc302574456167477e1637c81e	7cb3f80f4636aeb7084ae54642b79f9676522d58	3	Assertion	Assertion	6	B	B	B	B	B	A small change grows during fixes. The earlier test harness did not expect a recount.
+https://github.com/HashimTheArab/agent-workflows/pull/29	3b1d7a6ec7ff31af5c8ffdda96a6e9f121fb7d09	0470e1c2623ab1e5d3dd0932143919e23abb1864	3	Harness error	Assertion	11	A	A	A	A	A	The review record was missing in a narrow clone. The old test expected a branch name instead of a commit.
+https://github.com/HashimTheArab/agent-workflows/pull/32	25b229002b27f7ef1673c20af11a525198b7371b	ddb28006e23842885f034bc916dd572174838f8c	3	Assertion	Assertion	1	B	B	B	B	B	Size reports and the handling of refused rewrites changed.
+https://github.com/HashimTheArab/agent-workflows/pull/35	2a196a409b00a7cf415c678bccbba0447c9e4add	88d3cff700465e816f24443a0129f1a12c8fdb37	3	Assertion	Pass	9	A	A	A	A	A	Which credentials Git tried and whether it fetched submodules changed.
+https://github.com/HashimTheArab/agent-workflows/pull/36	69efc59ce48b4519e32053e5b4828308d45fb836	4f3c137eff1e93d2e0315557c76e65e227c7b4ba	3	Assertion	Pass	5	A	A	A	A	A	A move with a shared prefix counted as 15 changed lines instead of one.
+https://github.com/HashimTheArab/agent-workflows/pull/38	83a7e227dbecf17c45dc423442fb4bc62916bca8	83a7e227dbecf17c45dc423442fb4bc62916bca8	1	Control	Control	-	-	-	-	-	-	Identical commits.
+https://github.com/HashimTheArab/agent-workflows/pull/43	f7f50a0bcc627995b8b691efed2ca0ff2c60af4c	a3600208074a5ecc89da8fca90367c21b22b5fa9	3	Assertion	Pass	10	B	B	B	B	B	Concurrent callers after a crash and the error for missing Perl.
+https://github.com/HashimTheArab/agent-workflows/pull/44	618eeb8e8e35f370b425e089d0f611e01141ab6a	618eeb8e8e35f370b425e089d0f611e01141ab6a	1	Control	Control	-	-	-	-	-	-	Identical commits.
+https://github.com/HashimTheArab/agent-workflows/pull/58	223b6dde1b884ac9764243e4a8fcacdf7e801a38	caad840247bd08ee5fe4491f0102c9416d3d22f4	2	Same archive	Same archive	2	B	B	B	B	B	Both replayed the same 24 edits with the same scores. This runs each version's own scorer.
+https://github.com/HashimTheArab/gophertunnel/pull/313	a8284b705a317153b0694f29335f6b3060ac7392	a8284b705a317153b0694f29335f6b3060ac7392	1	Control	Control	-	-	-	-	-	-	Identical commits.
+https://github.com/HashimTheArab/gophertunnel/pull/328	dc919b56daf4b09d134d7406f1feeed2d6177ffa	88b86e027e005217c5696b8bf0ef62d4cbc80461	2	Pass	Pass	4	A	T	B	B	B	The resource package tests stayed the same.
+https://github.com/HashimTheArab/gophertunnel/pull/329	344e1be3d5b542c524e79f4b9b559a310acb57da	bfafe900d31c2725d0f6ea274589f52f92992640	3	Build error	Assertion	12	A	A	A	A	A	A new check called a missing helper. The old tests expected earlier identification of a pack.
+https://github.com/HashimTheArab/gophertunnel/pull/333	a63b0bee65c1bdf50cbdda44f02bfee27264aba2	f0e582adc5200809016bfda42c50ed76d811d316	2	Assertion	Pass	3	A	A	A	T	A	A rejected record left the encoder at its nesting limit. Encoding the next valid record failed, as did skipping a record after a decode error. Both passed after review.
+https://github.com/HashimTheArab/go-nethernet/pull/26	78ab4da66f41a67a751393ef8ff21b5ac94400e0	78ab4da66f41a67a751393ef8ff21b5ac94400e0	1	Control	Control	-	-	-	-	-	-	Identical commits.
+https://github.com/HashimTheArab/go-nethernet/pull/27	725e0419957f6e3c0aaaf0b38ce3e9ccad7c17ca	18c6d95e7850a1d8e805a0d9047ab0e62a08ec92	3	Build error	Build error	8	B	B	A	B	B	The tests inspect a map whose type changed.
+https://github.com/HashimTheArab/go-nethernet/pull/30	a7afe23ea80c4d0e2bd4e6803a9850113b0561d5	c27f5c911b16b66a8681363f286fab2eb101eada	3	Assertion	Build error	7	B	A	A	B	T	The first version kept a virtual adapter. The old test relied on a removed helper.
+https://github.com/HashimTheArab/go-nethernet/pull/31	05338170b6c986457d906a1529bb429e81569b56	05338170b6c986457d906a1529bb429e81569b56	1	Control	Control	-	-	-	-	-	-	Identical commits.
+https://github.com/HashimTheArab/go-nethernet/pull/32	42ea6f8cd8aeca428b7c48c159d184851154795e	42ea6f8cd8aeca428b7c48c159d184851154795e	1	Control	Control	-	-	-	-	-	-	Identical commits.
