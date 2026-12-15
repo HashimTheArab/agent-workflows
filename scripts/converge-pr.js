@@ -13,12 +13,21 @@ function strictSchema(key, value) {
   return { ...value, additionalProperties: false, required: Object.keys(value.properties) }
 }
 
+const activeShells = new Set()
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.once(sig, () => {
+    for (const kill of activeShells) kill(sig)
+    process.exit(sig === 'SIGINT' ? 130 : 143)
+  })
+}
+
 async function runShell(label, cmd) {
   console.error(`${label} (bash)`)
   for (;;) {
     const child = spawn('bash', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
     let out = '', timedOut = false, killTimer = null
-    const killGroup = (sig) => { try { process.kill(-child.pid, sig) } catch {} }
+    const killGroup = (sig) => { if (child.pid) try { process.kill(-child.pid, sig) } catch {} }
+    activeShells.add(killGroup)
     const timer = setTimeout(() => {
       timedOut = true
       killGroup('SIGTERM')
@@ -34,10 +43,15 @@ async function runShell(label, cmd) {
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', append)
     child.stderr.on('data', append)
-    const [code, signal] = await once(child, 'close')
-    clearTimeout(timer)
-    if (killTimer) clearTimeout(killTimer)
-    if (timedOut) killGroup('SIGKILL')
+    let code, signal
+    try {
+      ;[code, signal] = await once(child, 'close')
+    } finally {
+      activeShells.delete(killGroup)
+      clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
+      if (timedOut) killGroup('SIGKILL')
+    }
     if (code === 75 && !timedOut) continue
     return { exitCode: timedOut ? 124 : (code ?? (signal ? 128 : 1)), output: out.slice(-6000) }
   }

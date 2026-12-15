@@ -1168,13 +1168,40 @@ exec {shutil.which("git")} "$@"
             self.assertIn(f'"id": "C1.{i}"', out["prompts"]["fixer r1"])
 
     def test_small_change_that_grows_gets_round_two(self) -> None:
+        base = self.size_repo()
+        base_sha = subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", base], text=True).strip()
         p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
-        out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, risk={"risky": False, "reason": "none"},
                                 codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 50, "dispositions": [disp("C1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertIn("deep review r2", out["calls"])
+        self.assertIn(f"git diff {base_sha}...HEAD", out["prompts"]["deep review r2"])
+        self.assertNotIn("a" * 40, out["prompts"]["deep review r2"])
         self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50; round 2 adds the Opus review.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])
+
+    def test_unclaimed_fix_that_grows_past_50_lines_gets_whole_head_deep_review(self) -> None:
+        base = self.size_repo(extra=48)
+        base_sha = subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", base], text=True).strip()
+        p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
+        out = self.run_workflow([[]], base=base, skipSizeCheck=False, risk={"risky": False, "reason": "none"},
+                                codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 2, "dispositions": [disp("C1.1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("deep review r2", out["calls"])
+        self.assertIn(f"git diff {base_sha}...HEAD", out["prompts"]["deep review r2"])
+        self.assertIn("over 50; round 2 adds the Opus review.", out["result"]["review"])
+
+    def test_unattributed_revert_hands_back_instead_of_false_clean(self) -> None:
+        out = self.run_workflow(
+            [[]],
+            deep={"1": [{"severity": "P1", "correctness": True, "file": "a.go", "title": "bug", "scenario": "s"}]},
+            codex={"2": [{"severity": "P2", "file": "a.go", "title": "regression", "scenario": "s"}]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
+                    "fixer r2": {"commit": True, "dispositions": [disp("C2.1", "reverted")]}},
+        )
+        self.assertFalse(out["result"]["ready"], out["result"])
+        self.assertIn("without naming a valid fix id", out["result"]["handBack"])
+        self.assertIn("Clean head: none yet", out["result"]["review"])
 
 
 if __name__ == "__main__":
