@@ -78,7 +78,6 @@ size check, and gets the session's one Codex review. A diagnose-only request sta
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
   `simplify-diff` method and estimates the smallest correct version in non-test lines, files and new concepts, anywhere in the
   workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
-  The low-risk exception in Scale applies to the workflow’s size check.
 - At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, a fresh builder
   rewrites once. A refused rewrite goes to the round-1 judge with the proposal; smaller cuts go there as P2 "needless
   complexity" findings. Only placement elsewhere hands back. The PR body shows the budget against actual and estimate.
