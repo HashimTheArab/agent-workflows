@@ -40,8 +40,8 @@ const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejec
 const CLOSURE = obj({ results: arr(obj({ id: str, closed: bool, reason: str })) })
 
 const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title}`
-// A subagent's prompt cache lasts 5 minutes, so a longer wait pays for the whole context again.
-const WAITS = 'Keep every command and every wait under 4 minutes (Bash timeout 240000 ms). Start anything that may take longer, such as the gate, in the background, then check on it with waits under 4 minutes until it finishes. Never return while a job you still need is running.'
+// A subagent's prompt cache lasts 5 minutes, so a longer foreground wait pays for the whole context again.
+const WAITS = 'Limit each foreground wait to 4 minutes (Bash timeout 240000 ms for foreground calls only). Start anything that may take longer, such as the gate, once in the background without a 4-minute cap, then check on that same job in bounded 3–4 minute intervals (no rapid polling or sleep loops) until it finishes. Confirm its final exit status, never restart it merely because a wait expired, and never return while a job you still need is running.'
 const opus = (prompt, label, schema, phase) => agent(`${prompt}\n${WAITS}`, { label, model: 'opus', effort: 'high', schema, phase })
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none

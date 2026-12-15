@@ -500,7 +500,8 @@ class ConvergeBotsTest(unittest.TestCase):
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]},
                                         "bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         for label in ("size check", "deep review r1", "fixer r1", "closure r1", "arbiter D1.2", "bot fixer"):
-            self.assertIn("240000 ms", out["prompts"][label], label)
+            self.assertIn("240000 ms for foreground calls only", out["prompts"][label], label)
+            self.assertIn("Confirm its final exit status", out["prompts"][label], label)
 
     def size_repo(self, extra: int = 0) -> str:
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
