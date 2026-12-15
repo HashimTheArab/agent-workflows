@@ -19,7 +19,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
 - Risky change, including one that re-derives data another component already serves or adds a heavy runtime dependency: two blind design sketches across the workspace; build the smaller one that meets the done lines.
 - A fix's test fails on the old code. The change deletes what it replaces.
-- Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: a fresh builder rewrites once; a refusal and smaller cuts go to round 1 as P2 findings. Only a much smaller home elsewhere hands back.
+- Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Inside `converge-pr`, a change of 51–75 non-test lines may skip this size check only when the first review explicitly reports low risk. Smallest correct version at 2/3 of the diff or less: a fresh builder rewrites once; a refusal and smaller cuts go to round 1 as P2 findings. Only a much smaller home elsewhere hands back.
 - At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options. The agent session that wrote a step never judges it; a fresh agent judges it, and it may run the same model.
 - A finding needs a realistic trigger and a material effect. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Review bots are advisory and start no round. Read them once on the final head, without waiting, and settle each open thread; a bot with no result yet is listed and does not block "ready".
@@ -30,7 +30,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 ## Scale
 
 A small change (the agents block defines it; the PR body says so) keeps the done lines inline, skips the design note and the
-size check, and gets the session's one Codex review. A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
+size check, and gets the session's one Codex review. A diagnose-only request stays read-only. A plan, question or research request starts no delivery. Inside `converge-pr`, the low-risk single-review path extends to 75 non-test lines. If a fixer changes the head and the resulting diff exceeds 50 non-test lines, Codex and Opus review the fixes.
 
 ## Cut
 
@@ -78,6 +78,7 @@ size check, and gets the session's one Codex review. A diagnose-only request sta
 - A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
   `simplify-diff` method and estimates the smallest correct version in non-test lines, files and new concepts, anywhere in the
   workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
+  The low-risk exception in Scale applies to the workflow’s size check.
 - At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, a fresh builder
   rewrites once. A refused rewrite goes to the round-1 judge with the proposal; smaller cuts go there as P2 "needless
   complexity" findings. Only placement elsewhere hands back. The PR body shows the budget against actual and estimate.

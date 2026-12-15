@@ -889,6 +889,15 @@ exec {shutil.which("git")} "$@"
         self.assertIn("Round 2 at 111111111111", r["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.\nClean head: " + "1" * 40, r["review"])
 
+    def test_unclaimed_fix_above_50_lines_gets_full_round_two(self) -> None:
+        p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
+        out = self.run_workflow([[]], base=self.size_repo(extra=48), risk={"risky": False, "reason": "none"},
+                                codex={"1": [p2]},
+                                fixers={"fixer r1": {"commit": True, "grow": 2, "dispositions": [disp("C1.1", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("codex r2", out["calls"])
+        self.assertIn("deep review r2", out["calls"])
+
     def test_a_fixer_head_that_fails_the_gate_is_not_ready(self) -> None:
         p2 = {"severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
         gate = 'test "$(git log -1 --format=%s)" != grow'

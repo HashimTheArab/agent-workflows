@@ -396,6 +396,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     let last = r === MAX_ROUNDS - 1 || unchangedWide, still = null
     if (small && r === 1 && !last) {
       const unread = gatedHead !== head && !open.some((f) => by.get(f.id).action === 'fixed')
+      if (unread && (await gate('gate unclaimed fix', { count: true })).lines > SMALL_LINES) small = false
       if (unread) history.push('Round 1 fixer committed without claiming a fix; round 2 reviews that commit')
       else if ((still = gatedHead === head ? first : await gate('gate r1', { count: true })).lines > SMALL_LINES) {
         small = false
