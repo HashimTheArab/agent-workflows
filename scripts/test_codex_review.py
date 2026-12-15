@@ -376,6 +376,18 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 2)
         self.assertEqual((self.fake / "body.md").read_text(), body)
 
+        # A zero-round converge-pr handoff with a workflow-formatted correctness finding also blocks standalone review.
+        wf_body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            "Rounds used: 0 of 3. Handed back: failed: codex r1 after rewrite\nClean head: none yet\n\n"
+            "**Remaining, not fixed here:**\n- C1a.1 P3 a.go:2: [correctness] overlap\n"
+            "<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(wf_body)
+        self.answer([])
+        self.assertEqual(self.review("--pr", "1").returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), wf_body)
+
     def test_correctness_still_blocks_on_the_last_small_review(self) -> None:
         self.answer([P2])
         self.review("--pr", "1")

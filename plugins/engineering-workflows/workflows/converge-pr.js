@@ -162,8 +162,8 @@ async function writeBody(text, head) {
 const result = async (extra) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
-  // A failed first review must leave the prior review section intact for the next run.
-  if (!roundsUsed && risks.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
+  // A failed first review before any findings are collected must leave the prior review section intact for the next run.
+  if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
   let w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head moved to ${w.moved} after the review of ${r.reviewedHead}` })
@@ -196,7 +196,7 @@ const risks = fetched.output.split('\n').flatMap((l) => {
   const s = l.match(/^PRIOR=- \[(P[0-3])\] \[correctness\] (.+)$/)
   if (s) return [{ severity: s[1], file: 'prior review', title: s[2] }]
   const w = l.match(/^PRIOR=- \S+ (P[0-3]) (.+?): \[correctness\] (.+)$/)
-  return w ? [{ severity: w[1], file: w[2], title: `${w[3]} (${w[2]})` }] : []
+  return w ? [{ severity: w[1], file: w[2], title: w[2] === 'prior review' ? w[3] : `${w[3]} (${w[2]})` }] : []
 })
 
 try {
@@ -272,11 +272,20 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   // Shown beside the size, never a gate; a placement hand-back shows it too.
   const B = A.budget, planned = [[B?.lines, 'lines'], [B?.files, 'files'], [B?.concepts, 'new concepts']].filter(([v]) => v != null).map(([v, u]) => `${v} ${u}`).join(', ')
   const budget = () => planned && history.push(`Budget: ${planned} planned; ${at.lines} lines, ${at.files} files at review${est ? `; size check's estimate ${est.smallestLines} lines` : ''}`)
+  const priorRisks = () => risks.filter(({ title }) => {
+    const norm = oneLine(title)
+    return !(cx?.findings || []).some((f) => {
+      if (!f.correctness) return false
+      const loc = ` (${f.file}${f.line ? `:${f.line}` : ''})`
+      return norm === oneLine(`${f.title}${loc}`) || (norm.endsWith(loc) && norm.startsWith(oneLine(f.title)))
+    })
+  }).map((r, i) => ({ id: `R${i + 1}`, severity: r.severity, correctness: true, file: r.file, title: r.title, scenario: 'Verify this earlier report against the current diff.' }))
   if (est) {
     const proposals = []
     history.push(`Size check: ${before} lines, smallest ${est.smallestLines}${est.elsewhere ? `; elsewhere about ${est.elsewhereLines}: ${est.where}` : ''}`)
     // A much smaller home in another component is a placement decision for whoever owns the PR, not a rewrite here.
     if (est.elsewhere && est.elsewhereLines <= (before * 2) / 3) {
+      carried = [...reports('1a').filter(mandatory), ...priorRisks()]
       budget()
       return result({ handBack: `belongs elsewhere (about ${est.elsewhereLines} lines against ${before}): ${est.where}` })
     }
@@ -295,7 +304,7 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
       const h0 = cx.head
       if (rw.head !== h0) {
         // A clean review of the rewrite cannot establish what happened to an earlier finding.
-        carried = reports('1a').filter(mandatory)
+        carried = [...reports('1a').filter(mandatory), ...priorRisks()]
         ;[cx, dp] = await all(() => codex('codex r1 after rewrite', { count: true }), () => deepReview(1, BASE))
       }
       const changed = cx.head !== h0
@@ -303,6 +312,7 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
         gatedHead = cx.head
         at = cx.count
         history.push(`After the rewrite: ${said(at)}`)
+        carried = carried.filter((f) => !f.id.startsWith('R'))
       } else carried = []
       const took = changed && rw.outcome === 'done' && rw.dispositions.length === 1 && rw.dispositions[0].id === 'size' && rw.dispositions[0].action === 'fixed'
       // Anything short of one confirmed rewrite is judged in round 1: the proposal and each separate cut, like any finding.
@@ -311,16 +321,7 @@ Keep the tests that check what you keep; delete code and tests for behavior noth
     carried.push(...proposals.map((f, i) => ({ ...f, id: `S${i + 1}` })))
   } else if (!small) history.push('Size check: skipped')
   budget()
-  for (const { severity, file, title } of risks) {
-    const norm = oneLine(title)
-    if (!cx.findings.some((f) => {
-      if (!f.correctness) return false
-      const loc = ` (${f.file}${f.line ? `:${f.line}` : ''})`
-      return norm === oneLine(`${f.title}${loc}`) || (norm.endsWith(loc) && norm.startsWith(oneLine(f.title)))
-    })) {
-      carried.push({ id: `R${carried.length + 1}`, severity, correctness: true, file, title, scenario: 'Verify this earlier report against the current diff.' })
-    }
-  }
+  carried.push(...priorRisks())
 
   // ---- Review: round 1 the whole head, round 2 the fixes, round 3 verify only.
   phase('Review')

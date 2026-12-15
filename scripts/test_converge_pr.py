@@ -859,8 +859,12 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         self.assertIn("retained result", out["prompts"]["arbiter D1a.1"])
 
     def test_failed_rewrite_retry_preserves_original_correctness_findings(self) -> None:
+        prior_body = ("<!-- converge-pr:review:start -->\n### Review\n"
+                      "- [P3] [correctness] Earlier standalone risk (b.go:9)\nClean head: none yet\n"
+                      "<!-- converge-pr:review:end -->\n")
         risk = {"severity": "P3", "correctness": True, "file": "a.go", "title": "overlap", "scenario": "s"}
-        failed = self.run_workflow([[]], base=self.size_repo(extra=47), skipSizeCheck=False, size={**SIZE, "smallestLines": 20},
+        failed = self.run_workflow([[]], base=self.size_repo(extra=47), body=prior_body, skipSizeCheck=False,
+                                   size={**SIZE, "smallestLines": 20},
                                    codex={"1": [risk]}, deep={"1": [{**risk, "title": "retained result"}]},
                                    codex_fail=["codex r1 after rewrite"],
                                    fixers={"size rewrite": {"commit": True, "dispositions": [disp("size", "fixed")]}})
@@ -869,11 +873,32 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         saved_body = (self.fake / "body.md").read_text()
         self.assertIn("overlap", saved_body)
         self.assertIn("retained result", saved_body)
+        self.assertIn("Earlier standalone risk", saved_body)
         retried = self.run_workflow([[]], body=saved_body, risk={"risky": False, "reason": "none"},
                                     fixers={"fixer r1": {"outcome": "blocked"}})
         self.assertFalse(retried["result"]["ready"])
         self.assertIn("overlap", retried["prompts"]["fixer r1"])
         self.assertIn("retained result", retried["prompts"]["fixer r1"])
+        self.assertIn("Earlier standalone risk", retried["prompts"]["fixer r1"])
+        self.assertNotIn("(prior review)", retried["prompts"]["fixer r1"])
+
+    def test_placement_handoff_preserves_prior_and_current_correctness_findings(self) -> None:
+        prior_body = ("<!-- converge-pr:review:start -->\n### Review\n"
+                      "- [P3] [correctness] Earlier standalone risk (b.go:9)\nClean head: none yet\n"
+                      "<!-- converge-pr:review:end -->\n")
+        current = {"severity": "P3", "correctness": True, "file": "a.go", "title": "current risk", "scenario": "s"}
+        handed = self.run_workflow([[]], base=self.size_repo(), body=prior_body, skipSizeCheck=False,
+                                   size={**SIZE, "elsewhere": True, "where": "the API", "elsewhereLines": 0},
+                                   deep={"1": [current]})
+        self.assertIn("belongs elsewhere", handed["result"]["handBack"])
+        saved_body = (self.fake / "body.md").read_text()
+        self.assertIn("Earlier standalone risk", saved_body)
+        self.assertIn("current risk", saved_body)
+        retried = self.run_workflow([[]], body=saved_body, risk={"risky": False, "reason": "none"},
+                                    fixers={"fixer r1": {"outcome": "blocked"}})
+        self.assertFalse(retried["result"]["ready"])
+        self.assertIn("Earlier standalone risk", retried["prompts"]["fixer r1"])
+        self.assertIn("current risk", retried["prompts"]["fixer r1"])
 
     def test_duplicate_dispositions_cannot_overwrite_correctness_classification(self) -> None:
         out = self.run_workflow(
