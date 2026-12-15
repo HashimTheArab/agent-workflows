@@ -60,6 +60,13 @@ stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
   only when nothing counts or, on the one `--last` re-review of a fixed head, when no P0, P1 or correctness risk is
   left. Needs `node`, `perl`, `git`, the `codex` CLI and, for `--pr`, `gh`.
 
+Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`.
+The next review moves it into its own directory and switches to the requested commit, so unchanged files stay
+in place. Concurrent reviews get separate checkouts. If reuse fails or the checkout contains extra or modified
+files, the reviewer gets a fresh checkout. To reclaim the space between reviews, run
+`git worktree remove "$(git rev-parse --path-format=absolute --git-common-dir)/codex-review-idle"`.
+Codex runs with `--ephemeral` and the review script keeps its logs and structured results.
+
 ## Principles
 
 - Cut before code: at most five done lines and an optional size budget. Only the owner settles product decisions.
