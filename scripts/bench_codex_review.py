@@ -50,12 +50,16 @@ def benchmark(directory: Path) -> None:
     def measure(head: str) -> tuple[int, int]:
         review_dir = repo / ".git" / "codex-review" / f"{head[:12]}-{base[:12]}"
         review_dir.mkdir(parents=True, exist_ok=True)
-        command = ["node", str(REVIEW), base, "--now", head]
-        with subprocess.Popen(command, cwd=repo, env=env, stdout=subprocess.DEVNULL) as worker:
-            os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
-            counters = dict(line.split(": ") for line in Path(f"/proc/{worker.pid}/io").read_text().splitlines())
-            if worker.wait():
-                raise subprocess.CalledProcessError(worker.returncode, command)
+        command = [
+            sys.executable, "-c",
+            "import pathlib, subprocess, sys; "
+            "r = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL); "
+            "sys.stdout.write(pathlib.Path('/proc/self/io').read_text()); "
+            "sys.exit(r.returncode)",
+            "node", str(REVIEW), base, "--now", head,
+        ]
+        out = subprocess.check_output(command, cwd=repo, env=env, text=True)
+        counters = dict(line.split(": ") for line in out.splitlines())
         return int(counters["wchar"]), int(counters["write_bytes"])
 
     git("init", "-q")
