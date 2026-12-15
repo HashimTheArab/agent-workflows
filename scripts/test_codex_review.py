@@ -298,8 +298,9 @@ exec {real} "$@"
         self.answer([])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
-        # Another clean review cannot run an extra round once both small-change reviews are used.
+        # Another clean review (including --since) cannot revoke or run an extra round once both small-change reviews are used.
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 2)
+        self.assertEqual(self.review("--opus-first", "--pr", "1", "--since", self.base).returncode, 2)
         self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
         # A blocking P1 on that same head revokes readiness without incrementing rounds past 2.
         shutil.rmtree(Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "opus-review")

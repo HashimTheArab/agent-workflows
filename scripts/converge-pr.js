@@ -16,8 +16,16 @@ function strictSchema(key, value) {
 async function runShell(label, cmd) {
   console.error(`${label} (bash)`)
   for (;;) {
-    const child = spawn('bash', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 600000 })
-    let out = ''
+    const child = spawn('bash', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+    let out = '', timedOut = false, killTimer = null
+    const killGroup = (sig) => { try { process.kill(-child.pid, sig) } catch {} }
+    const timer = setTimeout(() => {
+      timedOut = true
+      killGroup('SIGTERM')
+      killTimer = setTimeout(() => killGroup('SIGKILL'), 2000)
+      killTimer.unref()
+    }, 600000)
+    timer.unref()
     const append = (chunk) => {
       out += chunk
       if (out.length > 65536) out = out.slice(-16384)
@@ -27,8 +35,10 @@ async function runShell(label, cmd) {
     child.stdout.on('data', append)
     child.stderr.on('data', append)
     const [code, signal] = await once(child, 'close')
-    if (code === 75) continue
-    return { exitCode: code ?? (signal ? 128 : 1), output: out.slice(-6000) }
+    clearTimeout(timer)
+    if (killTimer) clearTimeout(killTimer)
+    if (code === 75 && !timedOut) continue
+    return { exitCode: timedOut ? 124 : (code ?? (signal ? 128 : 1)), output: out.slice(-6000) }
   }
 }
 
