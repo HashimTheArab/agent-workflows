@@ -10,11 +10,20 @@ question** (how to build, present or run something, where good companies differ)
 asks for several models or the choice is costly to undo; otherwise compare the candidates side by side yourself,
 since docs for one option are not a comparison. Skip both when no outside source could change a repo-local answer.
 
+## Sources for every path
+
+Read the source page or PDF this session. Search snippets, AI summaries and memory are leads only. If a source is
+blocked or missing, try another primary source. Flag anything still unverified and leave it out of the decision.
+
+Check advertised prices and features against the relevant terms, fair use policy, billing docs or API spec.
+Check caps and seat minimums for the plan, region and billing period. For regulations, read the official text
+in force for the jurisdiction and date.
+
 ## Quick path: a fact
 
-1. Check the repo first: pinned versions, lockfiles, config and how the thing is used today.
-2. Read the official docs, upstream source, the standard or the release notes for those versions. Use third-party
-   posts only to fill a gap you can name.
+1. Start with the user's case. If a repo is involved, check pinned versions, lockfiles, config and current use.
+2. Read the official docs, upstream source, standard or release notes that apply. Use third-party posts only
+   to fill a gap you can name.
 3. Note the date and version of each source. Say when sources are old, disagree or do not match the version in use.
 4. Stop at the smallest set of sources that settles the decision.
 5. Give the answer first. Cite each key claim next to it, keep source facts apart from your inference, and name what
@@ -39,9 +48,8 @@ session cannot write files, put it in full in each panelist's prompt.
   a peer at our scale, a standard-setter, and one that tried the popular way and dropped it. Name the three to five
   things to record for each, such as where it lives, its structure and its cadence for a changelog.
 - **The answer**: numbered questions, a worked example built on the real data (a mockup, config, copy or query ready
-  to use), rejected alternatives in a line each, and a word cap. Every claim about another company carries a URL and
-  the quoted passage, read on the live page this session; a claim from memory is marked as such. The answer is
-  returned, and saved to a named file where the session can write.
+  to use), rejected alternatives in a line each, and a word cap. Include the source rules above in the brief.
+  Give a URL and short quote for each external claim. Return the answer and save it to the named file if possible.
 - **Read-only**: no edits, posts or messages to anyone.
 
 ### 2. Run the panel
@@ -60,7 +68,7 @@ session cannot write files, put it in full in each panelist's prompt.
 ### 3. Decide
 
 - Put the answers side by side: where they agree, where they differ, and the claim each difference rests on.
-- Open the source of every company claim the decision rests on. Models misremember what companies do and pages
+- Open the source of every external claim the decision rests on. Models misremember what companies do and pages
   change, so drop a claim you cannot find on the page and say you dropped it.
 - Panelists who all read the same few pages count as one view.
 - For each practice you adopt, say why it works for them and whether that condition holds here (scale, team,
@@ -76,7 +84,7 @@ session cannot write files, put it in full in each panelist's prompt.
 - What changes: the source of truth, who does what each time, and what to stop doing.
 - Rejected alternatives, one line each with the reason, and where the panel split and why you chose your side.
 - What would change the answer, and the cheapest way to test it.
-- Sources: URL and date read, grouped by company.
+- Cite key claims inline. Group sources by publisher with the URL and date read.
 - Share it where the people who act on it will read it. When the question will come up again, distil the lasting
   rules into a domain skill with a sources file, as `service-dashboard-design` does.
 

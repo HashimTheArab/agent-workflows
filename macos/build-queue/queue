@@ -1,0 +1,186 @@
+#!/bin/zsh -f
+# Keep the original PATH for subcommands, including toolchain selectors.
+tool=${0:t}
+shim=${0:a:h}
+if [[ $tool == queue && ${1-} == ./gradlew ]]; then
+  tool=gradle
+  real=$1
+  shift
+else
+  real=$(
+    path=("${(@)path:#$shim}")
+    whence -p "$tool"
+  ) || { print -u2 "build-queue: cannot find $tool outside $shim"; exit 127; }
+fi
+
+# A dry run can execute $(shell ...) and recursive recipes. Only inspect literal goals.
+make_default() {
+  local dir=$1 file=$2
+  if [[ -z $file ]]; then
+    for file in GNUmakefile makefile Makefile; do
+      [[ -f $dir/$file ]] && break
+    done
+  fi
+  [[ $file == /* ]] || file=$dir/$file
+  [[ -f $file && -r $file ]] || return
+  /usr/bin/awk '
+    /^\.DEFAULT_GOAL[[:space:]]*:?=/ {
+      sub(/^[^=]*=[[:space:]]*/, ""); goal=$1; next
+    }
+    !goal && /^[[:alnum:]_-]+[[:space:]]*:([^=]|$)/ {
+      sub(/[[:space:]]*:.*/, ""); goal=$0
+    }
+    END { print goal }
+  ' "$file"
+}
+
+make_build() {
+  setopt localoptions extendedglob
+  local parse_flags=1 dir=$PWD file='' flag value goal
+  local -a goals
+  while (( $# )); do
+    if (( parse_flags )); then
+      case $1 in
+        --) parse_flags=0; shift; continue ;;
+        --version|--help|-v|-h) return 1 ;;
+        # Short flags can be grouped before an option taking a value, e.g. -sC.
+        -[bBdeikLmnpqrRsStw]#[Cf]*|--(directory|file|makefile)(|=*))
+          flag=${1%%=*}
+          if [[ $1 == --* ]]; then
+            value=${1#"$flag"}
+            value=${value#=}
+          else
+            flag=${1##-[bBdeikLmnpqrRsStw]#}
+            value=${flag[2,-1]}
+            flag=${flag[1]}
+          fi
+          shift
+          if [[ -z $value && $# -gt 0 ]]; then value=$1; shift; fi
+          if [[ $flag == C || $flag == --directory ]]; then
+            if [[ $value == /* ]]; then dir=$value; else dir=$dir/$value; fi
+          else
+            file=$value
+          fi
+          continue ;;
+        -[bBdeikLmnpqrRsStw]#[EINoW]|--eval|--include-dir|\
+        --NeXT-option|--old-file|--assume-old|--what-if|--new-file|--assume-new)
+          shift; (( $# )) && shift; continue ;;
+        -[bBdeikLmnpqrRsStw]#[jl]|--jobs|--load-average|--max-load)
+          shift
+          [[ ${1-} == <-> || ${1-} == <->.<-> ]] && shift
+          continue ;;
+        -*) shift; continue ;;
+      esac
+    fi
+    [[ $1 == *=* ]] || goals+=("$1")
+    shift
+  done
+  local build=1
+  if (( ! ${#goals} )); then
+    goal=$(make_default "$dir" "$file")
+    goals+=("$goal")
+    build=0
+  fi
+  for goal in "${goals[@]}"; do
+    case $goal in
+      run|serve|dev|up|start|watch|deploy) return 1 ;;
+      all|build|check|test|bench|lint|android|ios|ci-*|e2e|ui-pack|check-ui-pack) build=0 ;;
+    esac
+  done
+  return $build
+}
+
+case "$tool" in
+  go)
+    subcommand=${1-}
+    [[ $subcommand == -C ]] && subcommand=${3-}
+    [[ $subcommand == -C=* ]] && subcommand=${2-}
+    case $subcommand in
+      build|test|install|vet|generate) ;;
+      run|tool)
+        case " $* " in
+          *golangci-lint*' run '*|*' staticcheck '*|*/staticcheck@*) export GOMAXPROCS=${GOMAXPROCS:-4} ;;
+          *) exec "$real" "$@" ;;
+        esac ;;
+      *) exec "$real" "$@" ;;
+    esac ;;
+  golangci-lint)
+    [[ ${1-} == run ]] || exec "$real" "$@"
+    export GOMAXPROCS=${GOMAXPROCS:-4} ;;
+  make|gmake)
+    make_build "$@" || exec "$real" "$@" ;;
+  xcodebuild)
+    case " $* " in
+      *' -version '*|*' -list '*|*' -show'*|*' test-without-building '*AgentDevice*|*AgentDevice*' test-without-building '*) exec "$real" "$@" ;;
+    esac
+    [[ " $* " == *' -jobs '* ]] || set -- -jobs 4 "$@" ;;
+  gradle|ninja)
+    if [[ $tool == gradle ]]; then
+      for arg in "$@"; do
+        case $arg in
+          --continuous|-t) exec "$real" "$@" ;;
+          -*) continue ;;
+        esac
+        case ${arg##*:} in
+          run|run[A-Z]*|bootRun|appRun) exec "$real" "$@" ;;
+        esac
+      done
+    fi
+    case ${1-} in
+      --version|-v|--status|--stop|--help) exec "$real" "$@" ;;
+    esac
+    if [[ $tool == ninja && " $* " != *' -j'* ]]; then
+      set -- -j4 "$@"
+    fi ;;
+  *)
+    # Do not hold a build slot for a dev server or a watch session.
+    case " $* " in
+      *' --watch '*|*' --watchAll '*|*':watch '*|*' --ui '*) exec "$real" "$@" ;;
+    esac
+    # npm and pnpm also use -w for workspace selection.
+    runner=$tool
+    case $tool in
+      npx|bunx) runner=${1-} ;;
+      npm|pnpm|yarn|bun)
+        script=${1-}
+        [[ $script == exec ]] && runner=${2-}
+        [[ $script == run || $script == run-script ]] && script=${2-}
+        [[ $script == dev || $script == start ]] && exec "$real" "$@" ;;
+    esac
+    case $runner in
+      tsc|vue-tsc|vitest) [[ " $* " == *' -w '* ]] && exec "$real" "$@" ;;
+    esac
+    case "$tool ${1-} " in
+      'tsc '*|'vue-tsc '*|'vitest run '|'playwright test ') ;;
+      *)
+        case " $* " in
+          *' '(build|test|lint|typecheck|type-check|check:types|e2e|build:*|test:*|tsc|vue-tsc)' '*) ;;
+          *) exec "$real" "$@" ;;
+        esac ;;
+    esac ;;
+esac
+
+lock=$HOME/.local/state/agent-build.lock
+# A reused Gradle daemon inherits the client's environment but not its ancestry.
+if [[ ${AGENT_BUILD_LOCK_PID-} == <1-> ]] &&
+   /usr/sbin/lsof -nP -a -p "$AGENT_BUILD_LOCK_PID" -t "$lock" >/dev/null 2>&1; then
+  exec "$real" "$@"
+fi
+
+# Older sessions may have acquired the lock manually.
+ancestors=$(/bin/ps -A -o pid=,ppid=,ucomm= | /usr/bin/awk -v pid=$PPID '
+  { parent[$1]=$2; if ($3=="lockf") candidate[$1]=1 }
+  END { while (pid>1 && !seen[pid]++) {
+    if (candidate[pid]) print pid
+    pid=parent[pid]
+  } }
+')
+if [[ -n $ancestors ]]; then
+  owner=$(/usr/sbin/lsof -nP -a -p "${ancestors//$'\n'/,}" -t "$lock" 2>/dev/null)
+  if [[ -n $owner ]]; then
+    export AGENT_BUILD_LOCK_PID=${owner%%$'\n'*}
+    exec "$real" "$@"
+  fi
+fi
+export AGENT_BUILD_LOCK_PID=$$
+exec /usr/bin/lockf -k "$lock" "$real" "$@"

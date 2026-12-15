@@ -17,9 +17,10 @@ WORKFLOW = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "workflows"
 CODEX_NAME, CLAUDE_NAME = "Codex (gpt-6.2-sol, high)", "Claude Opus 5.5 (high; Codex was over its usage limit)"
 # Answers with $FAKE/answer.json, HEAD_SHA replaced by the checkout's HEAD, and logs the directory it reviewed.
 CODEX = """#!/bin/sh
-while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in -m) model="$2"; shift ;; -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
 echo "$c" >> "$FAKE/calls"
-[ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
+echo "$model" >> "$FAKE/models"
+[ "$model" = gpt-6.3-astra ] || [ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
 [ ! -f "$FAKE/sleep" ] || sleep "$(cat "$FAKE/sleep")"
 h="$(git -C "$c" rev-parse HEAD)"; [ ! -f "$FAKE/wrong" ] || h=0000
 sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
@@ -27,7 +28,7 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
 # Answers like `claude -p --output-format json` with the same answer as structured_output, and logs its arguments.
 CLAUDE = """#!/bin/sh
 echo "$*" | tr '\\n' ' ' >> "$FAKE/claude-calls"; echo >> "$FAKE/claude-calls"
-[ ! -f "$FAKE/claude-fails" ] || exit 1
+[ ! -f "$FAKE/claude-fails" ] || { jq -n --rawfile msg "$FAKE/claude-fails" '{is_error:true,result:$msg}'; exit 1; }
 sed "s/HEAD_SHA/$(git rev-parse HEAD)/" "$FAKE/answer.json" | jq -c '{is_error: false, structured_output: .}'
 """
 GH = """#!/bin/sh
@@ -126,6 +127,24 @@ class CodexReviewTest(unittest.TestCase):
         self.commit("other")
         self.assertEqual(self.review().returncode, 3)
         self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_opus_first_ignores_cached_sol_review(self) -> None:
+        self.assertEqual(json.loads(self.review().stdout)["reviewer"], CODEX_NAME)
+        r = self.review("--opus-first", "--pr", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
+        self.assertIn("Claude Opus 5.5 (high) reviewed", (self.fake / "body.md").read_text())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_opus_first_only_uses_astra_on_limit(self) -> None:
+        (self.fake / "claude-fails").write_text("disconnected")
+        self.assertEqual(self.review("--opus-first").returncode, 3)
+        self.assertEqual(self.calls(), [])
+        (self.fake / "claude-fails").write_text("usage limit")
+        r = self.review("--opus-first")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("gpt-6.3-astra", json.loads(r.stdout)["reviewer"])
+        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.3-astra"])
 
     def test_a_long_review_exits_75_and_a_rerun_collects_it(self) -> None:
         (self.fake / "sleep").write_text("3")
@@ -251,6 +270,59 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
         self.assertEqual(self.review("--pr", "1").returncode, 2)
 
+    def test_changing_reviewers_cannot_clear_a_finding_on_the_same_head(self) -> None:
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        first = (self.fake / "body.md").read_text()
+        self.assertIn("[P1]", first)
+        self.answer([])
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), first)
+        (self.wt / "a.go").write_text("fixed\n")
+        head = self.commit("fix")
+        self.assertEqual(self.review("--opus-first", "--pr", "1", "--last").returncode, 0)
+        self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
+
+    def test_changing_reviewers_can_revoke_a_clean_head(self) -> None:
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.assertIn(f"Clean head: {self.git('rev-parse', 'HEAD')}", (self.fake / "body.md").read_text())
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
+    def test_late_blocker_can_revoke_a_clean_last_review(self) -> None:
+        self.answer([P2])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        (self.wt / "a.go").write_text("fixed\n")
+        head = self.commit("fix")
+        self.answer([])
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
+        # Another clean review (including --since) cannot revoke or run an extra round once both small-change reviews are used.
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 2)
+        self.assertEqual(self.review("--opus-first", "--pr", "1", "--since", self.base).returncode, 2)
+        self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
+        # A blocking P1 on that same head revokes readiness without incrementing rounds past 2.
+        shutil.rmtree(Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "opus-review")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
+    def test_concurrent_hosts_preserve_a_blocking_review(self) -> None:
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review().returncode, 0)
+        self.answer([])
+        self.assertEqual(self.review("--opus-first").returncode, 0)
+        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5"', 'grep -q "Claude Opus" "$5" && sleep 1; cp "$5"')
+                                            .replace("baseRefOid: $o}' ;;", "baseRefOid: $o}'; sleep 1 ;;"))
+        runs = [subprocess.Popen(["node", SCRIPT, self.base, "--pr", "1", *flags], cwd=self.wt, env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for flags in ([], ["--opus-first"])]
+        for run in runs:
+            run.communicate(timeout=15)
+        self.assertEqual(runs[0].returncode, 0)
+        self.assertIn(runs[1].returncode, [0, 2])
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
         self.answer([P2])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
@@ -265,8 +337,9 @@ exec {real} "$@"
         (self.fake / "body.md").write_text("Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\nRound 1 at abcdef012345: Codex 1, 1 to fix.\n"
                                            "Rounds used: 1 of 3. Handed back: findings still open\nClean head: none yet\n<!-- converge-pr:review:end -->\n")
         before = (self.fake / "body.md").read_text()
-        self.answer([P2])
+        self.answer([])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        self.assertEqual(self.review("--pr", "1", "--opus-first").returncode, 2)
         self.assertEqual((self.fake / "body.md").read_text(), before)
 
     def test_leaving_the_small_path_keeps_the_rounds_used(self) -> None:

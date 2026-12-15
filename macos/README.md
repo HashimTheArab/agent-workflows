@@ -16,3 +16,22 @@ install -m 755 macos/orphan-reaper/orphan-reaper macos/orphan-reaper/keep-alive 
 cp macos/*/*.plist ~/Library/LaunchAgents/
 for p in macos/*/*.plist; do launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/"$(basename "$p")"; done
 ```
+
+## Build queue
+
+Run `macos/build-queue/install` on each Mac. It adds a startup line to
+`~/.zshenv`, `~/.zlogin`, `~/.bash_profile` and `~/.bashrc`. New non-interactive
+shells that load these files queue common Go, Make, Xcode, Gradle and JS builds
+and tests behind one per-user lock. Interactive shells, Gradle run tasks and continuous
+builds stay outside the queue. Make skips common server goals. It checks literal
+defaults without evaluating the Makefile and queues unknown defaults.
+
+A new `.bash_profile` loads the first readable
+`.bash_login` or `.profile`. Rerun after installing a new tool.
+
+Absolute paths, existing shells and custom scripts can bypass the queue.
+For an uncovered command, use `lockf -k "$HOME/.local/state/agent-build.lock" command`.
+Leave watch sessions and servers outside the lock. To disable, remove the four
+startup lines sourcing `~/.local/share/agent-build/activate` and start a new shell.
+
+Run `python3 macos/build-queue/test_queue.py` on macOS to check locking with stand-in tools.
