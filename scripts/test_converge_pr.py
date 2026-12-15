@@ -444,6 +444,22 @@ signal.pause()
         self.assertIn("| P1 Race | Open | Still unresolved. |", result["handoff"])
         self.assertIn("unresolved P0/P1 bot thread", result["handoff"])
 
+    def test_handoff_keeps_report_when_deep_review_fails(self) -> None:
+        bug = {"severity": "P1", "file": "a.go", "title": "drops data", "scenario": "saving drops data"}
+        result = self.run_workflow([[]], codex={"1": [bug]}, nulls=["deep review r1"])["result"]
+        self.assertFalse(result["ready"])
+        self.assertIn("| P1 drops data | Open | Still unresolved. |", result["handoff"])
+
+    def test_handoff_distinguishes_a_shared_title_at_different_lines(self) -> None:
+        report = {"severity": "P2", "file": "a.go", "title": "loses the edit", "scenario": "edit a cell"}
+        result = self.run_workflow(
+            [[]], codex={"1": [{**report, "line": 2}, {**report, "line": 9}]},
+            nulls=["fixer r1"],
+        )["result"]
+        self.assertFalse(result["ready"])
+        self.assertEqual(result["handoff"].count("| P2 loses the edit | Open |"), 2)
+        self.assertNotIn("reported twice", result["handoff"])
+
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
             [[thread(1, "**Undo this**")]],

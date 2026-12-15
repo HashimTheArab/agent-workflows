@@ -129,12 +129,15 @@ const said = (c) => `${c.lines} non-test lines (${c.added} added, ${c.deleted} d
 let roundsUsed = 0, reviewedHead = null, carried = []
 let gatedHead = null // readiness holds only for the commit the last gate passed on: round 1's own, or a fixer's
 const fixed = [], rejected = [], followUps = [], history = [], bots = []
-const reviews = [], reported = new Map(), decisions = new Map()
+const reviews = [], deepReviews = [], reported = new Map(), decisions = new Map()
 const remember = (findings) => findings.forEach((f) => { if (!reported.has(f.id)) reported.set(f.id, f) })
 const decide = (f, status, verdict) => decisions.set(f.id, { status, verdict })
 const cell = (value) => oneLine(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\|/g, '&#124;').replace(/`/g, '&#96;')
-const findingKey = (f) => JSON.stringify([f.file, oneLine(f.title)])
+const findingKey = (f) => JSON.stringify([f.file, f.line || 0, oneLine(f.title)])
 function handoff(r, commits) {
+  for (const v of reviews) {
+    if (!v.recorded) remember(v.findings.map((f, i) => ({ ...f, id: `${v.head}:${v.since || 'whole'}:${i}` })))
+  }
   remember(carried)
   const open = new Map(carried.map((f) => [f.id, f]))
   const grouped = new Map()
@@ -147,17 +150,22 @@ function handoff(r, commits) {
     const pending = group.findLast((f) => open.has(f.id))
     const f = pending || group.at(-1)
     const decision = decisions.get(f.id)
-    const status = pending && decision?.status !== 'Fix undone' ? 'Open' : decision?.status || 'Open'
+    const status = pending ? (decision?.status === 'Fix undone' ? 'Fix undone' : 'Open') : decision?.status || 'Open'
     const verdict = status === 'Open' && decision?.status !== status ? 'Still unresolved.' : decision?.verdict || 'Still unresolved.'
     const repeat = group.length > 1 ? ' (reported twice or more)' : ''
     return `| ${cell(`${f.severity} ${f.title}`)} | ${status}${repeat} | ${cell(verdict)} |`
   })
   const whole = reviews.findLast((v) => !v.since)
   const partial = reviews.findLast((v) => v.since)
+  const deepWhole = deepReviews.findLast((v) => !v.since)
+  const deepPartial = deepReviews.findLast((v) => v.since)
   const describe = (v) => `${cell(v.reviewer)} at \`${v.head}\`, ${v.count} finding(s)`
   const reviewStatus = [
     whole ? `Last whole-PR review: ${describe(whole)}.` : 'No whole-PR review completed by this run.',
     ...(partial && (!whole || reviews.indexOf(partial) > reviews.indexOf(whole)) ? [`Last partial review: ${describe(partial)} on the changes since \`${partial.since}\`, ${partial.repeats} repeated.`] : []),
+    ...(deepWhole ? [`Last whole-PR deep review: ${describe(deepWhole)}.`] : []),
+    ...(deepPartial && (!deepWhole || deepReviews.indexOf(deepPartial) > deepReviews.indexOf(deepWhole)) ? [`Last partial deep review: ${describe(deepPartial)} on the changes since \`${deepPartial.since}\`.`] : []),
+    ...(r.movedHead ? [`The PR moved to \`${r.movedHead}\`. Fetch and verify that head before reporting its commits.`] : []),
     ...(r.reviewedHead ? [`Workflow reviewed head: \`${r.reviewedHead}\` after ${r.roundsUsed} round(s).`] : []),
     ...commits.map(({ head, subject }) => {
       const reviewed = reviews.findLast((v) => v.head === head)
@@ -206,14 +214,14 @@ const result = async (extra) => {
   if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false, handoff: handoff(r, []) }
   let w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
-    Object.assign(r, { ready: false, handBack: `the PR head moved to ${w.moved} after the review of ${r.reviewedHead}` })
+    Object.assign(r, { ready: false, movedHead: w.moved, handBack: `the PR head moved to ${w.moved} after the review of ${r.reviewedHead}` })
     r.review = section(r)
     w = await writeBody(r.review)
   }
   r.bodyWritten = w.ok
   // Without the saved count a later run would start the rounds over.
   if (!r.bodyWritten) Object.assign(r, { ready: false, handBack: `the PR body was not updated; save the returned review in it before any rerun${r.handBack ? `. ${r.handBack}` : ''}` })
-  return { ...r, handoff: handoff(r, w.commits || []) }
+  return { ...r, handoff: handoff(r, r.movedHead ? [] : w.commits || []) }
 }
 if (USED > 0) return usedUp(USED)
 
@@ -271,7 +279,7 @@ try {
     const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, fields, 'Review')
     const earlier = new Set(reviews.flatMap((r) => r.keys))
     const keys = findings.map(findingKey)
-    reviews.push({ head: v.head, since, reviewer: v.reviewer, count: findings.length, keys, repeats: keys.filter((key) => earlier.has(key)).length })
+    reviews.push({ head: v.head, since, reviewer: v.reviewer, count: findings.length, findings, keys, repeats: keys.filter((key) => earlier.has(key)).length })
     return { ...v, findings, count: count ? counted(out, label) : null }
   }
   const sizeCheck = async () => must(await opus(`You are a blind size reviewer in fresh context, read-only: never edit, commit or push. You see only the done lines and the diff; do not read the PR body, issue, commit messages or any design note.
@@ -290,14 +298,29 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
 
   // ---- Round 1's reviews. The independent reviewer judges risk and reviews small, low-risk changes alone.
   // A bigger one starts the size check and both reviews together; a size rewrite reviews its new head again.
-  let cx, dp = [], est = null, at = first, small = false, reviewFrom = 0
+  let cx, dp = [], dpSince, est = null, at = first, small = false, reviewFrom = 0
   function reports(r) {
     if ([...cx.findings, ...dp].some((f) => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification: update the review script')
     const head = cx.head
-    return [
+    const review = reviews.findLast((v) => v.findings === cx.findings)
+    if (review) review.recorded = true
+    if (!small && !deepReviews.some((v) => v.findings === dp)) {
+      deepReviews.push({ head, since: dpSince, reviewer: DEEP, count: dp.length, findings: dp })
+    }
+    const entries = [
       ...cx.findings.map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head, scenario: `The full finding is .findings[${i}] in ${cx.out}` })),
       ...dp.map((f, i) => ({ ...f, id: `D${r}.${i + 1}`, before: head })),
     ]
+    // A rewrite proposal can read round one's same reviewer results under two sets of IDs.
+    // If it returns the same head, the normal round owns those observations.
+    if (r !== '1a') {
+      for (const f of entries) {
+        const prior = f.id.replace(/^(C|D)1\./, (match, reviewer) => `${reviewer}1a.`)
+        if (reported.get(prior)?.before === f.before) reported.delete(prior)
+      }
+    }
+    remember(entries)
+    return entries
   }
   const before = first.lines
   if (before <= SMALL_LINES) {
@@ -430,7 +453,6 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       history.push(`${f.id} reverted ${cause}: ${d.reason}`)
       if (!fixed.includes(orig)) continue
       fixed.splice(fixed.indexOf(orig), 1)
-      decide(orig, 'Fix undone', d.reason)
       if (mandatory(orig)) reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
       else followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
     }
@@ -464,7 +486,12 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
       if (!c || !c.closed) left.push({ ...f, mustFix: true, title: `${f.title.replace(/ \(verification failed: .*\)$/, '')} (verification failed: ${oneLine(c?.reason || 'not checked')})` })
       else {
         decide(f, 'Fixed', c.reason)
-        if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
+        const d = by.get(f.id)
+        if (d.action === 'fixed') fixed.push({ ...f, test: d.test || 'none' })
+        else {
+          const orig = reported.get(d.causedBy || f.causedBy)
+          if (orig) decide(orig, 'Fix undone', c.reason)
+        }
       }
     }
     for (const f of stale) {
@@ -550,6 +577,7 @@ For each, closed=true only when the code it targets no longer exists at ${gatedH
     const fixIds = [...fixed.map((f) => f.id), ...open.filter((f) => by.get(f.id).action === 'fixed').map((f) => f.id)]
     let left
     ;[left, cx, dp] = await all(() => verify(r, open, by, []), () => codex(`codex r${r + 1}`, { since: head }), async () => small ? [] : deepReview(r + 1, grew ? BASE : head, fixIds))
+    dpSince = grew ? undefined : head
     if (cx.head !== gatedHead) throw new Error(`codex r${r + 1} reviewed ${cx.head}, not the fixer's head ${gatedHead}`)
     carried = [...left, ...reopened]
     history.push(`Round ${r} settled: carried ${carried.map((f) => f.id).join(', ') || 'none'}`)
