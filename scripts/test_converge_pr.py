@@ -429,6 +429,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
                                         "fixer r2": {"commit": True, "dispositions": [disp("C2.1", "reverted", causedBy="D1.1")]}})
         r = out["result"]
+        self.assertIn("D1.1 P1 a.go: bug", out["prompts"]["fixer r2"])
         self.assertIn("closure r2", r["handBack"])
         self.assertIn("D1.1", [f["id"] for f in r["open"]])
 
@@ -917,7 +918,7 @@ exec {shutil.which("git")} "$@"
         out = self.run_workflow([[]], base=self.size_repo(), skipSizeCheck=False, risk={"risky": False, "reason": "none"},
                                 codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 50, "dispositions": [disp("C1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertIn("git diff main...HEAD", out["prompts"]["deep review r2"])
+        self.assertNotIn("a" * 40, out["prompts"]["deep review r2"])
         self.assertIn("Codex 0, Opus 0, 0 to fix", out["result"]["review"])
         self.assertIn("No longer small after round 1 fixes: 51 non-test lines (51 added, 0 deleted, 50 moved; 2 files), over 50; round 2 adds the Opus review.", out["result"]["review"])
         self.assertIn("Rounds used: 2 of 3. Ready.", out["result"]["review"])

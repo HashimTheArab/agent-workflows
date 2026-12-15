@@ -294,7 +294,7 @@ ${JSON.stringify(open, null, 1)}
 For each id, verify it against the code yourself, then pick one action:
 - fixed: real; fix it in scope with a test that fails on the old code (revert the fix, see the test fail, restore it); a "Needless complexity" fix keeps behavior, so name the existing tests that cover what it keeps instead. A P2 fix may only change, narrow or delete code.
 - follow-up: a real P2 whose fix would add state, a timer, a flag, a lock or a layer. Do not build it. Never for P0/P1.
-- reverted: the finding is caused by one of this run's earlier fixes (${fixed.map((f) => f.id).join(', ') || 'none yet'}). Set causedBy to that fix's id and revert it instead of patching it.
+- reverted: the finding is caused by one of this run's earlier fixes (${fixed.map(brief).join('; ') || 'none yet'}). Set causedBy to that fix's id and revert it instead of patching it.
 - rejected: not real; give concrete evidence.
 Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase), label)
     if (fx.outcome !== 'done') return { handBack: `${label} blocked: ${fx.reason}` }
