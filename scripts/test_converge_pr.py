@@ -493,6 +493,15 @@ class ConvergeBotsTest(unittest.TestCase):
                                     disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}})
         self.assertIn("D1.2 P2 a.go: b: rejected D1.2", out["prompts"]["deep review r2"])
 
+    def test_every_judging_agent_is_told_to_keep_waits_under_the_cache_lifetime(self) -> None:
+        out = self.run_workflow([[thread(1, "**A**")]], base=self.size_repo(), skipSizeCheck=False, size={**SIZE, "smallestLines": 1},
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "a", "scenario": "s"},
+                                            {"severity": "P1", "file": "a.go", "title": "b", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]},
+                                        "bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        for label in ("size check", "deep review r1", "fixer r1", "closure r1", "arbiter D1.2", "bot fixer"):
+            self.assertIn("240000 ms", out["prompts"][label], label)
+
     def size_repo(self, extra: int = 0) -> str:
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
