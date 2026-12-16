@@ -60,11 +60,22 @@ class ReviewRecordTest(unittest.TestCase):
         tree = self.git("merge-tree", "--write-tree", left, right)
         head = self.git("commit-tree", tree, "-p", left, "-p", right, "-m", "left")
         target = self.git("commit-tree", tree, "-p", right, "-p", left, "-m", "right")
-        body = f"Clean head: {head}\nReviewed base: {target}\n"
+        body = f"Clean head: {head}\nReviewed merge base: {target}\n"
         self.assertFalse(self.run_check(body, head, (target,))[0])
 
+    def test_plain_updates_with_multiple_current_merge_bases_fail(self) -> None:
+        branch = self.git("rev-parse", "HEAD")
+        main = self.on_main("b.txt", "main\n")
+        self.git("switch", "-qc", "release", branch)
+        self.git("merge", "-q", "--no-edit", main)
+        self.git("switch", "-q", "feat")
+        topic = self.commit("c.txt", "topic\n")
+        self.git("merge", "-q", "--no-edit", main)
+        body = f"Clean head: {topic}\nReviewed merge base: {branch}\n"
+        self.assertFalse(self.run_check(body, bases=("main", "release"))[0])
+
     def test_plain_merge_of_main_passes(self) -> None:
-        body = f"Clean head: {self.clean}\nReviewed base: {self.git('rev-parse', 'main')}\n"
+        body = f"Clean head: {self.clean}\nReviewed merge base: {self.git('rev-parse', 'main')}\n"
         self.on_main("b.txt", "main\n")
         self.git("merge", "-q", "--no-edit", "main")
         self.assertTrue(self.run_check(body)[0])

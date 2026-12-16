@@ -45,7 +45,7 @@ if (!o['--now'] && git('status', '--porcelain')) die(2, 'commit first: the check
 if (!o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
 const mergeBase = git('merge-base', '--all', base, head)
-if (!/^[0-9a-f]{40}$/.test(mergeBase)) die(2, 'review requires a unique merge base')
+if (!mergeBase || mergeBase.includes('\n')) die(2, 'review requires a unique merge base')
 const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 const request = done.length ? require('node:crypto').createHash('sha256').update(JSON.stringify(done)).digest('hex') : ''
 const dir = path.join(common, o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
@@ -200,29 +200,24 @@ if (o['--pr']) {
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
   const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
-  if (revoke && !(blocks || !small)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
+  const changedDiff = old.includes('Reviewed merge base: ') && !old.split('\n').includes(`Reviewed merge base: ${mergeBase}`)
+  if (revoke && !(blocks || !small || (changedDiff && !since))) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
   const approved = !blocks && !since && small
-  const section = [START, '### Review', '', said, ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`), ...lines, ...size, `Clean head: ${approved ? `${head}\nReviewed base: ${pr.baseRefOid}` : 'none yet'}`, END].join('\n')
+  const section = [START, '### Review', '', said, ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`), ...lines, ...size, `Clean head: ${approved ? `${head}\nReviewed merge base: ${mergeBase}` : 'none yet'}`, END].join('\n')
   if (prev === head && old !== section && !cleanBefore) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
-  const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
-  const write = text => {
-    fs.writeFileSync(at('body.md'), text)
+  if (old !== section) {
+    const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
+    fs.writeFileSync(at('body.md'), next)
     run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
   }
-  if (old !== section) write(next)
-  const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
-  if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) {
-    // Do not consume a round or overwrite a newer review after a failed publication.
-    if (old !== section && current.body?.replace(/\r/g, '') === next) {
-      write(cleanBefore ? [...body.slice(0, s), ...body.slice(e + 1)].join('\n') : body.join('\n'))
-    }
-    die(2, 'PR moved while recording the review')
-  }
+  // A second body write could erase a concurrent edit. The checker validates the recorded merge base.
+  const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
+  if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
   fs.closeSync(bodyLock)
 }
 console.log(out)

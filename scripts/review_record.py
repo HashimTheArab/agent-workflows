@@ -26,6 +26,7 @@ def git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.Complet
 
 def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]) -> str | None:
     """Returns None when commit is a clean head with only plain merges of commits on every base on top, else why not."""
+    head = commit
     base = " and ".join(bases)
     while commit not in clean:
         parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()[1:]
@@ -43,12 +44,10 @@ def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]
         commit = side
     reviewed = clean[commit]
     if reviewed:
-        # Ordinary target advances leave the reviewed diff unchanged. Retargeting can expose extra commits.
-        def fork(base: str) -> list[str]:
-            return git(repo, "merge-base", "--all", commit, base, ok=(0, 1)).stdout.split()
+        def fork(revision: str) -> list[str]:
+            return git(repo, "merge-base", "--all", revision, bases[-1], ok=(0, 1)).stdout.split()
 
-        previous = fork(reviewed)
-        if len(previous) != 1 or previous != fork(bases[-1]):
+        if fork(commit) != [reviewed] or (head != commit and len(fork(head)) != 1):
             return "the PR target does not share the unique reviewed merge base"
     return None
 
@@ -61,8 +60,8 @@ def check(body: str, head: str, bases: list[str], repo: str = ".") -> tuple[bool
     for line, following in zip(lines, lines[1:] + [""]):
         if match := re.fullmatch(r"Clean head:[ \t]*([0-9a-f]{40})[ \t]*", line):
             commit = match[1]
-            if following.startswith("Reviewed base:"):
-                base = following.removeprefix("Reviewed base:").strip()
+            if following.startswith("Reviewed merge base:"):
+                base = following.removeprefix("Reviewed merge base:").strip()
                 if not SHA.fullmatch(base):
                     return False, "invalid reviewed base"
                 clean[commit] = base

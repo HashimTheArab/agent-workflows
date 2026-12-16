@@ -337,7 +337,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         body = (self.fake / "body.md").read_text()
         self.assertIn("gpt-6.3-astra 2", body)
-        self.assertIn(f"Clean head: {final_head}\nReviewed base: {self.head('main')}", body)
+        self.assertIn(f"Clean head: {final_head}\nReviewed merge base: {self.head('main')}", body)
         self.assertIn("Claude Opus 5.5 (high) 0", body)
 
         (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")

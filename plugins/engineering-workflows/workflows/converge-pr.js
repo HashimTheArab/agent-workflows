@@ -148,7 +148,7 @@ const section = (r) => `${START}
 
 ${history.map((l) => `${oneLine(l)}.`).join('\n')}
 Rounds used: ${r.roundsUsed} of 1. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack.split('\n')[0])}`}
-${r.resume ? `Resume: ${r.resume}\n` : ''}Clean head: ${r.ready ? `${r.reviewedHead}\nReviewed base: ${BASE}` : 'none yet'}
+${r.resume ? `Resume: ${r.resume}\n` : ''}Clean head: ${r.ready ? `${r.reviewedHead}\nReviewed merge base: ${FORK}` : 'none yet'}
 
 **Fixed:**
 ${bullets(r.fixed)}
@@ -206,10 +206,12 @@ const result = async (extra) => {
 const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; set -o pipefail; cd ${WTQ} && function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(gh pr view ${q(PR)} --json baseRefName -q .baseRefName)" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(gh pr view ${q(PR)} --json baseRefOid -q .baseRefOid)"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
+fork="$(git merge-base --all "$x" HEAD | paste -sd, -)" && echo "FORK=$fork" &&
 echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'converge-gate-*.ok' -delete; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } index($0, "] [correctness] ") || (rem && index($0, ": [correctness] ")) { print "PRIOR=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const FORK = fetched.output.match(/^FORK=([a-f0-9]{40})$/m)?.[1]
 const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
 const BASE = fetched.output.match(/^BASE=([0-9a-f]{40})\s*$/m)?.[1]
-let first = fetched.exitCode === 0 && target && BASE && /^COUNT=/m.test(fetched.output) ? counted(fetched.output, 'fetch base') : null
+let first = fetched.exitCode === 0 && FORK && target && BASE && /^COUNT=/m.test(fetched.output) ? counted(fetched.output, 'fetch base') : null
 if (!first) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
@@ -224,7 +226,7 @@ let risks = fetched.output.split('\n').flatMap((l) => {
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return { ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' }
-const identity = JSON.stringify([1, context, protectedPaths, PR, BASE, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots])
+const identity = JSON.stringify([1, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain)" && test -z "$changes"'
 const remote = `gh pr view ${q(PR)} --json headRefOid,baseRefName,baseRefOid -q '[.headRefOid, .baseRefName, .baseRefOid] | join(" ")'`
@@ -445,7 +447,7 @@ dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(p
 repo="$(gh pr view ${q(PR)} --json headRepository -q .headRepository.id)" && test -n "$repo" &&
 gh repo view "$dest" --json id,defaultBranchRef | jq -e --arg repo "$repo" --arg branch "$branch" '.id == $repo and (.defaultBranchRef.name | length > 0 and . != $branch)' >/dev/null &&
 test "$(${remote})" = ${q(before + ' ' + target + ' ' + BASE)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
-git --no-replace-objects merge-base --is-ancestor ${before} ${head} &&
+git --no-replace-objects merge-base --is-ancestor ${before} ${head} && test "$(git merge-base --all ${BASE} ${head})" = ${FORK} &&
 git push --no-follow-tags "--force-with-lease=refs/heads/$branch:${before}" "$dest" "${head}:refs/heads/$branch" && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${head} &&
 echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`, phase)
       if (push.exitCode !== 0 || !/^PUBLISHED$/m.test(push.output)) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')

@@ -363,7 +363,7 @@ exec {real} "$@"
         written = (self.fake / "written").read_text()
         self.assertTrue(check(written, head, [original], str(self.wt))[0])
         self.assertFalse(check(written, head, [self.base], str(self.wt))[0])
-        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+        self.assertEqual((self.fake / "body.md").read_text(), written)
         gh.write_text(GH)
         retry = self.review("--pr", "1", base=self.base)
         self.assertEqual(retry.returncode, 0, retry.stderr)
@@ -441,6 +441,14 @@ exec {real} "$@"
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
+    def test_target_advance_does_not_erase_a_late_blocker(self) -> None:
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.answer([{**P2, "severity": "P1"}])
+        tip = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}"), "-p", self.base, "-m", "advance")
+        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5" "$FAKE/body.md"', f'cp "$5" "$FAKE/body.md"; echo {tip} > "$FAKE/prbase"'))
+        self.assertIn("PR moved", self.review("--opus-first", "--pr", "1").stderr)
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_concurrent_hosts_preserve_a_blocking_review(self) -> None:
         self.answer([{**P2, "severity": "P1"}])
