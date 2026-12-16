@@ -7,7 +7,8 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 
 - `delivery-loop`: cut a change to done lines and an optional size budget, build the smallest version, run a blind size
   check, then at most three review rounds. Loads on ordinary coding tasks.
-  [See what changed during review on 18 merged PRs](evals/delivery-loop/README.md).
+  [Compare the loop with a solo agent on six Click changes](evals/solo-vs-loop/README.md)
+  or [see what changed during review on 18 merged PRs](evals/delivery-loop/README.md).
 - `simplify-diff`: find the smallest correct version of an overgrown diff during the size check.
   [Compare 12 pairs of Claude Code edits with and without the skill](evals/simplify-diff/README.md).
 - `best-practice-research`: answer version-sensitive questions from primary sources, or run a panel of different models
