@@ -1,142 +1,159 @@
 # Agent Workflows
 
-A short delivery loop for coding agents, plus a few specialist skills, packaged as one plugin for Claude Code and
-Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `AGENTS.md`/`CLAUDE.md`.
+A capped delivery loop and five specialist skills for coding agents, packaged as one plugin (`engineering-workflows`) for Claude Code and Codex. It keeps changes small, runs an independent review against the requested outcomes, and publishes only locally verified commits.
 
-## Skills
-
-- `delivery-loop` keeps investigations solo and gives a code PR one independent review against the current request.
-  Explicit `deep: true` or unresolved prior correctness risks add a second opinion. The comparisons below evaluated the earlier multi-round workflow.
-  [Compare the loop with a solo agent on six Click changes](evals/solo-vs-loop/README.md)
-  or [see what changed during review on 18 merged PRs](evals/delivery-loop/README.md).
-- `simplify-diff`: find the smallest correct version of an overgrown diff on request.
-  [Compare 12 pairs of Claude Code edits with and without the skill](evals/simplify-diff/README.md).
-- `best-practice-research`: answer version-sensitive questions from primary sources, or run a panel of different models
-  on how leading companies handle a design question and settle on one recommendation.
-- `design-product-identity`: design and ship a product logo or app-icon family.
-- `service-dashboard-design`: lay out and check an operational dashboard for a live service, with sourced rules.
-- `macos-resource-triage`: find what is making a Mac hot or slow.
-
-## Workflows
-
-The delivery loop chooses the runner for the current session. Claude Code runs `converge-pr` natively.
-Codex runs [the Node entry point](scripts/converge-pr.js) from `~/.codex/.tmp/marketplaces/hashim-workflows`.
-Both use [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js).
-Install Git, Node, Perl, jq, gh and both model CLIs. Use a local PR branch with origin pointing to its head repository.
-
-| Role | Claude Code | Codex |
-| --- | --- | --- |
-| Extra review, fixes, closure and arbitration | Opus, high | GPT-6.3 Astra, high |
-| Shell steps | Sonnet, low | Direct bash (Node) |
-| Independent review | GPT-6.2 Sol, high | GPT-6.2 Sol, high |
-| Independent review on a usage limit | Opus 5.5, high | Opus 5.5, high |
-
-In Codex, pass the workflow arguments as JSON on stdin. For example, from a clean, pushed PR worktree
-with a trusted gate command, replace the sample values with those for the change.
-
-```bash
-jq -n --arg wt "$PWD" '{wt: $wt, base: "main", pr: 123, gate: "warmrack run -- npm test", done: "Empty searches show all results."}' |
-  node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
-```
-
-Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps with explicit sandbox modes (`read-only` for review/arbitration, `danger-full-access` for fixes/closure so Git commits and throwaway worktrees can write to `.git`) and one retry on untouched rate limits, and uses `codex-review.js` (GPT-6.2 Sol primary, Claude Opus fallback on limit) for independent reviews. Check that standalone `codex exec` sessions can write to the worktree
-and Git directory. Node needs access to the gate, Git push, the network and `gh`. A permission granted only to the parent session does
-not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
-stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
-
-See [delivery-loop](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#review) for arguments,
-review selection, finding dispositions and publication rules. The PR body records findings and the clean head.
-
-A `Resume:` marker identifies a private checkpoint in the worktree’s Git directory. Restore access and rerun
-with the same arguments and checkout once GitHub shows the pushed head. Changed inputs, base commits or
-unexpected head changes require reconciliation. Without a matching checkpoint, spent rounds stay spent.
-
-[The detached reviewer](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
-Both hosts run GPT-6.2 Sol primary (`--opus-first` remains available for explicit Opus-first CLI runs). Exit 75 means the worker is still active. Repeat the same command to collect it.
-The cache includes the outcomes. Use the workflow for delivery, including small PRs.
-
-Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`.
-The next review moves it into its own directory and switches to the requested commit, so unchanged files stay
-in place. Concurrent reviews get separate checkouts. If reuse fails or the checkout contains extra or modified
-files, the reviewer gets a fresh checkout. To reclaim the space between reviews, run
-`git worktree remove "$(git rev-parse --path-format=absolute --git-common-dir)/codex-review-idle"`.
-Codex runs with `--ephemeral` and the review script keeps its logs and structured results.
-
-On Linux, run `python3 scripts/bench_codex_review.py` to compare write volume for fresh and reused checkouts.
-It uses a temporary 32 MiB repository, a stub reviewer and Git, Node and Perl. It reports Linux process I/O
-counters for the first checkout and the median of three runs each for one-file and 256-file changes.
-The counters include Git child processes and measure logical and accounted writes. Physical device throughput
-requires a separate measurement.
-
-## Principles
-
-- Cut before code: at most five done lines and an optional size budget. Only the owner settles product decisions.
-- A PR under review takes no new behavior; new decisions become new PRs.
-- Skills stay short and do not restate what the host already does well.
+The plugin is content only: no hooks, MCP servers, daemons, or injected `AGENTS.md`/`CLAUDE.md`.
 
 ## Install
 
-Codex:
-
-```bash
-codex plugin marketplace add HashimTheArab/agent-workflows
-codex plugin add engineering-workflows@hashim-workflows
-```
-
-Claude Code:
+### Claude Code
 
 ```bash
 claude plugin marketplace add HashimTheArab/agent-workflows
 claude plugin install engineering-workflows@hashim-workflows
 ```
 
-Start a new session (or run `/reload-plugins` in Claude Code) after installing.
-
-## AGENTS.md block
-
-The hard rules live once, between the `agents-block` markers in
-[`delivery-loop/SKILL.md`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md). Repos that opt in carry a
-copy so every agent sees them even when the plugin is not loaded. A maintainer writes and checks the copies:
+### Codex
 
 ```bash
-python3 scripts/agents_block.py sync path/to/AGENTS.md   # write or replace the block; appends it if absent
-python3 scripts/agents_block.py check path/to/AGENTS.md  # exit 1 if missing, hand-edited or behind the source
+codex plugin marketplace add HashimTheArab/agent-workflows
+codex plugin add engineering-workflows@hashim-workflows
+```
+
+Start a new session (or run `/reload-plugins` in Claude Code) after installing.
+
+**Prerequisites for `converge-pr`:** `git`, `node`, `perl`, `jq`, `gh`, and both model CLIs (`claude` and `codex`). Run from a clean, pushed local PR branch whose `origin` points to the PR head repository.
+
+## How `delivery-loop` works
+
+Investigations stay solo. Code changes follow four steps:
+
+1. **Cut:** Pick the component that already owns the data, then write at most five outcome-based done lines (and an optional size budget) before editing. Only the owner settles product decisions; a PR under review takes no new behavior.
+2. **Build:** Implement the smallest change that meets the done lines, with a test that fails on the old code and passes on the new.
+3. **Review:** Run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) for one independent review against the requested outcomes. Explicit `deep: true` or unresolved prior correctness risks add a second opinion.
+4. **Verify and record:** Concrete findings get one fix pass verified locally before pushing. The workflow reads review bots once on the final head, checks required CI, and writes the findings and `Clean head:` record into the PR body.
+
+Both hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex runs [`scripts/converge-pr.js`](scripts/converge-pr.js) from `~/.codex/.tmp/marketplaces/hashim-workflows`.
+
+| Role | Claude Code | Codex |
+| --- | --- | --- |
+| Extra review, fixes, closure, arbitration | Opus, high | GPT-6.3 Astra, high |
+| Shell steps | Sonnet, low | Direct bash (Node) |
+| Independent review | GPT-6.2 Sol, high | GPT-6.2 Sol, high |
+| Independent review (usage-limit fallback) | Opus 5.5, high | Opus 5.5, high |
+
+In Codex, pass the workflow arguments as JSON on stdin from a clean, pushed PR worktree with a trusted gate command (replace the sample values for your change):
+
+```bash
+jq -n --arg wt "$PWD" \
+  '{wt: $wt, base: "main", pr: 123, gate: "npm test", done: "Empty searches show all results."}' |
+  node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
+```
+
+See [`delivery-loop/SKILL.md#review`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#review) for arguments, review selection, finding dispositions, and publication rules.
+
+## Skills
+
+Skills stay short and avoid restating what the host already does well.
+
+| Skill | What it does | Evals |
+| --- | --- | --- |
+| [`delivery-loop`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md) | Cut, build, independently review, and verify a code PR against requested outcomes. | [Solo vs loop (6 Click tasks)](evals/solo-vs-loop/README.md), [18 merged PRs](evals/delivery-loop/README.md) (earlier multi-round workflow) |
+| [`simplify-diff`](plugins/engineering-workflows/skills/simplify-diff/SKILL.md) | Find the smallest correct version of an overgrown diff on request. | [12 paired Claude Code edits](evals/simplify-diff/README.md) |
+| [`best-practice-research`](plugins/engineering-workflows/skills/best-practice-research/SKILL.md) | Answer version-sensitive questions from primary sources, or run a multi-model panel on industry practice and settle on one recommendation. | — |
+| [`design-product-identity`](plugins/engineering-workflows/skills/design-product-identity/SKILL.md) | Design and ship a product logo or app-icon family as deterministic vector geometry. | — |
+| [`service-dashboard-design`](plugins/engineering-workflows/skills/service-dashboard-design/SKILL.md) | Lay out and check an operational dashboard for a live service, with sourced query and threshold rules. | — |
+| [`macos-resource-triage`](plugins/engineering-workflows/skills/macos-resource-triage/SKILL.md) | Diagnose what is making a Mac hot, slow, or memory-constrained before stopping anything. | — |
+
+## Repo integrations (optional)
+
+### `AGENTS.md` block
+
+The hard delivery rules live once between `<!-- agents-block:start -->` and `<!-- agents-block:end -->` in [`delivery-loop/SKILL.md`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md). Repos that opt in carry a copy so every agent sees them even when the plugin is not loaded.
+
+Sync or check copies with [`scripts/agents_block.py`](scripts/agents_block.py):
+
+```bash
+python3 scripts/agents_block.py sync path/to/AGENTS.md   # write or replace the block; appends if absent
+python3 scripts/agents_block.py check path/to/AGENTS.md  # exit 1 if missing, hand-edited, or behind source
 python3 scripts/agents_block.py status [path ...]        # print the source hash and each file's state
 ```
 
-Symlinked `AGENTS.md` files are followed and text outside the markers is left alone. The copy starts with a
-`source: agent-workflows <sha> sha256:<hash>` line. A consumer repo can catch hand edits in CI without this repo:
+Symlinked `AGENTS.md` files are followed and text outside the markers is untouched. Each synced copy begins with `<!-- source: agent-workflows <sha> sha256:<hash> -->`, so a consumer repo can catch hand edits in CI without cloning this repo:
 
 ```bash
 sed -n '/^<!-- agents-block:start -->$/,/^<!-- agents-block:end -->$/p' AGENTS.md | sed '1,2d;$d' | shasum -a 256
 ```
 
-and compare the result with the recorded hash.
+Compare the output against the recorded hash. To keep a repo's copy current automatically, run [`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml) on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests.
 
-A repo keeps its copy current by running [`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml)
-on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests.
+### `Review record` CI check
 
-## Review record check
+[`.github/workflows/review-record.yml`](.github/workflows/review-record.yml) is a reusable workflow a repo calls on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `ready_for_review`), pinned by commit SHA, with `contents: read` and `pull-requests: read`.
 
-[`.github/workflows/review-record.yml`](.github/workflows/review-record.yml) is a reusable workflow a repo calls on
-`pull_request` (opened, synchronize, reopened, edited, ready_for_review), pinned by commit SHA, with `contents: read`
-and `pull-requests: read`. **Update the checker pin before upgrading to 0.11.** New approvals use
-`Clean head: <head> from <merge-base>`. Older checkers reject that format. The updated checker
-accepts legacy records and rejects changed or ambiguous merge bases on new records.
-The check fails unless the PR body's `Clean head:` line covers the current head, plain merges of
-commits already on both the default branch and the PR's target included. So a stacked PR that merges its unreviewed
-parent branch turns red, and so does a PR into another long-lived branch that takes updates from that branch. The rules
-are in [`scripts/review_record.py`](scripts/review_record.py).
+> **Upgrading to 0.11:** Update the checker pin before upgrading. New approvals use `Clean head: <head> from <merge-base>`, which older checkers reject. The updated checker accepts legacy records and rejects changed or ambiguous merge bases on new records.
 
-## macOS jobs
+The check fails unless the PR body's `Clean head:` line covers the current head, plain merges of commits already on both the default branch and the PR's target included. A stacked PR that merges its unreviewed parent branch turns red, and so does a PR targeting another long-lived branch that pulls in updates from that branch. See [`scripts/review_record.py`](scripts/review_record.py) for the exact rules.
 
-[`macos/`](macos/README.md) holds launchd jobs for a Mac that runs many agent sessions. They are not part of the
-plugin: one stops dev servers left behind by exited sessions, and one trims the Go build cache.
+### macOS maintenance jobs
+
+[`macos/`](macos/README.md) holds per-user `launchd` jobs and shell wrappers for Macs running many agent sessions (not part of the plugin): `orphan-reaper` stops dev servers and emulators left behind by exited sessions, `go-cache-trim` prunes unused Go build-cache entries, and `build-queue` serializes concurrent non-interactive builds behind one per-user lock.
+
+## Internals and advanced usage
+
+<details>
+<summary>Codex runner permissions, sandboxes, and exit codes</summary>
+
+- Codex runs shell steps directly in Node and starts fresh `codex exec` sessions for AI steps with explicit sandbox modes: `read-only` for review and arbitration, `danger-full-access` for fixes and closure (so `git commit` and throwaway worktrees can write to `.git`), with one retry on untouched rate limits.
+- Independent reviews run through [`scripts/codex-review.js`](scripts/codex-review.js) (GPT-6.2 Sol primary, Claude Opus 5.5 fallback on usage limit).
+- Verify that standalone `codex exec` sessions can write to the worktree and `.git`, and that Node has access to the gate command, `git push`, network, and `gh`. Permissions granted only to the parent session do not carry over. If a step lacks access, report the missing permission and leave the PR open.
+- [`scripts/converge-pr.js`](scripts/converge-pr.js) prints JSON on stdout and exits `0` when ready, `1` on handoff, or `2` on a runner error.
+
+</details>
+
+<details>
+<summary>Resuming after interruptions (<code>Resume:</code> checkpoints)</summary>
+
+- A `Resume:` marker in the PR body identifies a private checkpoint in the worktree's Git directory.
+- Restore access and rerun with the same arguments and checkout once GitHub shows the pushed head.
+- Changed inputs, base commits, or unexpected head changes require reconciliation. Without a matching checkpoint, spent rounds stay spent.
+
+</details>
+
+<details>
+<summary>Standalone detached reviewer (<code>scripts/codex-review.js</code>)</summary>
+
+- [`scripts/codex-review.js`](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
+- Both hosts run GPT-6.2 Sol primary; `--opus-first` remains available for explicit Opus-first CLI runs (with GPT-6.3 Astra fallback on usage limit).
+- Exit `75` means the detached worker is still active. Repeat the same command to collect its output. The cache includes the outcomes.
+- Use `converge-pr` for delivery, including small PRs.
+
+</details>
+
+<details>
+<summary>Idle worktree reuse and Linux I/O benchmark</summary>
+
+- Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`. The next review moves it into its own directory and switches to the requested commit, leaving unchanged files in place. Concurrent reviews get separate checkouts; if reuse fails or the checkout contains extra or modified files, the reviewer gets a fresh checkout.
+- Codex runs with `--ephemeral`; the review script keeps its logs and structured results under `<git-common-dir>/codex-review/` (or `opus-review/`).
+- Reclaim the space between reviews with:
+
+  ```bash
+  git worktree remove "$(git rev-parse --path-format=absolute --git-common-dir)/codex-review-idle"
+  ```
+
+- On Linux, [`scripts/bench_codex_review.py`](scripts/bench_codex_review.py) compares write volume for fresh and reused checkouts using a temporary 32 MiB repository (1,024 files), a stub reviewer, Git, Node, and Perl:
+
+  ```bash
+  python3 scripts/bench_codex_review.py
+  ```
+
+  It reports Linux `/proc/self/io` logical (`wchar`) and accounted (`write_bytes`) write counters (including Git child processes) for the first checkout and the median of three runs each for 1-file and 256-file changes. Physical device throughput requires a separate measurement.
+
+</details>
 
 ## Credits
 
-Earlier versions adapted ideas from [Superpowers](https://github.com/obra/superpowers) and
-[Oh My Codex](https://github.com/Yeachan-Heo/oh-my-codex). The current text is written from scratch.
+Earlier versions adapted ideas from [Superpowers](https://github.com/obra/superpowers) and [Oh My Codex](https://github.com/Yeachan-Heo/oh-my-codex). The current text is written from scratch.
 
 ## License
 
