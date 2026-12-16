@@ -288,6 +288,14 @@ Set correctness independently of priority. Mark it true for a new or newly reach
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review')).findings
 
+  function reports(r, dp = []) {
+    if ([...cx.findings, ...dp].some((f) => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification: update the review script')
+    const head = cx.head
+    return [
+      ...cx.findings.map((f, i) => ({ ...f, id: `C${r}.${i + 1}`, before: head, scenario: `The full finding is .findings[${i}] in ${cx.out}` })),
+      ...dp.map((f, i) => ({ ...f, id: `D${r}.${i + 1}`, before: head })),
+    ]
+  }
   phase('Review')
   const cx = saved.primary ||= await codex('codex r1')
   gatedHead = reviewedHead = cx.head
@@ -296,20 +304,18 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   history.push(`Draft: ${said(first)}${planned ? `, budget ${planned}` : ''}. Risk: ${cx.risk}`)
   const evidence = (head, xs) => xs.forEach((e, i) => history.push(`Outcome ${i + 1} at ${head.slice(0, 12)}: ${e}`))
   evidence(cx.head, cx.evidence)
-  const priorRisks = () => risks.filter(({ title }) => {
+  const priorRisks = risks.filter(({ title }) => {
     const norm = oneLine(title)
     return !(cx?.findings || []).some((f) => {
       if (!f.correctness) return false
       const loc = ` (${f.file}${f.line ? `:${f.line}` : ''})`
       return norm === oneLine(`${f.title}${loc}`) || (norm.endsWith(loc) && norm.startsWith(oneLine(f.title)))
     })
-  }).map((r, i) => ({ id: `R${i + 1}`, severity: r.severity, correctness: true, file: r.file, title: r.title, scenario: 'Verify this earlier report against the current diff.' }))
-  const found = [...priorRisks().map(f => ({ ...f, before: cx.head })), ...cx.findings.map((f, i) => ({ ...f, id: `C1.${i + 1}`, before: cx.head, scenario: `Full finding .findings[${i}] in ${cx.out}` }))]
+  }).map((r, i) => ({ id: `R${i + 1}`, before: cx.head, severity: r.severity, correctness: true, file: r.file, title: r.title, scenario: 'Verify this earlier report against the current diff.' }))
   roundsUsed = 1
-  carried = found.filter(mandatory)
+  if (extra) carried = [...priorRisks, ...reports(1).filter(mandatory)]
   const dp = extra ? await deepReview() : []
-  found.push(...dp.map((f, i) => ({ ...f, id: `D1.${i + 1}`, before: cx.head })))
-  if (found.some(f => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification')
+  const found = [...priorRisks, ...reports(1, dp)]
   carried = found.filter(mandatory)
   followUps.push(...found.filter(f => !mandatory(f)).map(brief))
   history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${extra ? `, ${DEEP} ${dp.length}` : ''}, ${carried.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
