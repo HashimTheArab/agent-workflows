@@ -114,6 +114,8 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual((v["head"], v["base"], v["counted"], v["risky"], v["reviewer"]), (self.git("rev-parse", "HEAD"), self.base, 1, True, CODEX_NAME))
         self.assertEqual(self.claude_calls(), [])
         self.assertEqual(v["findings"], [P2, P3])
+        self.assertNotIn("handoff", v)
+        self.assertNotIn("beforeReply", v)
         # Codex reads a detached checkout, never the worktree, which may change while it runs; the copy is removed.
         self.assertNotEqual(Path(self.calls()[0]).resolve(), self.wt.resolve())
         self.assertFalse(Path(self.calls()[0]).exists())
@@ -125,6 +127,40 @@ class CodexReviewTest(unittest.TestCase):
         f = self.fake / "claude-calls"
         return f.read_text().splitlines() if f.exists() else []
 
+    def test_focused_owner_message_names_scope_and_keeps_the_whole_review_in_view(self) -> None:
+        self.answer([dict(P2, title="a | b\non save")])
+        r = self.review("--since", self.base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = json.loads(r.stdout)
+        self.assertIn(self.base[:12], v["handoff"])
+        self.assertIn(v["head"][:12], v["handoff"])
+        self.assertIn("| Finding | Status | Was it right? |", v["handoff"])
+        self.assertIn("| 1 P2 a &#124; b on save | Open |", v["handoff"])
+        self.assertIn("whole-PR", v["beforeReply"])
+
+    def test_failed_body_edit_still_prints_the_completed_review(self) -> None:
+        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5" "$FAKE/body.md"', 'exit 1'))
+        self.answer([P2])
+        r = self.review("--pr", "1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("gh pr edit", r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+        self.assertIn("Independent reviewer status", r.stdout)
+        v = json.loads(r.stdout)
+        self.assertIn(CODEX_NAME, v["handoff"])
+        self.assertIn("| 1 P2 bug | Open | Unresolved |", v["handoff"])
+        self.assertIn("in chat", v["beforeReply"])
+
+    def test_closed_stdout_still_records_the_completed_review(self) -> None:
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            result = subprocess.run(["node", SCRIPT, self.base, "--pr", "1", "--done", "show the requested value"],
+                                    cwd=self.wt, env=self.env, stdout=pipe, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("EPIPE", result.stderr)
+        self.assertIn(f"Clean head: {self.git('rev-parse', 'HEAD')} from {self.base}", (self.fake / "body.md").read_text())
+
     def test_reuses_unchanged_files_on_a_new_head(self) -> None:
         self.assertEqual(self.review().returncode, 0)
         idle = self.wt / ".git" / "codex-review-idle"
@@ -135,6 +171,7 @@ class CodexReviewTest(unittest.TestCase):
         r = self.review("--since", self.base)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["head"], head)
+        self.assertIn("| No findings |", json.loads(r.stdout)["handoff"])
         self.assertTrue(saved.samefile(idle / "a.go"))
         self.assertEqual((idle / "b.go").read_text(), "new\n")
         self.assertEqual(len(set(self.calls())), 2)
@@ -455,6 +492,15 @@ exec {real} "$@"
         result = self.review("--pr", "1", base=new_base)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(check((self.fake / "body.md").read_text(), head, [new_base], str(self.wt))[0])
+        handoff = json.loads(result.stdout)["handoff"]
+        self.assertIn(f"- Whole PR at {head[:12]} — {CODEX_NAME} (0 findings)", handoff)
+        self.assertIn("| Finding | Status | Was it right? |", handoff)
+        self.assertIn("P1 bug (a.go:3)", handoff)
+        saved = (self.fake / "body.md").read_text()
+        retry = self.review("--pr", "1", base=new_base)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["handoff"], handoff)
+        self.assertEqual((self.fake / "body.md").read_text(), saved)
 
     def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
         self.answer([P2])
@@ -478,11 +524,20 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         # The re-review needs a fixed head: on the reviewed one it would turn the same P2 into a clean head.
         first = (self.fake / "body.md").read_text()
-        self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        refused = self.review("--pr", "1", "--last")
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(json.loads(refused.stdout)["handoff"].count("P2 bug"), 1)
         self.assertEqual((self.fake / "body.md").read_text(), first)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
-        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        last = self.review("--pr", "1", "--last")
+        self.assertEqual(last.returncode, 0, last.stderr)
+        handoff = json.loads(last.stdout)["handoff"]
+        self.assertIn("| Prior 1 P2 bug (a.go:3) |", handoff)
+        self.assertIn("| 1 P2 bug |", handoff)
+        retry = self.review("--pr", "1")
+        self.assertEqual(retry.returncode, 2)
+        self.assertEqual(json.loads(retry.stdout)["handoff"], handoff)
         body = (self.fake / "body.md").read_text()
         self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + " from ", body)
         # No third review follows.
@@ -492,6 +547,7 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 2)
 
     def test_changing_reviewers_cannot_clear_a_finding_on_the_same_head(self) -> None:
+        previous = self.git("rev-parse", "HEAD")
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         first = (self.fake / "body.md").read_text()
@@ -501,11 +557,42 @@ exec {real} "$@"
         self.assertEqual((self.fake / "body.md").read_text(), first)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
-        self.assertEqual(self.review("--opus-first", "--pr", "1", "--last").returncode, 0)
+        result = self.review("--opus-first", "--pr", "1", "--last")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        review = json.loads(result.stdout)
+        self.assertEqual(review["findings"], [])
+        self.assertIn(f"{CODEX_NAME} reviewed {previous}", review["handoff"])
+        self.assertIn("| Prior 1 P1 bug (a.go:3) | Open | Unresolved |", review["handoff"])
         self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
+        saved = (self.fake / "body.md").read_text()
+        retry = self.review("--opus-first", "--pr", "1", "--last")
+        self.assertEqual(retry.returncode, 2, retry.stderr)
+        self.assertIn("used both small-change reviews", retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["handoff"], review["handoff"])
+        self.assertEqual((self.fake / "body.md").read_text(), saved)
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_alternating_cached_reviews_keeps_each_report_once(self) -> None:
+        for findings, flags in [([P3], []), ([], ["--opus-first"])] * 2:
+            self.answer(findings)
+            result = self.review("--pr", "1", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            handoff = json.loads(result.stdout)["handoff"]
+            self.assertEqual(handoff.count("P3 nit"), 1, handoff)
+            self.assertLessEqual(handoff.count("Prior review"), 1, handoff)
+            body = (self.fake / "body.md").read_text()
+            self.assertLessEqual(body.count(" reviewed "), 2, body)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.claude_calls()), 1)
 
     def test_changing_reviewers_can_revoke_a_clean_head(self) -> None:
-        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        result = self.review("--pr", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        handoff = json.loads(result.stdout)["handoff"]
+        self.assertTrue(handoff.startswith("**Independent reviewer status**"))
+        self.assertIn(f"- Whole PR at {self.git('rev-parse', 'HEAD')[:12]} — {CODEX_NAME} (0 findings)", handoff)
+        self.assertIn("| Finding | Status | Was it right? |", handoff)
+        self.assertIn("| No findings | — | — |", handoff)
         self.assertIn(f"Clean head: {self.git('rev-parse', 'HEAD')}", (self.fake / "body.md").read_text())
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
@@ -554,8 +641,11 @@ exec {real} "$@"
 
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
         self.answer([P2])
-        self.assertEqual(self.review("--pr", "1").returncode, 0)
-        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        first = self.review("--pr", "1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        again = self.review("--pr", "1")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(again.stdout)["handoff"], json.loads(first.stdout)["handoff"])
         self.assertIn("Rounds used: 1 of 3.\n", (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("fixed\n")
         self.commit("fix")
@@ -570,6 +660,59 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
         self.assertEqual(self.review("--pr", "1", "--opus-first").returncode, 2)
         self.assertEqual((self.fake / "body.md").read_text(), before)
+
+    def test_standalone_history_survives_replacement_of_the_workflow_record(self) -> None:
+        previous = self.git("rev-parse", "HEAD")
+        self.answer([P2], risky=True)
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        (self.wt / "a.go").write_text("updated\n")
+        self.commit("update")
+        self.answer([], risky=True)
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        body = self.fake / "body.md"
+        saved = body.read_text()
+        self.assertNotIn("Rounds used:", saved)
+        start, end = "<!-- converge-pr:review:start -->", "<!-- converge-pr:review:end -->"
+        legacy = (saved[:saved.index(end)] +
+                  f"> Prior review — {CODEX_NAME} reviewed {previous} against {self.base}: 1 findings, 1 counted\n"
+                  f"> - P2 bug (a.go:3)\n{end}\n")
+        body.write_text(legacy)
+        retry = self.review("--pr", "1")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(body.read_text(), saved)
+        record = "\nRounds used: 1 of 1. Ready.\nClean head: " + self.git("rev-parse", "HEAD") + "\n"
+        replaced = saved[:saved.index(start)] + start + record + saved[saved.index(end):]
+        body.write_text(replaced)
+        result = self.review("--pr", "1")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("workflow review", result.stderr)
+        handoff = json.loads(result.stdout)["handoff"]
+        self.assertIn(f"{CODEX_NAME} reviewed {previous}", handoff)
+        self.assertEqual(handoff.count("P2 bug (a.go:3)"), 1)
+        self.assertEqual(body.read_text(), replaced)
+
+    def test_refused_review_reports_only_open_workflow_findings_as_open(self) -> None:
+        body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            "Round 1 at abcdef012345: Codex 2, 1 to fix: C1.2 P1 a.go:3: [correctness] bug | on save.\n"
+            "Rounds used: 1 of 1. Handed back: findings still open\nClean head: none yet\n\n"
+            "**Fixed:**\n- C1.1 P2 a.go:1: resolved (test: passed)\n\n"
+            "**Remaining, not fixed here:**\n- C1.2 P1 a.go:3: [correctness] bug | on save\n"
+            "- R1 P2 prior review: [correctness] overlap\n\n"
+            "**Not counted (follow-ups, nits, rejections):**\n- D1.1 P3 a.go: nit\n\n"
+            "**Bots:**\n- B1 P2 a.go: settled\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(body)
+        result = self.review("--pr", "1")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("the owner decides", result.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), body)
+        handoff = json.loads(result.stdout)["handoff"]
+        self.assertIn("Round 1 at abcdef012345: Codex 2, 1 to fix", handoff)
+        self.assertNotIn("| No findings |", handoff)
+        self.assertIn("C1.2 P1 a.go:3: &#91;correctness&#93; bug &#124; on save | Open |", handoff)
+        self.assertIn("R1 P2 prior review: &#91;correctness&#93; overlap | Open |", handoff)
+        self.assertEqual(handoff.count("| Open |"), 2)
 
     def test_leaving_the_small_path_keeps_the_rounds_used(self) -> None:
         self.answer([P2])
@@ -616,7 +759,9 @@ exec {real} "$@"
         )
         (self.fake / "body.md").write_text(wf_body)
         self.answer([])
-        self.assertEqual(self.review("--pr", "1").returncode, 2)
+        refused = self.review("--pr", "1")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("C1a.1 P3 a.go:2: &#91;correctness&#93; overlap | Open |", json.loads(refused.stdout)["handoff"])
         self.assertEqual((self.fake / "body.md").read_text(), wf_body)
 
     def test_correctness_still_blocks_on_the_last_small_review(self) -> None:
