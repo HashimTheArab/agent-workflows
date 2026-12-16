@@ -1,7 +1,7 @@
 {
   "name": "engineering-workflows",
-  "version": "0.10.1",
-  "description": "A short delivery loop for coding agents (cut, build, size check, capped review) plus a few specialist skills.",
+  "version": "0.11.0",
+  "description": "A short delivery loop for coding agents (cut, build, review, verify) plus a few specialist skills.",
   "author": {
     "name": "HashimTheArab",
     "url": "https://github.com/HashimTheArab"
@@ -19,8 +19,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Engineering Workflows",
-    "shortDescription": "Cut small, build small, review a fixed number of times.",
-    "longDescription": "A delivery loop with done lines, a size budget, a blind size check and at most three review rounds, plus diff simplification, primary-source and industry-practice research, product identity, service dashboard design and macOS resource triage.",
+    "shortDescription": "Build small and verify the requested outcomes.",
+    "longDescription": "A delivery loop with done lines, an independent review and verified fixes, plus diff simplification, primary-source and industry-practice research, product identity, service dashboard design and macOS resource triage.",
     "developerName": "HashimTheArab",
     "category": "Developer Tools",
     "capabilities": [

@@ -5,11 +5,11 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 
 ## Skills
 
-- `delivery-loop`: cut a change to done lines and an optional size budget, build the smallest version, run a blind size
-  check, then at most three review rounds. Loads on ordinary coding tasks.
+- `delivery-loop` keeps investigations solo and gives a code PR one independent review against the current request.
+  Risk or an explicit request adds a second opinion. The comparisons below evaluated the earlier multi-round workflow.
   [Compare the loop with a solo agent on six Click changes](evals/solo-vs-loop/README.md)
   or [see what changed during review on 18 merged PRs](evals/delivery-loop/README.md).
-- `simplify-diff`: find the smallest correct version of an overgrown diff during the size check.
+- `simplify-diff`: find the smallest correct version of an overgrown diff on request.
   [Compare 12 pairs of Claude Code edits with and without the skill](evals/simplify-diff/README.md).
 - `best-practice-research`: answer version-sensitive questions from primary sources, or run a panel of different models
   on how leading companies handle a design question and settle on one recommendation.
@@ -22,10 +22,11 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 The delivery loop chooses the runner for the current session. Claude Code runs `converge-pr` natively.
 Codex runs [the Node entry point](scripts/converge-pr.js) from `~/.codex/.tmp/marketplaces/hashim-workflows`.
 Both use [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js).
+Install Git, Node, Perl, jq, gh and both model CLIs. Use a local PR branch with origin pointing to its head repository.
 
 | Role | Claude Code | Codex |
 | --- | --- | --- |
-| Size check, deep review, rewrite, fixes, closure and arbitration | Opus, high | GPT-6.3 Astra, high |
+| Extra review, fixes, closure and arbitration | Opus, high | GPT-6.3 Astra, high |
 | Shell steps | Sonnet, low | Direct bash (Node) |
 | Independent review | GPT-6.2 Sol, high | Opus 5.5, high |
 | Independent review on a usage limit | Opus 5.5, high | GPT-6.3 Astra, high |
@@ -38,30 +39,29 @@ jq -n --arg wt "$PWD" '{wt: $wt, base: "main", pr: 123, gate: "warmrack run -- n
   node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
 ```
 
-Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps, and uses the signed-in `claude` CLI for independent reviews. The size and code reviews
+Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps, and uses the signed-in `claude` CLI for independent reviews. The independent and extra reviews
 run read-only. Check that standalone `codex exec` sessions can write to the worktree
-and Git directory, run the gate, and push, and that Node has access to Git, the network, and `gh`. A permission granted only to the parent session does
+and Git directory. Node needs access to the gate, Git push, the network and `gh`. A permission granted only to the parent session does
 not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
 stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
 
 ### Review rules
 
-- `converge-pr`: runs the delivery loop's size check and review rounds on one open PR with fresh agents (two reviewers, a separate fixer, closure checks and arbiters). It stops at three rounds. Before round 1 a blind
-  reviewer estimates the smallest correct version: at two thirds of the lines or less a fresh builder rewrites once, and
-  a refused rewrite or a smaller cut goes to round 1 as a P2 finding. Size never hands back, only a much smaller home
-  elsewhere does. A change of at most 50 non-test lines that the independent reviewer calls low-risk gets only that review and an
-  uncounted check of its fixes: four agents when clean. On every ending after its start-up checks it writes a Review
-  section into the PR body, ending in `Clean head:` with the ready head SHA or `none yet`, and returns it as `review`.
-  Rounds never resume: a PR whose body shows rounds used is handed back untouched. Review bots are read once on the
-  final head, with no wait. Needs `node`, `perl`, the `codex` CLI, `gh`, `jq` and the marketplace checkout (in Claude Code at
-  `~/.claude/plugins/marketplaces/hashim-workflows`).
-- [`scripts/codex-review.js`](scripts/codex-review.js): the one independent review a small change gets from the session
-  that built it, and the review `converge-pr` runs each round. The Codex runner passes `--opus-first` automatically.
-  In Codex, include it on standalone reviews and reruns too. Each host caches its results separately.
-  The output names the reviewer that ran. `--pr <n>` records the result in the PR body. A first-pass correctness
-  finding sends the unchanged head to `converge-pr` for verification; other small changes get `Clean head:` naming HEAD
-  only when nothing counts or, on the one `--last` re-review of a fixed head, when no P0, P1 or correctness risk is
-  left. Needs `node`, `perl`, `git`, the `codex` CLI and, for `--pr`, `gh`.
+- Put the current request in the PR and in `done`, one outcome per line. Keep builder notes separate.
+  The independent reviewer checks the draft against each outcome. Risk, a prior correctness concern or
+  `deep: true` adds a second opinion. Size budgets and simplification suggestions are advisory.
+- One fixer handles blocking findings locally. Independent verification checks the full candidate against
+  the original outcomes, tests and draft. Pass `protectedPaths` as an array of repository-relative
+  files or directories to forbid any changes to frozen acceptance tests. Failed checks leave the
+  candidate local for inspection.
+  The runner pushes only a verified commit. It reads bot feedback once and applies the same safeguards.
+  The PR body records findings and `Clean head:` with the ready commit or `none yet`.
+- After an interrupted agent step, a `Resume:` marker identifies a private checkpoint in the worktree's Git
+  directory. Restore provider access and rerun with the same arguments. Changed inputs or unexpected
+  commits require reconciliation. Without a matching checkpoint, spent rounds stay spent.
+- [The detached reviewer](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
+  Codex uses `--opus-first`. Exit 75 means the worker is still active. Repeat the same command to collect it.
+  The cache includes the outcomes. Use the workflow for delivery, including small PRs.
 
 Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`.
 The next review moves it into its own directory and switches to the requested commit, so unchanged files stay
@@ -80,7 +80,7 @@ requires a separate measurement.
 
 - Cut before code: at most five done lines and an optional size budget. Only the owner settles product decisions.
 - A PR under review takes no new behavior; new decisions become new PRs.
-- Review is capped at three rounds. A P2 fix may only change, narrow or delete code.
+- Review has one fix pass and independent verification. A P2 fix may only change, narrow or delete code.
 - Review bots are advisory. Repo rules add gates, device checks and rollout.
 - Skills stay short and do not restate what the host already does well.
 

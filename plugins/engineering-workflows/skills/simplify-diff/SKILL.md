@@ -1,6 +1,6 @@
 ---
 name: simplify-diff
-description: Use when a diff looks too big for the behavior it adds (mirrored types, field-by-field copying, parallel lists, edit sites that grow with each new field), or for the blind size check before review.
+description: Use when a diff looks too big for the behavior it adds (mirrored types, field-by-field copying, parallel lists, edit sites that grow with each new field), or for a requested size review.
 ---
 
 # Simplify Diff
@@ -8,7 +8,7 @@ description: Use when a diff looks too big for the behavior it adds (mirrored ty
 Count maintained facts and edit sites, not lines. A diff is overgrown when one new field or case forces edits in
 places that only repeat what another place already owns.
 
-## As the blind size check
+## Optional blind size review
 
 - Work from the done lines and the diff only. Do not read the design note, the PR discussion or the author's case
   until your estimate is written.
@@ -17,7 +17,7 @@ places that only repeat what another place already owns.
 - Each piece of state, type, lock, layer, option or parameter stays only if a done line fails without it in a case
   someone realistically hits. Fail-loud checks, input validation, idempotency and bounded reads stay.
 - Return the verdict (size justified or not), the estimate, the main weight drivers and what the smaller version
-  gives up. The caller compares the estimate with the diff; a budget is only shown beside it.
+  gives up. Treat the estimate as advice. Never trigger a rewrite from size alone.
 
 ## Method
 

@@ -82,14 +82,26 @@ class CodexReviewTest(unittest.TestCase):
         return head
 
     def answer(self, findings: list, risky: bool = False) -> None:
-        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "risky": risky, "risk": "none", "findings": findings}))
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "risky": risky, "risk": "none", "evidence": ["checked a.go"], "findings": findings}))
 
     def review(self, *args: str, base: str = "", cwd: Path | None = None) -> subprocess.CompletedProcess:
+        if "--pr" in args and "--done" not in args:
+            args = (*args, "--done", "show the requested value")
         return subprocess.run(["node", str(SCRIPT), base or self.base, *args], cwd=cwd or self.wt, env=self.env, capture_output=True, text=True)
 
     def calls(self) -> list[str]:
         f = self.fake / "calls"
         return f.read_text().splitlines() if f.exists() else []
+
+    def test_same_head_different_request_needs_new_evidence(self) -> None:
+        for request in ("original", "corrected", "corrected"):
+            r = self.review("--done", request, "--opus-first")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.claude_calls()), 2)
+        self.assertIn("corrected", self.claude_calls()[-1])
+        missing = self.review("--done", "corrected\nsecond outcome", "--pr", "1")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
 
     def test_prints_the_findings_and_counts_all_but_p3(self) -> None:
         self.answer([P2, P3], risky=True)
@@ -343,7 +355,7 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet\n", body)
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet\n", body)
         # The fix's review replaces the section; a P3 alone leaves the head clean.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -365,7 +377,7 @@ exec {real} "$@"
         head = self.commit("fix")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("so these remain.\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + "\n", body)
+        self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + "\n", body)
         # No third review follows.
         (self.wt / "a.go").write_text("again\n")
         self.commit("again")
@@ -412,12 +424,12 @@ exec {real} "$@"
 
     def test_concurrent_hosts_preserve_a_blocking_review(self) -> None:
         self.answer([{**P2, "severity": "P1"}])
-        self.assertEqual(self.review().returncode, 0)
+        self.assertEqual(self.review("--done", "show the requested value").returncode, 0)
         self.answer([])
-        self.assertEqual(self.review("--opus-first").returncode, 0)
+        self.assertEqual(self.review("--opus-first", "--done", "show the requested value").returncode, 0)
         (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5"', 'grep -q "Claude Opus" "$5" && sleep 1; cp "$5"')
                                             .replace("baseRefOid: $o}' ;;", "baseRefOid: $o}'; sleep 1 ;;"))
-        runs = [subprocess.Popen(["node", SCRIPT, self.base, "--pr", "1", *flags], cwd=self.wt, env=self.env,
+        runs = [subprocess.Popen(["node", SCRIPT, self.base, "--pr", "1", "--done", "show the requested value", *flags], cwd=self.wt, env=self.env,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for flags in ([], ["--opus-first"])]
         for run in runs:
             run.communicate(timeout=15)
