@@ -2,11 +2,12 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { spawn } = require('node:child_process')
+const { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events')
 
 const models = { opus: 'gpt-6.3-astra', sonnet: 'gpt-6.2-sol' }
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
+const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
 function strictSchema(key, value) {
   if (value?.type !== 'object') return value
@@ -68,33 +69,66 @@ async function main() {
     const settled = await Promise.allSettled(steps.map((step) => Promise.resolve().then(step)))
     return settled.map((r) => (r.status === 'fulfilled' ? r.value : null))
   }
+  const wtState = () => {
+    if (!args.wt) return ''
+    const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+    const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain'], { encoding: 'utf8' })
+    return h.status === 0 && s.status === 0 ? `${h.stdout.trim()}\n${s.stdout}` : null
+  }
   const agent = async (prompt, { label, model, effort, schema }) => {
     if (!Object.hasOwn(models, model)) throw new Error(`Unknown model for ${label}: ${model}`)
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
-    let child = null
-    const cleanup = (sig) => {
-      if (child?.pid) try { process.kill(-child.pid, sig) } catch {}
-      fs.rmSync(dir, { recursive: true, force: true })
-    }
-    activeCleanups.add(cleanup)
-    try {
-      const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
-      fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
-      const readOnly = schema.properties.findings
-      console.error(`${label} (${models[model]}, ${effort})`)
-      child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', models[model],
-        '-c', `model_reasoning_effort="${effort}"`, ...(readOnly ? ['--sandbox', 'read-only'] : []),
-        '--output-schema', spec, '-o', out, '-'], { stdio: ['pipe', 'ignore', 'inherit'], detached: true, timeout: 3 * 3600000 })
-      child.stdin.on('error', () => { if (child.pid) try { process.kill(-child.pid, 'SIGTERM') } catch {} })
-      child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
-      const [code, signal] = await once(child, 'close')
-      if (code !== 0) throw new Error(`${label} failed (${signal || code})`)
-      return JSON.parse(fs.readFileSync(out, 'utf8'))
-    } catch (error) {
-      throw new Error(`${label} returned no usable result\n${error.message}`)
-    } finally {
-      activeCleanups.delete(cleanup)
-      fs.rmSync(dir, { recursive: true, force: true })
+    const readOnly = Boolean(schema.properties.findings || schema.properties.verdict)
+    // workspace-write protects .git, blocking git commit (fixer) and git worktree add (closure).
+    const sandboxArgs = readOnly ? ['--sandbox', 'read-only'] : ['--sandbox', 'danger-full-access']
+    const initial = wtState()
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0 && (initial === null || wtState() !== initial)) {
+        console.error(`${label}: worktree changed before rate-limit retry; aborting retry`)
+        throw new Error(`${label} returned no usable result\nworktree changed before rate-limit retry`)
+      }
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
+      let child = null, retryTimer = null, signaled = false
+      const cleanup = (sig) => {
+        signaled = true
+        if (retryTimer) clearTimeout(retryTimer)
+        if (child?.pid) try { process.kill(-child.pid, sig) } catch {}
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+      activeCleanups.add(cleanup)
+      let errTail = ''
+      try {
+        const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
+        fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
+        console.error(`${label} (${models[model]}, ${effort})${attempt ? ' [retry]' : ''}`)
+        child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', models[model],
+          '-c', `model_reasoning_effort="${effort}"`, ...sandboxArgs,
+          '--output-schema', spec, '-o', out, '-'], { stdio: ['pipe', 'ignore', 'pipe'], detached: true, timeout: 3 * 3600000 })
+        child.stderr.setEncoding('utf8')
+        child.stderr.on('data', (chunk) => {
+          process.stderr.write(chunk)
+          errTail += chunk
+          if (errTail.length > 16384) errTail = errTail.slice(-8192)
+        })
+        child.stdin.on('error', () => { if (child.pid) try { process.kill(-child.pid, 'SIGTERM') } catch {} })
+        child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
+        const [code, signal] = await once(child, 'close')
+        if (signal) signaled = true
+        if (code === 0) return JSON.parse(fs.readFileSync(out, 'utf8'))
+        throw new Error(`${label} failed (${signal || code})`)
+      } catch (error) {
+        const untouched = initial !== null && wtState() === initial
+        if (attempt === 0 && !signaled && untouched && LIMIT.test(errTail)) {
+          const m = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
+          const delayMs = Math.min(30, Math.max(1, Number(m?.[1] || 2))) * 1000
+          console.error(`${label} hit rate limit; retrying once in ${delayMs / 1000}s`)
+          await new Promise((resolve) => { retryTimer = setTimeout(resolve, delayMs) })
+          continue
+        }
+        throw new Error(`${label} returned no usable result\n${error.message}`)
+      } finally {
+        activeCleanups.delete(cleanup)
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
     }
   }
   const result = await run(args, agent, parallel, console.error, console.error, host)

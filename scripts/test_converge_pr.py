@@ -55,10 +55,10 @@ async function agent(prompt, { label, agentType, schema }) {
   if (label === 'bot fixer' && !schema.properties.dispositions.items.required.includes('correctness')) throw new Error('bot schema permits missing correctness')
   // Shell steps run for real; a Codex review answers through the fake reviewer script with this round's findings.
   if (schema.properties.exitCode) {
-    if (label === 'read bots') {
-      const commit = (oid, nodes) => ({ commit: { oid, statusCheckRollup: { contexts: { nodes } } } })
+    if (label === 'read bots' || label === 'check CI') {
+      const commit = (oid, nodes, more) => ({ commit: { oid, statusCheckRollup: { contexts: { ...(more ? { pageInfo: { hasNextPage: true } } : {}), nodes } } } })
       fs.writeFileSync(path.join(S.fake, 'threads.json'), JSON.stringify({ data: { node: { headRefOid: head,
-        commits: { nodes: [commit('b'.repeat(40), S.older), commit(head, S.contexts)] }, reviewThreads: { nodes: S.threads } } } }))
+        commits: { nodes: [commit('b'.repeat(40), S.older), commit(head, S.contexts, S.moreContexts)] }, reviewThreads: { nodes: S.threads } } } }))
     }
     const c = label.match(/^codex r(\d)/)
     if (c) {
@@ -131,7 +131,7 @@ case "$1 $2" in
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
-       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h' "$FAKE/threads.json"; exit; fi
+       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h' "$FAKE/threads.json"; exit; fi
        q="$FAKE/q$n.json"; [ -f "$q" ] || q="$FAKE/threads.json"; [ -s "$q" ] || exit 1
        case "$*" in *--paginate*'$endCursor'*pageInfo*) cat "$q" ;; *) jq -c -n input "$q" ;; esac ;;
   esac ;;
@@ -199,6 +199,8 @@ class ConvergeBotsTest(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "gh").write_text(GH)
         (self.bin / "gh").chmod(0o755)
+        (self.bin / "codex").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "codex").chmod(0o755)
         self.home = self.tmp / "home"
         reviewer = self.home / ".claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"
         reviewer.parent.mkdir(parents=True)
@@ -236,14 +238,14 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, **args) -> dict:
+                     codex_fail: list | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
             "args": {"wt": str(self.wt), "base": "main", "pr": "1", "gate": "true", "done": "x",
-                     "deep": args.pop("deepReview", False), **args},
+                     "deep": args.pop("deepReview", bool(deep)), **args},
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
-            "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
+            "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
             "retarget": retarget, "rebase": rebase, "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
@@ -256,7 +258,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
-    def test_codex_host_runs_the_workflow_with_astra_and_opus(self) -> None:
+    def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
         codex = self.bin / "codex"
         codex.write_text(r"""#!/usr/bin/env python3
 import json, os, re, subprocess, sys
@@ -273,57 +275,66 @@ def check_schema(s):
     if s["type"] == "array":
         check_schema(s["items"])
 
-prompt = sys.stdin.read()
-assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
+model = arg("-m")
 schema = json.loads(Path(arg("--output-schema")).read_text())
 check_schema(schema)
 props = schema["properties"]
 assert "exitCode" not in props, "shell steps should run directly in Node, not via codex exec"
-model, effort = "gpt-6.3-astra", "high"
-assert "original outcome" in prompt
-if "findings" in props:
-    role = "deep"
+if model == "gpt-6.2-sol":
     assert arg("--sandbox") == "read-only"
-    first = not Path(os.environ["FAKE"], "deep-seen").exists()
-    Path(os.environ["FAKE"], "deep-seen").write_text("1")
-    answer = dict(findings=[
-        dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
-        dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
-    ] if first else [])
-elif "dispositions" in props:
-    role = "fixer"
-    assert "--sandbox" not in sys.argv
-    wt = Path(arg("-C"))
-    (wt / "a.go").write_text("fixed\n")
-    subprocess.run(["git", "-C", str(wt), "add", "a.go"], check=True)
-    subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix"], check=True)
-    head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
-    answer = dict(outcome="done", reason="ok", head=head, dispositions=[
-        dict(id="D1.1", correctness=True, action="rejected", reason="not real", test="", causedBy=""),
-        dict(id="D1.2", correctness=False, action="fixed", reason="fixed", test="t", causedBy=""),
-    ])
-elif "results" in props:
-    role = "closure"
-    ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
-    answer = dict(head=head, preserved=True, evidence=["checked"], results=[dict(id=i, closed=True, reason="ok") for i in ids])
-elif "verdict" in props:
-    role = "arbiter"
-    answer = dict(verdict="rejection-valid", reason="confirmed")
+    role = "review"
+    answer = dict(head=head, risky=True, risk="state", evidence=["checked"], findings=[])
 else:
-    raise AssertionError(f"unexpected schema: {props}")
-assert arg("-m") == model and arg("-c") == f'model_reasoning_effort="{effort}"'
+    prompt = sys.stdin.read()
+    assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
+    assert "original outcome" in prompt
+    assert model == "gpt-6.3-astra" and arg("-c") == 'model_reasoning_effort="high"'
+    if "findings" in props:
+        role = "deep"
+        assert arg("--sandbox") == "read-only"
+        first = not Path(os.environ["FAKE"], "deep-seen").exists()
+        Path(os.environ["FAKE"], "deep-seen").write_text("1")
+        answer = dict(findings=[
+            dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
+            dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+        ] if first else [])
+    elif "dispositions" in props:
+        role = "fixer"
+        assert arg("--sandbox") == "danger-full-access"
+        wt = Path(arg("-C"))
+        (wt / "a.go").write_text("fixed\n")
+        subprocess.run(["git", "-C", str(wt), "add", "a.go"], check=True)
+        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix"], check=True)
+        head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+        answer = dict(outcome="done", reason="ok", head=head, dispositions=[
+            dict(id="D1.1", correctness=True, action="rejected", reason="not real", test="", causedBy=""),
+            dict(id="D1.2", correctness=False, action="fixed", reason="fixed", test="t", causedBy=""),
+        ])
+    elif "results" in props:
+        role = "closure"
+        assert arg("--sandbox") == "danger-full-access"
+        ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
+        head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+        answer = dict(head=head, preserved=True, evidence=["checked"], results=[dict(id=i, closed=True, reason="ok") for i in ids])
+    elif "verdict" in props:
+        role = "arbiter"
+        assert arg("--sandbox") == "read-only"
+        flag = Path(os.environ["FAKE"], "arbiter-limited")
+        if not flag.exists():
+            flag.write_text("1")
+            print("ERROR: HTTP 429 rate limit exceeded; retry-after 1s", file=sys.stderr)
+            sys.exit(1)
+        answer = dict(verdict="rejection-valid", reason="confirmed")
+    else:
+        raise AssertionError(f"unexpected schema: {props}")
 with Path(os.environ["FAKE"], "roles").open("a") as log:
     print(role, file=log)
 Path(arg("-o")).write_text(json.dumps(answer))
 """)
         codex.chmod(0o755)
         claude = self.bin / "claude"
-        claude.write_text("""#!/bin/sh
-[ "$2" = --model ] && [ "$3" = claude-opus-5-5 ] && [ "$5" = high ] || exit 1
-echo review >> "$FAKE/roles"
-jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risky: true, risk: "state", evidence: ["checked"], findings: []}}'
-""")
+        claude.write_text("#!/bin/sh\necho 'claude should not run when Sol succeeds' >&2\nexit 1\n")
         claude.chmod(0o755)
         subprocess.run(["git", "-C", self.wt, "branch", "work"], check=True)
         (self.fake / "real").touch()
@@ -332,7 +343,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
-        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="original outcome")
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="original outcome", deep=True)
         env = {**os.environ, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
@@ -344,7 +355,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         body = (self.fake / "body.md").read_text()
         self.assertIn("gpt-6.3-astra 2", body)
         self.assertIn(f"Clean head: {final_head} from {self.head('main')}", body)
-        self.assertIn("Claude Opus 5.5 (high) 0", body)
+        self.assertIn("Codex (gpt-6.2-sol, high) 0", body)
 
         (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
         denied = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
@@ -357,24 +368,27 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
     def test_codex_host_sigterm_kills_active_codex_child_and_cleans_tmpdir(self) -> None:
         codex = self.bin / "codex"
         codex.write_text(r"""#!/usr/bin/env python3
-import json, os, signal, sys
+import json, os, signal, subprocess, sys
 from pathlib import Path
-spec = Path(sys.argv[sys.argv.index("--output-schema") + 1])
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+if arg("-m") == "gpt-6.2-sol":
+    head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+    Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "none", "evidence": ["checked"], "findings": []}))
+    sys.exit(0)
+spec = Path(arg("--output-schema"))
 tmp = Path(os.environ["FAKE"], "codex.started.tmp")
 tmp.write_text(json.dumps({"pid": os.getpid(), "dir": str(spec.parent)}))
 os.replace(tmp, Path(os.environ["FAKE"], "codex.started"))
 signal.pause()
 """)
         codex.chmod(0o755)
-        claude = self.bin / "claude"
-        claude.write_text('#!/bin/sh\njq -n --arg head "$(git rev-parse HEAD)" \'{structured_output: {head: $head, risky: true, risk: "state", evidence: ["checked"], findings: []}}\'\n')
-        claude.chmod(0o755)
         subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
         subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/main"], check=True, capture_output=True)
         head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
-        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", deep=True)
         env = {**os.environ, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         proc = subprocess.Popen(["node", ROOT / "scripts/converge-pr.js"], stdin=subprocess.PIPE,
@@ -610,10 +624,10 @@ signal.pause()
         self.assertIn("Clean head: none yet", body)
         self.assertEqual(self.head("work"), draft)
         self.assertNotEqual(self.head(), draft)
-        stale = self.run_workflow([[]], base="base", body=body, done="new behavior")
+        stale = self.run_workflow([[]], base="base", body=body, done="new behavior", deepReview=True)
         self.assertFalse(stale["result"]["ready"])
         self.assertEqual(self.head("work"), draft)
-        resumed = self.run_workflow([[]], base="base", body=body)
+        resumed = self.run_workflow([[]], base="base", body=body, deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertEqual(self.head("work"), self.head())
         self.assertIn("closure r1", resumed["calls"])
@@ -629,17 +643,17 @@ signal.pause()
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["resume"])
         (self.fake / "target").write_text("main")
-        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertFalse(resumed["result"]["ready"])
         self.assertNotIn("closure r1", resumed["calls"])
         self.assertEqual(self.head("work"), draft)
 
     def test_changed_base_commit_invalidates_interrupted_review(self) -> None:
         self.size_repo()
-        out = self.run_workflow([[]], base="base", nulls=["deep review r1"])
+        out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True)
         self.assertTrue(out["result"]["resume"])
         self.git("branch", "-f", "base", "HEAD")
-        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertIn("same worktree, head, base", resumed["result"]["handBack"])
         self.assertNotIn("deep review r1", resumed["calls"])
 
@@ -729,7 +743,7 @@ signal.pause()
         self.assertIn("publish 1", out["calls"])
         self.assertEqual(self.head("work"), self.head())
         body = (self.fake / "body.md").read_text()
-        resumed = self.run_workflow(threads, base="base", body=body,
+        resumed = self.run_workflow(threads, base="base", body=body, deepReview=True,
                                     fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertNotIn("publish 1", resumed["calls"])
@@ -891,7 +905,7 @@ exec {shutil.which("git")} "$@"
         self.assertEqual(self.mutations(), [])
         self.assertTrue(out["result"]["resume"])
         (self.fake / "lag").unlink()
-        resumed = self.run_workflow(threads, base="base", replyBots=True, body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow(threads, base="base", replyBots=True, body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertFalse(any("fixer" in c or "publish" in c for c in resumed["calls"]))
         self.assertEqual(len(self.mutations()), 1)
@@ -919,7 +933,7 @@ exec {shutil.which("git")} "$@"
         self.assertFalse(out["result"]["ready"])
         self.assertEqual(self.head("work"), self.head())
         self.assertTrue(out["result"]["resume"])
-        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertNotIn("publish 1", resumed["calls"])
 
@@ -1188,7 +1202,7 @@ exec {shutil.which("git")} "$@"
 
     def test_the_record_names_the_reviewer_that_ran(self) -> None:
         out = self.run_workflow([[]], reviewer="Claude Opus (Codex over its limit)", codex={"1": [{"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}]})
-        self.assertIn("Round 1 at " + self.head()[:12] + ": Claude Opus (Codex over its limit) 1, Opus 0", out["result"]["review"])
+        self.assertIn("Round 1 at " + self.head()[:12] + ": Claude Opus (Codex over its limit) 1, 0 to fix:", out["result"]["review"])
 
     def test_small_clean_change_takes_four_agents(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), risk={"risky": False, "reason": "none"})
@@ -1377,6 +1391,345 @@ exec {shutil.which("git")} "$@"
         self.assertEqual([f["id"] for f in out["result"]["open"]], ["B1"])
         self.assertEqual(self.mutations(), [])
         self.assertEqual(self.head("work"), self.head("HEAD~1"))
+
+    def test_risky_flag_alone_does_not_trigger_deep_review(self) -> None:
+        out = self.run_workflow([[]], risk={"risky": True, "reason": "changes persistence"})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertNotIn("deep review r1", out["calls"])
+        asked = self.run_workflow([[]], risk={"risky": True, "reason": "changes persistence"}, deepReview=True)
+        self.assertIn("deep review r1", asked["calls"])
+        prior = ("<!-- converge-pr:review:start -->\n### Review\n"
+                 "- [P3] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
+                 "<!-- converge-pr:review:end -->\n")
+        carried = self.run_workflow([[]], body=prior, risk={"risky": False, "reason": "none"},
+                                    fixers={"fixer r1": {"dispositions": [disp("R1", "rejected")]}})
+        self.assertIn("deep review r1", carried["calls"])
+
+    def test_preflight_blocks_uncommitted_unpushed_and_missing_reviewer(self) -> None:
+        saved = "Intro\n"
+        (self.wt / "dirty.txt").write_text("x\n")
+        dirty = self.run_workflow([[]], body=saved)
+        self.assertFalse(dirty["result"]["ready"])
+        self.assertEqual(dirty["result"]["roundsUsed"], 0)
+        self.assertIn("uncommitted changes", dirty["result"]["handBack"])
+        self.assertEqual(dirty["calls"], ["fetch base"])
+        (self.wt / "dirty.txt").unlink()
+
+        gh_orig = (self.bin / "gh").read_text()
+        (self.bin / "gh").write_text(gh_orig.replace('*) echo "$h" ;;', '*) echo "' + 'a' * 40 + '" ;;'))
+        unpushed = self.run_workflow([[]], body=saved)
+        self.assertFalse(unpushed["result"]["ready"])
+        self.assertEqual(unpushed["result"]["roundsUsed"], 0)
+        self.assertIn("HEAD does not match the PR head", unpushed["result"]["handBack"])
+        self.assertEqual(unpushed["calls"], ["fetch base"])
+        (self.bin / "gh").write_text(gh_orig)
+
+        reviewer = self.home / ".claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"
+        reviewer_src = reviewer.read_text()
+        reviewer.unlink()
+        missing = self.run_workflow([[]], body=saved)
+        reviewer.write_text(reviewer_src)
+        self.assertFalse(missing["result"]["ready"])
+        self.assertEqual(missing["result"]["roundsUsed"], 0)
+        self.assertIn("reviewer script not found", missing["result"]["handBack"])
+        self.assertEqual(missing["calls"], ["fetch base"])
+
+        nocodex = self.tmp / "nocodex"
+        nocodex.mkdir()
+        for tool in ("git", "node", "jq", "perl", "cat", "cp", "tr", "grep", "awk", "sed", "tail"):
+            os.symlink(shutil.which(tool), nocodex / tool)
+        os.symlink(self.bin / "gh", nocodex / "gh")
+        missing_codex = self.run_workflow([[]], path=str(nocodex), body=saved)
+        self.assertFalse(missing_codex["result"]["ready"])
+        self.assertEqual(missing_codex["result"]["roundsUsed"], 0)
+        self.assertIn("codex is not installed", missing_codex["result"]["handBack"])
+        self.assertEqual(missing_codex["calls"], ["fetch base"])
+
+    def test_clean_round_bot_read_failure_saves_resume_and_backs_off(self) -> None:
+        sleep_bin = self.tmp / "sleepbin"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE/sleeps"\n')
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+        for n in range(1, 4):
+            (self.fake / f"q{n}.json").write_text("")
+        failed = self.run_workflow([[]], path=path)
+        self.assertFalse(failed["result"]["ready"])
+        self.assertIn("bot read failed", failed["result"]["handBack"])
+        self.assertTrue(failed["result"].get("resume"), failed["result"])
+        self.assertEqual((self.fake / "sleeps").read_text().splitlines(), ["2", "4"])
+        for n in range(1, 4):
+            (self.fake / f"q{n}.json").unlink()
+        (self.fake / "n").unlink(missing_ok=True)
+        resumed = self.run_workflow([[]], body=(self.fake / "body.md").read_text(), path=path)
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("codex r1", resumed["calls"])
+        self.assertIn("read bots", resumed["calls"])
+
+    def test_codex_host_skips_retry_when_worktree_changes_before_or_during_backoff(self) -> None:
+        wt2 = self.tmp / "linked-wt"
+        subprocess.run(["git", "-C", self.wt, "worktree", "add", "-q", "-b", "linked", str(wt2), "HEAD"], check=True)
+        subprocess.run(["git", "-C", wt2, "fetch", "origin"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", wt2, "branch", "-u", "origin/main"], check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", wt2, "rev-parse", "HEAD"], text=True).strip()
+        (self.fake / "head").write_text(head)
+        (self.fake / "threads.json").write_text(self.snapshot([], []))
+        codex = self.bin / "codex"
+        codex.write_text(r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+model = arg("-m")
+if model == "gpt-6.2-sol":
+    head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+    Path(arg("-o")).write_text(json.dumps({
+        "head": head, "risky": False, "risk": "none", "evidence": ["checked"],
+        "findings": [{"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}],
+    }))
+    sys.exit(0)
+assert arg("--sandbox") == "danger-full-access"
+with Path(os.environ["FAKE"], "fixer-calls").open("a") as f:
+    print("called", file=f)
+if os.environ.get("DIRTY_DURING_BACKOFF"):
+    subprocess.Popen(["sh", "-c", f"sleep 0.3; echo late > {arg('-C')}/late.txt"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+else:
+    (Path(arg("-C")) / "partial.txt").write_text("dirty\n")
+print("ERROR: 429 rate limit exceeded; retry-after 2s", file=sys.stderr)
+sys.exit(1)
+""")
+        codex.chmod(0o755)
+        args = dict(wt=str(wt2), base="main", pr=1, gate="true", done="x")
+        env = {**os.environ, "WT": str(wt2), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+                             env=env, capture_output=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(len((self.fake / "fixer-calls").read_text().splitlines()), 1)
+
+        (wt2 / "partial.txt").unlink()
+        (self.fake / "fixer-calls").unlink()
+        (self.fake / "body.md").write_text("")
+        run2 = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+                              env={**env, "DIRTY_DURING_BACKOFF": "1"}, capture_output=True)
+        self.assertEqual(run2.returncode, 1)
+        self.assertEqual(len((self.fake / "fixer-calls").read_text().splitlines()), 1)
+        self.assertIn("worktree changed before rate-limit retry", run2.stderr + run2.stdout)
+
+    def test_failed_required_check_blocks_ready_and_pending_is_listed(self) -> None:
+        fail_ctx = {"__typename": "CheckRun", "id": "C1", "name": "unit-tests", "status": "COMPLETED",
+                    "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z", "completedAt": "2026-12-16T01:00:05Z"}
+        # A newer passing StatusContext with the same name must not hide a failed CheckRun.
+        same_name_status = {"__typename": "StatusContext", "id": "S1", "context": "unit-tests", "state": "SUCCESS",
+                            "isRequired": True, "createdAt": "2026-12-16T01:00:10Z"}
+        failed = self.run_workflow([[]], contexts=[CODERABBIT, fail_ctx, same_name_status])
+        self.assertFalse(failed["result"]["ready"])
+        self.assertIn("required check(s) failed", failed["result"]["handBack"])
+        self.assertIn("unit-tests", failed["result"]["handBack"])
+        self.assertIn("Clean head: none yet", failed["result"]["review"])
+        self.assertTrue(failed["result"].get("resume"))
+        # Rerunning after the flaky required check turns green on the same SHA completes without re-reviewing.
+        pass_ctx = {**fail_ctx, "id": "C1_OK", "conclusion": "SUCCESS", "startedAt": "2026-12-16T01:05:00Z"}
+        recovered = self.run_workflow([[]], contexts=[CODERABBIT, pass_ctx, same_name_status],
+                                      body=(self.fake / "body.md").read_text())
+        self.assertTrue(recovered["result"]["ready"], recovered["result"])
+        self.assertNotIn("codex r1", recovered["calls"])
+        self.assertNotIn("read bots", recovered["calls"])
+        self.assertIn("check CI", recovered["calls"])
+
+        pend_ctx = {"__typename": "CheckRun", "id": "C2", "name": "slow-e2e", "status": "IN_PROGRESS",
+                    "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        pending = self.run_workflow([[]], contexts=[CODERABBIT, pend_ctx])
+        self.assertTrue(pending["result"]["ready"], pending["result"])
+        self.assertIn("Pending required checks", pending["result"]["review"])
+        self.assertIn("slow-e2e", pending["result"]["review"])
+
+        # Truncated contexts (>100) trigger paginated check CI and catch a failure on page 2.
+        (self.fake / "n").unlink(missing_ok=True)
+        page1 = self.snapshot([], [CODERABBIT])
+        page2 = self.snapshot([], [fail_ctx])
+        (self.fake / "q2.json").write_text(page1 + page2)
+        paginated = self.run_workflow([[]], more_contexts=True)
+        self.assertIn("check CI", paginated["calls"])
+        self.assertFalse(paginated["result"]["ready"])
+        self.assertIn("unit-tests", paginated["result"]["handBack"])
+
+    def test_bot_fix_ci_check_does_not_reuse_stale_commit_results(self) -> None:
+        sleep_bin = self.tmp / "cisleep"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text('#!/bin/sh\nexit 0\n')
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+        stale = self.snapshot([], [CODERABBIT])
+        for n in (2, 3, 4):
+            (self.fake / f"q{n}.json").write_text(stale)
+        out = self.run_workflow([[thread(1, "**Fix**")]], path=path, replyBots=True,
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+        self.assertIn("check CI", out["calls"])
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("could not confirm CI status", out["result"]["handBack"])
+        self.assertTrue(out["result"].get("resume"))
+        self.assertEqual(len(self.mutations()), 1)
+
+        # Resume after bot replies already resolved the threads: must jump to check CI without repeating bot replies.
+        for n in (2, 3, 4):
+            (self.fake / f"q{n}.json").unlink(missing_ok=True)
+        (self.fake / "n").unlink(missing_ok=True)
+        resumed = self.run_workflow([[]], path=path, replyBots=True, body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("read bots", resumed["calls"])
+        self.assertNotIn("reply to bot threads", resumed["calls"])
+        self.assertIn("check CI", resumed["calls"])
+        self.assertEqual(len(self.mutations()), 1)
+        self.assertTrue(any(f.startswith("B1 ") for f in resumed["result"]["fixed"]), resumed["result"]["fixed"])
+        self.assertIn("Verified " + self.head()[:12], resumed["result"]["review"])
+
+        # A required check that fails during bot arbitration (without a new commit) is caught by check CI.
+        (self.fake / "n").unlink(missing_ok=True)
+        pend = {"__typename": "CheckRun", "id": "R1", "name": "ci-check", "status": "IN_PROGRESS",
+                "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        fail = {"__typename": "CheckRun", "id": "R1", "name": "ci-check", "status": "COMPLETED",
+                "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        (self.fake / "q1.json").write_text(self.snapshot([thread(1, "**Check**")], [CODERABBIT, pend]))
+        (self.fake / "q2.json").write_text(self.snapshot([thread(1, "**Check**")], [CODERABBIT, fail]))
+        late_fail = self.run_workflow([[thread(1, "**Check**")]], path=path,
+                                      fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertIn("check CI", late_fail["calls"])
+        self.assertFalse(late_fail["result"]["ready"])
+        self.assertIn("ci-check", late_fail["result"]["handBack"])
+
+    def test_ci_guards_bound_metadata_handle_zsh_newlines_lagging_commits_and_rr_status_context(self) -> None:
+        # 1. 100 failed + 100 pending checks with 65-char names and 20 huge bot notes do not truncate threads or THREADHASH.
+        many = [{"__typename": "CheckRun", "id": f"M{i}", "name": f"check-{i:03d}-" + "x" * 55,
+                 "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+                for i in range(100)] + [
+               {"__typename": "CheckRun", "id": f"P{i}", "name": f"pend-{i:03d}-" + "y" * 55,
+                "status": "IN_PROGRESS", "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+                for i in range(100)]
+        huge_bots = [{**CODERABBIT, "context": f"bot-{i:02d}-" + "b" * 60, "description": "Rate limit exceeded: " + "z" * 500}
+                     for i in range(20)]
+        bounded = self.run_workflow([[thread(1, "**Nit**")]], contexts=[*huge_bots, *many],
+                                    fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertFalse(bounded["result"]["ready"])
+        self.assertIn("and 92 more", bounded["result"]["handBack"])
+
+        # 1b. Ordinary required check missing startedAt still sorts by completedAt above an older success.
+        old_ok = {"__typename": "CheckRun", "id": "OK1", "name": "lint", "status": "COMPLETED",
+                  "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z", "completedAt": "2026-12-16T01:00:05Z"}
+        new_fail_no_start = {"__typename": "CheckRun", "id": "FL1", "name": "lint", "status": "COMPLETED",
+                             "conclusion": "FAILURE", "isRequired": True, "startedAt": None, "completedAt": "2026-12-16T01:00:10Z"}
+        req_ts = self.run_workflow([[]], contexts=[CODERABBIT, old_ok, new_fail_no_start])
+        self.assertFalse(req_ts["result"]["ready"])
+        self.assertIn("lint", req_ts["result"]["handBack"])
+
+        # 2. Required StatusContext named "Review record" that failed is not hidden by a passing CheckRun named "Review record".
+        rr_status_fail = {"__typename": "StatusContext", "id": "RS1", "context": "Review record", "state": "FAILURE",
+                          "isRequired": True, "createdAt": "2026-12-16T01:00:00Z"}
+        rr_check_pass = {"__typename": "CheckRun", "id": "RC1", "name": "Review record", "status": "COMPLETED",
+                         "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2099-01-01T00:00:00Z"}
+        rr_ctx = self.run_workflow([[]], contexts=[CODERABBIT, rr_status_fail, rr_check_pass])
+        self.assertFalse(rr_ctx["result"]["ready"])
+        self.assertIn("required check(s) failed", rr_ctx["result"]["handBack"])
+        self.assertIn("Review record", rr_ctx["result"]["handBack"])
+
+        # 3. Multiline check name in zsh does not break CISTATE or silently pass.
+        if shutil.which("zsh"):
+            ml = {"__typename": "CheckRun", "id": "ML1", "name": "build\nmatrix", "status": "COMPLETED",
+                  "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+            zsh_out = self.run_workflow([[]], contexts=[CODERABBIT, ml], zsh=True)
+            self.assertFalse(zsh_out["result"]["ready"])
+            self.assertIn("build matrix", zsh_out["result"]["handBack"])
+
+        # 4. Lagging commits connection (headRefOid matches, but commits.nodes only has older commit) retries instead of assuming empty CI.
+        sleep_bin = self.tmp / "lagsleep"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+        lagging = json.dumps({"data": {"node": {"headRefOid": self.head(), "commits": {"nodes": [
+            {"commit": {"oid": "b" * 40, "statusCheckRollup": {"contexts": {"nodes": []}}}}
+        ]}, "reviewThreads": {"nodes": []}}}})
+        (self.fake / "n").unlink(missing_ok=True)
+        for n in (1, 2, 3):
+            (self.fake / f"q{n}.json").write_text(lagging)
+        lag_out = self.run_workflow([[]], path=path)
+        self.assertFalse(lag_out["result"]["ready"])
+        self.assertIn("bot read failed", lag_out["result"]["handBack"])
+        self.assertTrue(lag_out["result"].get("resume"))
+
+    def test_review_record_check_waits_for_post_edit_pass_and_blocks_failure_or_pending(self) -> None:
+        sleep_bin = self.tmp / "rrsleep"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE/rrsleeps"\n')
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+
+        rr_stale = {"__typename": "CheckRun", "id": "RR1", "name": "review / Review record", "status": "COMPLETED",
+                    "conclusion": "FAILURE", "isRequired": True, "startedAt": "2020-01-01T00:00:00Z", "completedAt": "2020-01-01T00:00:05Z"}
+        # Unseen pre-edit run that started before the edit and completed late, while a newer post-edit run is still pending.
+        rr_unseen_old_pass = {"__typename": "CheckRun", "id": "RR_OLD", "name": "review / Review record", "status": "COMPLETED",
+                              "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2020-01-01T00:00:01Z", "completedAt": "2099-01-01T00:00:10Z"}
+        rr_pass = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "COMPLETED",
+                   "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2099-01-01T00:00:05Z", "completedAt": "2099-01-01T00:00:10Z"}
+        rr_fail = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "COMPLETED",
+                   "conclusion": "FAILURE", "isRequired": True, "startedAt": "2099-01-01T00:00:05Z", "completedAt": "2099-01-01T00:00:10Z"}
+        rr_pend = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "IN_PROGRESS",
+                   "conclusion": None, "isRequired": True, "startedAt": "2099-01-01T00:00:05Z"}
+
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_unseen_old_pass, rr_pend]))
+        (self.fake / "q3.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_unseen_old_pass, rr_pass]))
+        ok = self.run_workflow([[]], path=path)
+        self.assertTrue(ok["result"]["ready"], ok["result"])
+        self.assertIn("check review record", ok["calls"])
+        self.assertEqual(self.polls(), 3)
+        self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+
+        for f in ("n", "q1.json", "q2.json", "q3.json"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_fail]))
+        bad = self.run_workflow([[]], path=path)
+        self.assertFalse(bad["result"]["ready"])
+        self.assertIn("Review record check failed", bad["result"]["handBack"])
+
+        for f in ("n", "q1.json", "q2.json", "q3.json"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+        stuck = self.run_workflow([[]], contexts=[CODERABBIT, rr_stale, rr_unseen_old_pass, rr_pend], path=path)
+        self.assertFalse(stuck["result"]["ready"])
+        self.assertIn("Review record check is still pending", stuck["result"]["handBack"])
+        self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+
+        # A CheckRun missing startedAt with only completedAt cannot pass; a queued run with empty startedAt or
+        # a second Review record app without a post-edit pass keeps the check pending.
+        rr_no_start_pass = {"__typename": "CheckRun", "id": "RR_NS", "name": "review / Review record", "status": "COMPLETED",
+                            "conclusion": "SUCCESS", "isRequired": True, "startedAt": None, "completedAt": "2099-01-01T00:00:10Z"}
+        rr_queued = {"__typename": "CheckRun", "id": "RR_Q", "name": "review / Review record", "status": "QUEUED",
+                     "conclusion": None, "isRequired": True, "startedAt": None}
+        rr_app_b_old_fail = {"__typename": "CheckRun", "id": "RR_B1", "name": "Review record", "status": "COMPLETED",
+                             "conclusion": "FAILURE", "isRequired": True, "startedAt": "2020-01-01T00:00:00Z",
+                             "checkSuite": {"app": {"slug": "other-app"}}}
+        for case_ctxs in ([CODERABBIT, rr_stale, rr_no_start_pass],
+                          [CODERABBIT, rr_stale, rr_pass, rr_queued],
+                          [CODERABBIT, rr_stale, rr_app_b_old_fail, rr_pass]):
+            for f in ("n", "q1.json", "q2.json", "q3.json"):
+                (self.fake / f).unlink(missing_ok=True)
+            (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_app_b_old_fail]))
+            res = self.run_workflow([[]], contexts=case_ctxs, path=path)
+            self.assertFalse(res["result"]["ready"], case_ctxs)
+            self.assertIn("Review record check is still pending", res["result"]["handBack"])
+
+        # If the check review record shell agent crashes/returns null, Clean head must stay intact on the PR body.
+        for f in ("n", "q1.json", "q2.json", "q3.json"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+        crashed = self.run_workflow([[]], nulls=["check review record"], path=path)
+        self.assertFalse(crashed["result"]["ready"])
+        self.assertIn("could not confirm Review record check", crashed["result"]["handBack"])
+        self.assertEqual(crashed["calls"].count("write PR body"), 1)
+        self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
 
 
 if __name__ == "__main__":
