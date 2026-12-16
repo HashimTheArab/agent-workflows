@@ -113,6 +113,8 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual((v["head"], v["base"], v["counted"], v["risky"], v["reviewer"]), (self.git("rev-parse", "HEAD"), self.base, 1, True, CODEX_NAME))
         self.assertEqual(self.claude_calls(), [])
         self.assertEqual(v["findings"], [P2, P3])
+        self.assertNotIn("handoff", v)
+        self.assertNotIn("beforeReply", v)
         # Codex reads a detached checkout, never the worktree, which may change while it runs; the copy is removed.
         self.assertNotEqual(Path(self.calls()[0]).resolve(), self.wt.resolve())
         self.assertFalse(Path(self.calls()[0]).exists())
@@ -147,6 +149,16 @@ class CodexReviewTest(unittest.TestCase):
         self.assertIn(CODEX_NAME, v["handoff"])
         self.assertIn("| 1 P2 bug | Open | Unresolved |", v["handoff"])
         self.assertIn("in chat", v["beforeReply"])
+
+    def test_closed_stdout_still_records_the_completed_review(self) -> None:
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            result = subprocess.run(["node", SCRIPT, self.base, "--pr", "1", "--done", "show the requested value"],
+                                    cwd=self.wt, env=self.env, stdout=pipe, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("EPIPE", result.stderr)
+        self.assertIn(f"Clean head: {self.git('rev-parse', 'HEAD')} from {self.base}", (self.fake / "body.md").read_text())
 
     def test_reuses_unchanged_files_on_a_new_head(self) -> None:
         self.assertEqual(self.review().returncode, 0)
@@ -406,6 +418,10 @@ exec {real} "$@"
         result = self.review("--pr", "1", base=new_base)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(check((self.fake / "body.md").read_text(), head, [new_base], str(self.wt))[0])
+        handoff = json.loads(result.stdout)["handoff"]
+        self.assertIn(f"- Whole PR at {head[:12]} — {CODEX_NAME} (0 findings)", handoff)
+        self.assertIn("| Finding | Status | Was it right? |", handoff)
+        self.assertIn("P1 bug (a.go:3)", handoff)
 
     def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
         self.answer([P2])
@@ -443,6 +459,7 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 2)
 
     def test_changing_reviewers_cannot_clear_a_finding_on_the_same_head(self) -> None:
+        previous = self.git("rev-parse", "HEAD")
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         first = (self.fake / "body.md").read_text()
@@ -452,11 +469,22 @@ exec {real} "$@"
         self.assertEqual((self.fake / "body.md").read_text(), first)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
-        self.assertEqual(self.review("--opus-first", "--pr", "1", "--last").returncode, 0)
+        result = self.review("--opus-first", "--pr", "1", "--last")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        review = json.loads(result.stdout)
+        self.assertEqual(review["findings"], [])
+        self.assertIn(f"{CODEX_NAME} reviewed {previous}", review["handoff"])
+        self.assertIn("| Prior 1 P1 bug (a.go:3) | Open | Unresolved |", review["handoff"])
         self.assertIn(f"Clean head: {head}", (self.fake / "body.md").read_text())
 
     def test_changing_reviewers_can_revoke_a_clean_head(self) -> None:
-        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        result = self.review("--pr", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        handoff = json.loads(result.stdout)["handoff"]
+        self.assertTrue(handoff.startswith("**Independent reviewer status**"))
+        self.assertIn(f"- Whole PR at {self.git('rev-parse', 'HEAD')[:12]} — {CODEX_NAME} (0 findings)", handoff)
+        self.assertIn("| Finding | Status | Was it right? |", handoff)
+        self.assertIn("| No findings | — | — |", handoff)
         self.assertIn(f"Clean head: {self.git('rev-parse', 'HEAD')}", (self.fake / "body.md").read_text())
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
@@ -505,8 +533,11 @@ exec {real} "$@"
 
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
         self.answer([P2])
-        self.assertEqual(self.review("--pr", "1").returncode, 0)
-        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        first = self.review("--pr", "1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        again = self.review("--pr", "1")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(again.stdout)["handoff"], json.loads(first.stdout)["handoff"])
         self.assertIn("Rounds used: 1 of 3.\n", (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("fixed\n")
         self.commit("fix")

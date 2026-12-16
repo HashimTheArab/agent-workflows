@@ -179,9 +179,14 @@ if (o['--pr']) {
   // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
   const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
   if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
-  printReview(v)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e + 1).join('\n') : ''
+  const report = [
+    `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`,
+    ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`),
+    ...v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
+  ].join('\n')
+  process.once('exit', () => printReview(v, old.includes(`\n${report}\n`) ? '' : old))
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
   // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
   const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^.* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
@@ -196,16 +201,14 @@ if (o['--pr']) {
   const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
   const needsClosure = v.findings.some((f) => f.correctness)
   const small = n <= SMALL_LINES && !v.risky && !needsClosure
-  const lines = v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
   const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
-  const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const why = v.risky ? v.risk : needsClosure ? 'correctness needs independent verification' : ''
   const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
   const approved = !blocks && !since && small
-  const section = [START, '### Review', '', said, ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`), ...lines, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`, END].join('\n')
+  const section = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`, END].join('\n')
   if (prev === head && old !== section && !cleanBefore && !changedDiff) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
@@ -221,12 +224,15 @@ if (o['--pr']) {
 } else if (since) printReview(JSON.parse(out))
 else console.log(out)
 
-function printReview(v) {
+function printReview(v, old = '') {
   const scope = since ? `Changes since ${since.slice(0, 12)}` : 'Whole PR'
   const cell = text => text.replace(/\s+/g, ' ').replace(/[&<>|`\\[\]*~_]/g, c => `&#${c.charCodeAt(0)};`)
   const rows = v.findings.map((f, i) => `| ${i + 1} ${f.severity} ${cell(f.title)} | Open | Unresolved |`)
+  const prior = Array.from(old.matchAll(/^- \[(P[0-3])\] (.+)$/gm), ([, severity, title], i) => `| Prior ${i + 1} ${severity} ${cell(title)} | Open | Unresolved |`)
+  const previous = old.match(/^.+ reviewed [0-9a-f]{40} .*$/m)
   const beforeReply = 'Send the completed handoff in chat before each hand-back or request for acceptance or another review. Include the last whole-PR review, later commits and open findings. Count repeats and update statuses and verdicts first.'
-  const handoff = ['**Independent reviewer status**', `- ${scope} at ${v.head.slice(0, 12)} — ${v.reviewer} (${rows.length} findings)`, '',
-    '| Finding | Status | Was it right? |', '| --- | --- | --- |', ...(rows.length ? rows : ['| No findings | — | — |'])].join('\n')
+  const handoff = ['**Independent reviewer status**', `- ${scope} at ${v.head.slice(0, 12)} — ${v.reviewer} (${rows.length} findings)`,
+    ...(previous ? [`- Prior review — ${cell(previous[0])}`] : []), '',
+    '| Finding | Status | Was it right? |', '| --- | --- | --- |', ...prior, ...(rows.length || prior.length ? rows : ['| No findings | — | — |'])].join('\n')
   fs.writeFileSync(1, JSON.stringify({ beforeReply, handoff, ...v }) + '\n')
 }
