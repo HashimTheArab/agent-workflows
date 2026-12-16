@@ -1591,15 +1591,28 @@ sys.exit(1)
         self.assertIn("ci-check", late_fail["result"]["handBack"])
 
     def test_ci_guards_bound_metadata_handle_zsh_newlines_lagging_commits_and_rr_status_context(self) -> None:
-        # 1. 100 failed checks with 65-char names and a 5000-char bot description do not truncate threads or THREADHASH.
+        # 1. 100 failed + 100 pending checks with 65-char names and 20 huge bot notes do not truncate threads or THREADHASH.
         many = [{"__typename": "CheckRun", "id": f"M{i}", "name": f"check-{i:03d}-" + "x" * 55,
                  "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+                for i in range(100)] + [
+               {"__typename": "CheckRun", "id": f"P{i}", "name": f"pend-{i:03d}-" + "y" * 55,
+                "status": "IN_PROGRESS", "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
                 for i in range(100)]
-        huge_bot = {**CODERABBIT, "description": "Rate limit exceeded: " + "z" * 5000}
-        bounded = self.run_workflow([[thread(1, "**Nit**")]], contexts=[huge_bot, *many],
+        huge_bots = [{**CODERABBIT, "context": f"bot-{i:02d}-" + "b" * 60, "description": "Rate limit exceeded: " + "z" * 500}
+                     for i in range(20)]
+        bounded = self.run_workflow([[thread(1, "**Nit**")]], contexts=[*huge_bots, *many],
                                     fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertFalse(bounded["result"]["ready"])
-        self.assertIn("and 80 more", bounded["result"]["handBack"])
+        self.assertIn("and 90 more", bounded["result"]["handBack"])
+
+        # 1b. Ordinary required check missing startedAt still sorts by completedAt above an older success.
+        old_ok = {"__typename": "CheckRun", "id": "OK1", "name": "lint", "status": "COMPLETED",
+                  "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z", "completedAt": "2026-12-16T01:00:05Z"}
+        new_fail_no_start = {"__typename": "CheckRun", "id": "FL1", "name": "lint", "status": "COMPLETED",
+                             "conclusion": "FAILURE", "isRequired": True, "startedAt": None, "completedAt": "2026-12-16T01:00:10Z"}
+        req_ts = self.run_workflow([[]], contexts=[CODERABBIT, old_ok, new_fail_no_start])
+        self.assertFalse(req_ts["result"]["ready"])
+        self.assertIn("lint", req_ts["result"]["handBack"])
 
         # 2. Required StatusContext named "Review record" that failed is not hidden by a passing CheckRun named "Review record".
         rr_status_fail = {"__typename": "StatusContext", "id": "RS1", "context": "Review record", "state": "FAILURE",
