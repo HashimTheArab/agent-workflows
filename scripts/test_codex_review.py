@@ -124,6 +124,17 @@ class CodexReviewTest(unittest.TestCase):
         f = self.fake / "claude-calls"
         return f.read_text().splitlines() if f.exists() else []
 
+    def test_focused_owner_message_names_scope_and_keeps_the_whole_review_in_view(self) -> None:
+        self.answer([dict(P2, title="a | b\non save")])
+        r = self.review("--since", self.base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = json.loads(r.stdout)
+        self.assertIn(self.base[:12], v["ownerMessage"])
+        self.assertIn(v["head"][:12], v["ownerMessage"])
+        self.assertIn("| Finding | Status | Was it right? |", v["ownerMessage"])
+        self.assertIn(r"| P2 a \| b on save | Open |", v["ownerMessage"])
+        self.assertIn("whole-PR", v["beforeReply"])
+
     def test_reuses_unchanged_files_on_a_new_head(self) -> None:
         self.assertEqual(self.review().returncode, 0)
         idle = self.wt / ".git" / "codex-review-idle"

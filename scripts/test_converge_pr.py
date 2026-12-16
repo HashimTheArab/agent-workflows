@@ -353,6 +353,13 @@ Path(arg("-o")).write_text(json.dumps(answer))
         self.assertTrue(json.loads(run.stdout)["ready"])
         final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         body = (self.fake / "body.md").read_text()
+        message = json.loads(run.stdout)["ownerMessage"]
+        self.assertIn(head[:12], message)
+        self.assertIn(final_head[:12], message)
+        self.assertIn("gpt-6.3-astra", message)
+        self.assertIn("| P1 disputed | Rejected |", message)
+        self.assertIn("| P2 fixme | Fixed |", message)
+        self.assertNotIn("Was it right?", body)
         self.assertIn("gpt-6.3-astra 2", body)
         self.assertIn(f"Clean head: {final_head} from {self.head('main')}", body)
         self.assertIn("Codex (gpt-6.2-sol, high) 0", body)
@@ -1204,9 +1211,28 @@ exec {shutil.which("git")} "$@"
         out = self.run_workflow([[]], reviewer="Claude Opus (Codex over its limit)", codex={"1": [{"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}]})
         self.assertIn("Round 1 at " + self.head()[:12] + ": Claude Opus (Codex over its limit) 1, 0 to fix:", out["result"]["review"])
 
+    def test_owner_message_precedes_the_decision_even_when_the_fixer_stops(self) -> None:
+        bug = dict(severity="P1", title="loses a | b\non save", file="a.go", line=3, scenario="private")
+        r = self.run_workflow([[]], reviewer="Opus (Codex over its limit)", codex={"1": [bug]},
+                              deep={"1": [bug, dict(bug, severity="P3", title="wording")]},
+                              fixers={"fixer r1": {"outcome": "blocked", "reason": "ask owner"}})["result"]
+        self.assertFalse(r["ready"])
+        message = r["ownerMessage"]
+        self.assertTrue(message.startswith("**Independent reviewer status**\n"))
+        self.assertIn("Opus (Codex over its limit)", message)
+        self.assertIn(self.head()[:12], message)
+        self.assertIn("| Finding | Status | Was it right? |", message)
+        self.assertEqual(message.count(r"| P1 loses a \| b on save | Open, reported twice |"), 1)
+        self.assertIn("| P3 wording | Follow-up |", message)
+        self.assertNotIn("private", message)
+        self.assertNotIn("ask owner", message)
+        self.assertNotIn("Was it right?", r["review"])
+
     def test_small_clean_change_takes_four_agents(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), risk={"risky": False, "reason": "none"})
         self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("| Finding | Status | Was it right? |", out["result"]["ownerMessage"])
+        self.assertIn("No findings", out["result"]["ownerMessage"])
         self.assertEqual(out["calls"], ["fetch base", "codex r1", "read bots", "write PR body"])
         self.assertEqual(out["agentTypes"], {})  # a read-only agent type may refuse a step's fetch, marker or body write
 

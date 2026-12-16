@@ -143,6 +143,36 @@ const said = (c) => `${c.lines} non-test lines (${c.added} added, ${c.deleted} d
 let roundsUsed = 0, reviewedHead = null, carried = []
 let gatedHead = null
 const fixed = [], rejected = [], followUps = [], history = [], bots = []
+let reviewedFindings = []
+function ownerHandoff() {
+  const primary = saved.primary, second = saved['deep review r1']
+  if (!primary || !roundsUsed) return {}
+  const status = [`Whole PR at ${primary.head.slice(0, 12)} — ${primary.reviewer} (${primary.findings.length} findings)`]
+  if (second) status.push(`Second opinion at ${primary.head.slice(0, 12)} — ${DEEP} (${second.findings.length} findings)`)
+  const cell = s => oneLine(s).replace(/\\/g, '\\\\').replace(/\|/g, '\\|')
+  const rows = new Map()
+  const findings = new Map([...reviewedFindings, ...fixed, ...carried].map(f => [f.id, f]))
+  for (const f of findings.values()) {
+    const fix = fixed.find(x => x.id === f.id)
+    const rejection = rejected.find(x => x.startsWith(f.id + ' '))
+    const advisory = followUps.some(x => x.startsWith(f.id + ' '))
+    const state = fix ? 'Fixed' : rejection ? 'Rejected' : advisory ? 'Follow-up' : 'Open'
+    const verdict = fix ? `Verified. ${fix.proof || fix.test}` : rejection ? rejection.slice(brief(f).length + 2) :
+      advisory ? 'Advisory only' : 'Unresolved'
+    const key = JSON.stringify([f.file, f.line, f.severity, f.title, state])
+    const repeat = rows.has(key) ? ', reported twice' : ''
+    rows.set(key, `| ${f.severity} ${cell(f.title)} | ${state}${repeat} | ${cell(verdict)} |`)
+  }
+  for (const head of new Set(fixed.map(f => f.head).filter(Boolean))) {
+    const changes = fixed.filter(f => f.head === head).map(f => oneLine(f.title))
+    status.push(`${head.slice(0, 12)} fixed ${changes.join(', ')}. Checked by ${DEEP}.`)
+  }
+  return {
+    beforeReply: 'Send ownerMessage in chat before a hand-back or approval question. Check verdicts, combine duplicate reports and add later commits and reviews first.',
+    ownerMessage: ['**Independent reviewer status**', bullets(status), '', '| Finding | Status | Was it right? |', '| --- | --- | --- |',
+      ...(rows.size ? rows.values() : ['| No findings | — | — |'])].join('\n'),
+  }
+}
 // Only a hand-back's first line is published: failures put raw command output after it.
 const section = (r) => `${START}
 ### Review
@@ -175,7 +205,7 @@ async function writeBody(text, head) {
   } catch { return { ok: false, changed: false, editedAt: '' } }
 }
 const result = async (extra) => {
-  const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
+  const r = { ...ownerHandoff(), ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
   // A failed first review before any findings are collected must leave the prior review section intact for the next run.
   if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
@@ -328,9 +358,11 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     })
   }).map((r, i) => ({ id: `R${i + 1}`, before: cx.head, severity: r.severity, correctness: true, file: r.file, title: r.title, scenario: 'Verify this earlier report against the current diff.' }))
   roundsUsed = 1
-  if (extra) carried = [...priorRisks, ...reports(1).filter(mandatory)]
+  reviewedFindings = [...priorRisks, ...reports(1)]
+  if (extra) carried = reviewedFindings.filter(mandatory)
   const dp = extra ? await deepReview() : []
-  const found = [...priorRisks, ...reports(1, dp)]
+  if (extra) reviewedFindings = [...priorRisks, ...reports(1, dp)]
+  const found = reviewedFindings
   carried = found.filter(mandatory)
   followUps.push(...found.filter(f => !mandatory(f)).map(brief))
   history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${extra ? `, ${DEEP} ${dp.length}` : ''}, ${carried.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
@@ -407,6 +439,7 @@ Return the exact checked head and one result per claim. For a revert confirm the
       const c = results.get(f.id)
       if (c?.closed !== true || !c.reason?.trim()) left.push({ ...f, mustFix: true, title: `${f.title.replace(/ \(verification failed: .*\)$/, '')} (verification failed: ${oneLine(c?.reason || 'not checked')})` })
       else if (by.get(f.id).action === 'reverted') left.push(f)
+      else f.proof = c.reason
     }
     disputed.forEach((f, i) => {
       const v = verdicts[i]
@@ -467,7 +500,9 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`, phase)
       saved.published = head
       if (r === 'bots' && !push.output.split('\n').includes(head + ' ' + target + ' ' + BASE)) interrupted = 'confirm bot head'
     }
-    for (const f of open) if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
+    for (const f of open) {
+      if (by.get(f.id).action === 'fixed') fixed.push({ ...f, head, test: by.get(f.id).test || 'none' })
+    }
     carried = []
     reviewedHead = head
     history.push(`Verified ${head.slice(0, 12)}`)

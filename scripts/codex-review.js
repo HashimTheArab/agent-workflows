@@ -218,4 +218,12 @@ if (o['--pr']) {
   if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
   fs.closeSync(bodyLock)
 }
-console.log(out)
+if (since || o['--pr']) {
+  const v = JSON.parse(out)
+  const scope = since ? `Changes since ${since.slice(0, 12)}` : 'Whole PR'
+  const rows = v.findings.map(f => `| ${f.severity} ${f.title.replace(/\s+/g, ' ').replace(/\\/g, '\\\\').replace(/\|/g, '\\|')} | Open | Unresolved |`)
+  const beforeReply = 'Send ownerMessage in chat before a hand-back or approval question. Include the last whole-PR review, later commits and open findings. Count repeats and update statuses and verdicts first.'
+  const ownerMessage = ['**Independent reviewer status**', `- ${scope} at ${v.head.slice(0, 12)} — ${v.reviewer} (${rows.length} findings)`, '',
+    '| Finding | Status | Was it right? |', '| --- | --- | --- |', ...(rows.length ? rows : ['| No findings | — | — |'])].join('\n')
+  console.log(JSON.stringify({ beforeReply, ownerMessage, ...v }))
+} else console.log(out)

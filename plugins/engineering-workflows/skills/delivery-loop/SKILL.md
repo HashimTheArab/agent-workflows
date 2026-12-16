@@ -22,8 +22,8 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - Run one independent review. Add another opinion on explicit `deep: true` or unresolved prior correctness risks. Size and simplification advice alone never trigger rewrites. Give concrete findings one fix pass. Independently verify local fixes before pushing. Unresolved correctness risks and failed required checks block readiness.
 - A finding needs a realistic trigger and a material effect. For libraries, include every use the public contract permits. Resolve correctness risks at any priority or hand back the assumption and consequence. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Review bots are advisory and start no round. Read them once on the final head, without waiting, and settle each open thread; a bot with no result yet is listed and does not block "ready".
-- Where the repo runs the Review record check, never report a PR ready or merge it while that check is not green on the current head. Never hand-type a `Clean head` SHA: converge-pr or the review script writes it, and only the owner writes `owner-accepted <SHA>`. A message asking the owner to accept a head, or handing a reviewed PR back, opens with an **Independent reviewer status** list: its last whole-PR review (SHA, finding count); its last review if that read only part of the PR (SHA, what it read, finding count, how many repeat earlier ones); any fallback review; and each commit since (SHA, what it changed, who checked it). Then one table row per finding from those reviews and per finding any other review still has open, under the columns Finding (severity and what goes wrong, in plain words), Status (Fixed, Open, Follow-up, Fix undone or Rejected, plus "reported twice" when it repeats) and Was it right? (your verdict and why, in a few words). Options and questions come after the table. An owed device check blocks the release.
-- A PR body ends with a line naming the agent and model that built it, such as "Built by Claude Opus 5.5" or "Built by Codex GPT-6.2 Sol". Name each one when several built it.
+- Where the repo runs the Review record check, never report a PR ready or merge it until that check is green on the current head. Never hand-type a `Clean head` SHA. Only converge-pr or the review script writes it. Only the owner writes `owner-accepted <SHA>`. An owed device check blocks release. End the PR body with the agents and models that built it, e.g. "Built by Codex GPT-6.2 Sol".
+- **Send the review table in chat.** Before asking for acceptance or another review, or handing back a reviewed PR, start your message with **Independent reviewer status** and the findings table, once per PR. Complete `ownerMessage` if supplied. List the last whole-PR review (SHA, count), latest partial review (SHA, scope, count, repeats), fallbacks and each later commit (SHA, change, who checked it). Use columns Finding (severity and plain impact), Status (Fixed, Open, Follow-up, Fix undone or Rejected, plus "reported twice" for repeats), Was it right? (your verdict and why). Include those reviews and every other open finding. Keep the table even for zero findings. Put options and questions after it.
 <!-- agents-block:end -->
 
 ## Scale
@@ -97,6 +97,18 @@ concurrency, persistence, protocols, security, dependencies, shared data or publ
 A PR under review is closed to new behavior. A new decision, idea, second bug or new event becomes a new issue and PR,
 even when the owner raises it mid-review, unless the owner explicitly re-scopes this one. Mechanical companions
 (renames, generated files, a caller updated for a changed signature) stay.
+
+## Send the review in chat
+
+After a restart or a focused review, reconcile the draft with earlier reviews. Explain verdicts and combine repeats.
+Send the status and table in chat **before** opening a separate approval prompt, even when the PR body has the review.
+
+**Independent reviewer status**
+- Sol found one issue in the whole PR at `abc1234`. Astra checked the input fix at `def5678` with no new findings or repeats.
+
+| Finding | Status | Was it right? |
+| --- | --- | --- |
+| P1 Clearing the search hid all results | Fixed | Yes. The empty search test failed before the fix. |
 
 ## Finish and release
 
