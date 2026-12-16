@@ -39,7 +39,7 @@ jq -n --arg wt "$PWD" '{wt: $wt, base: "main", pr: 123, gate: "warmrack run -- n
   node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
 ```
 
-Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps with explicit sandbox modes (`read-only` for review/arbitration, `workspace-write` for fixes/closure) and one retry on untouched rate limits, and uses `codex-review.js` (GPT-6.2 Sol primary, Claude Opus fallback on limit) for independent reviews. Check that standalone `codex exec` sessions can write to the worktree
+Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps with explicit sandbox modes (`read-only` for review/arbitration, `danger-full-access` for fixes/closure so Git commits and throwaway worktrees can write to `.git`) and one retry on untouched rate limits, and uses `codex-review.js` (GPT-6.2 Sol primary, Claude Opus fallback on limit) for independent reviews. Check that standalone `codex exec` sessions can write to the worktree
 and Git directory. Node needs access to the gate, Git push, the network and `gh`. A permission granted only to the parent session does
 not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
 stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.

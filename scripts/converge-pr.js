@@ -69,10 +69,6 @@ async function main() {
     const settled = await Promise.allSettled(steps.map((step) => Promise.resolve().then(step)))
     return settled.map((r) => (r.status === 'fulfilled' ? r.value : null))
   }
-  const common = args.wt ? spawnSync('git', ['-C', args.wt, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' }) : null
-  const wtAbs = args.wt ? path.resolve(args.wt) : ''
-  const commonAbs = common?.status === 0 && common.stdout.trim() ? path.resolve(common.stdout.trim()) : ''
-  const extraWriteDirs = commonAbs && commonAbs !== wtAbs && !commonAbs.startsWith(`${wtAbs}${path.sep}`) ? ['--add-dir', commonAbs] : []
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
@@ -82,9 +78,14 @@ async function main() {
   const agent = async (prompt, { label, model, effort, schema }) => {
     if (!Object.hasOwn(models, model)) throw new Error(`Unknown model for ${label}: ${model}`)
     const readOnly = Boolean(schema.properties.findings || schema.properties.verdict)
-    const sandboxArgs = readOnly ? ['--sandbox', 'read-only'] : ['--sandbox', 'workspace-write', ...extraWriteDirs]
+    // workspace-write protects .git, blocking git commit (fixer) and git worktree add (closure).
+    const sandboxArgs = readOnly ? ['--sandbox', 'read-only'] : ['--sandbox', 'danger-full-access']
+    const initial = wtState()
     for (let attempt = 0; attempt < 2; attempt++) {
-      const before = readOnly ? null : wtState()
+      if (attempt > 0 && (initial === null || wtState() !== initial)) {
+        console.error(`${label}: worktree changed before rate-limit retry; aborting retry`)
+        throw new Error(`${label} returned no usable result\nworktree changed before rate-limit retry`)
+      }
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
       let child = null, retryTimer = null, signaled = false
       const cleanup = (sig) => {
@@ -115,7 +116,7 @@ async function main() {
         if (code === 0) return JSON.parse(fs.readFileSync(out, 'utf8'))
         throw new Error(`${label} failed (${signal || code})`)
       } catch (error) {
-        const untouched = readOnly || (before !== null && wtState() === before)
+        const untouched = initial !== null && wtState() === initial
         if (attempt === 0 && !signaled && untouched && LIMIT.test(errTail)) {
           const m = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
           const delayMs = Math.min(30, Math.max(1, Number(m?.[1] || 2))) * 1000
