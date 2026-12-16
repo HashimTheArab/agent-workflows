@@ -475,6 +475,11 @@ signal.pause()
         self.assertEqual(self.head("work"), draft)
         self.assertEqual(out["result"]["fixed"], [])
         self.assertEqual({f["id"] for f in out["result"]["open"]}, {"D1.1", "D1.2"})
+        handoff = out["result"]["handoff"]
+        self.assertIn(f"Local unpushed candidate: `{self.head()}` (not published to the PR).", handoff)
+        self.assertNotIn("Published round 1 fixes:", handoff)
+        self.assertIn("| D1.1 P1 bug (a.go) | Open | Workflow evidence: Verified locally, not published", handoff)
+        self.assertIn("| D1.2 P1 other (a.go) | Open | Workflow evidence: Arbiter: still fails |", handoff)
 
     def test_unpublished_revert_keeps_the_published_fix_and_the_bot_thread(self) -> None:
         out = self.run_workflow(
@@ -495,6 +500,12 @@ signal.pause()
         self.assertEqual({f["id"] for f in r["open"]}, {"B1", "B2"})
         self.assertIn("Local revert for B1 reopens D1.1", r["review"])
         self.assertEqual(self.mutations(), [])
+        handoff = r["handoff"]
+        self.assertIn(f"Published round 1 fixes: `{self.head('HEAD~1')}` (verified by closure r1).", handoff)
+        self.assertIn(f"Local unpushed candidate: `{self.head()}` (not published to the PR).", handoff)
+        self.assertIn("| D1.1 P1 bug (a.go) | Fixed | Workflow evidence:", handoff)
+        self.assertIn("| B1 P2 Regression (a.go:11) | Open | Workflow evidence: Local revert verified", handoff)
+        self.assertIn("| B2 P2 [correctness] Other (a.go:12) | Open | Workflow evidence: Arbiter: still fails |", handoff)
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
@@ -611,6 +622,11 @@ signal.pause()
         self.assertEqual(out["result"]["roundsUsed"], 0)
         self.assertFalse(any(c.startswith(("codex r", "deep review")) for c in out["calls"]))
         self.assertEqual((self.fake / "body.md").read_text(), saved)
+        handoff = out["result"]["handoff"]
+        self.assertTrue(handoff.startswith("**Independent reviewer status**"))
+        self.assertIn("No independent review completed in this run.", handoff)
+        self.assertIn("No findings recorded.", handoff)
+        self.assertIn("failed: fetch base failed", handoff)
 
     def test_interrupted_closure_resumes_only_the_missing_work(self) -> None:
         self.size_repo()
@@ -1584,6 +1600,9 @@ sys.exit(1)
         self.assertEqual(len(self.mutations()), 1)
         self.assertTrue(any(f.startswith("B1 ") for f in resumed["result"]["fixed"]), resumed["result"]["fixed"])
         self.assertIn("Verified " + self.head()[:12], resumed["result"]["review"])
+        resumed_handoff = resumed["result"]["handoff"]
+        self.assertIn(f"Published bot fixes: `{self.head()}` (verified by closure rbots).", resumed_handoff)
+        self.assertIn("| B1 P2 Fix (a.go:11) | Fixed | Workflow evidence:", resumed_handoff)
 
         # A required check that fails during bot arbitration (without a new commit) is caught by check CI.
         (self.fake / "n").unlink(missing_ok=True)
@@ -1685,6 +1704,8 @@ sys.exit(1)
         self.assertIn("check review record", ok["calls"])
         self.assertEqual(self.polls(), 3)
         self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+        self.assertIn(f"Review record on `{self.head()}`: passed.", ok["result"]["handoff"])
+        self.assertIn("Ready from workflow review.", ok["result"]["handoff"])
 
         for f in ("n", "q1.json", "q2.json", "q3.json"):
             (self.fake / f).unlink(missing_ok=True)
@@ -1693,6 +1714,9 @@ sys.exit(1)
         bad = self.run_workflow([[]], path=path)
         self.assertFalse(bad["result"]["ready"])
         self.assertIn("Review record check failed", bad["result"]["handBack"])
+        self.assertIn(f"Review record on `{self.head()}`: failed.", bad["result"]["handoff"])
+        self.assertNotIn("Ready from workflow review.", bad["result"]["handoff"])
+        self.assertIn("Review record check failed", bad["result"]["handoff"])
 
         for f in ("n", "q1.json", "q2.json", "q3.json"):
             (self.fake / f).unlink(missing_ok=True)
@@ -1701,6 +1725,8 @@ sys.exit(1)
         self.assertFalse(stuck["result"]["ready"])
         self.assertIn("Review record check is still pending", stuck["result"]["handBack"])
         self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+        self.assertIn(f"Review record on `{self.head()}`: still pending.", stuck["result"]["handoff"])
+        self.assertNotIn("Ready from workflow review.", stuck["result"]["handoff"])
 
         # A CheckRun missing startedAt with only completedAt cannot pass; a queued run with empty startedAt or
         # a second Review record app without a post-edit pass keeps the check pending.
@@ -1730,6 +1756,56 @@ sys.exit(1)
         self.assertIn("could not confirm Review record check", crashed["result"]["handBack"])
         self.assertEqual(crashed["calls"].count("write PR body"), 1)
         self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+        self.assertIn(f"Review record on `{self.head()}`: could not confirm.", crashed["result"]["handoff"])
+        self.assertNotIn("Ready from workflow review.", crashed["result"]["handoff"])
+
+    def test_handoff_renders_dispositions_escapes_prior_repeats_and_deep_failure(self) -> None:
+        draft = self.head()
+        prior_body = (
+            "<!-- converge-pr:review:start -->\n"
+            "### Review\n\n"
+            "- [P1] [correctness] loses the edit (a.go:4)\n"
+            "Rounds used: 0 of 1. Handed back: failed: earlier\n"
+            "Clean head: none yet\n"
+            "<!-- converge-pr:review:end -->\n"
+        )
+        pend = {"__typename": "CheckRun", "id": "P1", "name": "slow-e2e", "status": "IN_PROGRESS",
+                "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        c_bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 4, "title": "loses the edit", "scenario": "edit"}
+        d_dup = {"severity": "P1", "correctness": True, "file": "a.go", "line": 4, "title": "loses the edit", "scenario": "second caller"}
+        d_rej = {"severity": "P2", "correctness": True, "file": "a.go", "line": 9, "title": "false alarm", "scenario": "never"}
+        d_nit = {"severity": "P3", "correctness": False, "file": "a.go", "line": 0, "title": "rename | `x` <tag>", "scenario": "style"}
+        out = self.run_workflow(
+            [[]], body=prior_body, contexts=[CODERABBIT, pend],
+            codex={"1": [c_bug]}, deep={"1": [d_dup, d_rej, d_nit]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [
+                disp("C1.1", "fixed", test="go test"),
+                disp("D1.1", "fixed", test="go test 2"),
+                disp("D1.2", "rejected"),
+            ]}},
+        )
+        r = out["result"]
+        self.assertTrue(r["ready"], r)
+        h = r["handoff"]
+        self.assertIn(f"Primary review: Codex at `{draft}`, 1 finding(s).", h)
+        self.assertIn(f"Extra review: Opus at `{draft}`, 3 finding(s).", h)
+        self.assertIn(f"Published round 1 fixes: `{self.head()}` (verified by closure r1).", h)
+        self.assertIn(f"Pending required checks on `{self.head()}`: slow-e2e.", h)
+        self.assertIn("| C1.1 P1 [correctness] loses the edit (a.go:4) | Fixed (reported again) | Workflow evidence: ok (test: go test) |", h)
+        self.assertIn("| D1.1 P1 [correctness] loses the edit (a.go:4) | Fixed | Workflow evidence: ok (test: go test 2) |", h)
+        self.assertIn("| D1.2 P2 [correctness] false alarm (a.go:9) | Rejected | Workflow evidence: rejected D1.2 (arbiter agreed: ok) |", h)
+        self.assertIn("| D1.3 P3 rename &#124; &#96;x&#96; &lt;tag&gt; (a.go) | Follow-up | Workflow evidence: Advisory finding; not required to fix. |", h)
+
+        # Interrupted deep review preserves primary findings and surfaces Resume token + incomplete extra review.
+        self.size_repo()
+        interrupted = self.run_workflow([[]], base="base", deepReview=True, codex={"1": [c_bug]}, nulls=["deep review r1"])
+        ir = interrupted["result"]
+        self.assertFalse(ir["ready"])
+        ih = ir["handoff"]
+        self.assertIn("Extra review: Opus did not complete.", ih)
+        self.assertIn(f"Resume token: `{ir['resume']}`", ih)
+        self.assertIn("| C1.1 P1 [correctness] loses the edit (a.go:4) | Open | Still unresolved. |", ih)
+        self.assertNotIn("Ready from workflow review.", ih)
 
 
 if __name__ == "__main__":
