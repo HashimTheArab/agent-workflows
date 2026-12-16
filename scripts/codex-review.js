@@ -179,6 +179,7 @@ if (o['--pr']) {
   // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
   const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
   if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  printReview(v)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e + 1).join('\n') : ''
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
@@ -217,5 +218,15 @@ if (o['--pr']) {
   const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
   if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
   fs.closeSync(bodyLock)
+} else if (since) printReview(JSON.parse(out))
+else console.log(out)
+
+function printReview(v) {
+  const scope = since ? `Changes since ${since.slice(0, 12)}` : 'Whole PR'
+  const cell = text => text.replace(/\s+/g, ' ').replace(/[&<>|`\\[\]*~_]/g, c => `&#${c.charCodeAt(0)};`)
+  const rows = v.findings.map((f, i) => `| ${i + 1} ${f.severity} ${cell(f.title)} | Open | Unresolved |`)
+  const beforeReply = 'Send the completed handoff in chat before each hand-back or request for acceptance or another review. Include the last whole-PR review, later commits and open findings. Count repeats and update statuses and verdicts first.'
+  const handoff = ['**Independent reviewer status**', `- ${scope} at ${v.head.slice(0, 12)} — ${v.reviewer} (${rows.length} findings)`, '',
+    '| Finding | Status | Was it right? |', '| --- | --- | --- |', ...(rows.length ? rows : ['| No findings | — | — |'])].join('\n')
+  fs.writeFileSync(1, JSON.stringify({ beforeReply, handoff, ...v }) + '\n')
 }
-console.log(out)

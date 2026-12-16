@@ -124,6 +124,30 @@ class CodexReviewTest(unittest.TestCase):
         f = self.fake / "claude-calls"
         return f.read_text().splitlines() if f.exists() else []
 
+    def test_focused_owner_message_names_scope_and_keeps_the_whole_review_in_view(self) -> None:
+        self.answer([dict(P2, title="a | b\non save")])
+        r = self.review("--since", self.base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = json.loads(r.stdout)
+        self.assertIn(self.base[:12], v["handoff"])
+        self.assertIn(v["head"][:12], v["handoff"])
+        self.assertIn("| Finding | Status | Was it right? |", v["handoff"])
+        self.assertIn("| 1 P2 a &#124; b on save | Open |", v["handoff"])
+        self.assertIn("whole-PR", v["beforeReply"])
+
+    def test_failed_body_edit_still_prints_the_completed_review(self) -> None:
+        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5" "$FAKE/body.md"', 'exit 1'))
+        self.answer([P2])
+        r = self.review("--pr", "1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("gh pr edit", r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+        self.assertIn("Independent reviewer status", r.stdout)
+        v = json.loads(r.stdout)
+        self.assertIn(CODEX_NAME, v["handoff"])
+        self.assertIn("| 1 P2 bug | Open | Unresolved |", v["handoff"])
+        self.assertIn("in chat", v["beforeReply"])
+
     def test_reuses_unchanged_files_on_a_new_head(self) -> None:
         self.assertEqual(self.review().returncode, 0)
         idle = self.wt / ".git" / "codex-review-idle"
@@ -134,6 +158,7 @@ class CodexReviewTest(unittest.TestCase):
         r = self.review("--since", self.base)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["head"], head)
+        self.assertIn("| No findings |", json.loads(r.stdout)["handoff"])
         self.assertTrue(saved.samefile(idle / "a.go"))
         self.assertEqual((idle / "b.go").read_text(), "new\n")
         self.assertEqual(len(set(self.calls())), 2)
