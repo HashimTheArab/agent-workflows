@@ -139,12 +139,12 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const response = parse(c.stdout)
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
     if (o.approach) {
-      const message = response ? response.is_error === true && response.result
-        : c.status > 0 && (c.stdout.trim() || read(at('claude.log')))
-      if (c.error || c.signal || typeof message !== 'string') return { result, limited: false }
-      const usageLimit = /^(?:(?:Claude(?: AI)?|Opus|Your) )?usage limit(?:[.!]?$| (?:has been )?(?:reached|exceeded)\b| · resets)/i
-      const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:usage limit\b|(?:session|weekly|daily|monthly|5-hour|opus) (?:usage )?limit\b|limit · resets)/i
-      return { result, limited: usageLimit.test(message.trim()) || accountLimit.test(message.trim()) }
+      if (c.error || c.signal || response?.is_error !== true || typeof response.result !== 'string') return { result, limited: false }
+      const message = response.result.trim().replace(/ · resets [^\r\n]+$/i, '')
+      const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
+      const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
+      const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
+      return { result, limited: usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(response.result.trim()) }
     }
     const error = response?.is_error ? response.result : response ? '' : c.stdout
     return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
@@ -166,7 +166,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 }
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ' approach-v2' : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ' approach-v3' : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.

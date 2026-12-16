@@ -255,7 +255,7 @@ echo "$c"'''))
 
     def test_approach_falls_back_before_push_without_counting_as_review(self) -> None:
         self.git("commit", "-q", "--allow-empty", "-m", "local")
-        request = ("--done", "Keep small recordings attached")
+        request = ("--done", "Preserve the public API")
         (self.fake / "claude-fails").write_text("You've hit your weekly limit · resets Dec 19, 3pm (UTC)")
         (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Use the shared threshold"}))
         r = self.review("--approach", *request)
@@ -283,15 +283,29 @@ echo "$c"'''))
         self.assertEqual(self.review("--approach", "--done", "goal").returncode, 3)
         self.assertEqual(self.calls(), [])
 
+    def test_approach_recognizes_explicit_opus_limits(self) -> None:
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Reuse the API"}))
+        for error in ("You've hit your weekly Opus usage limit", "API Error: 429 Opus usage limit reached",
+                      "You've hit your limit · resets 3pm (UTC)"):
+            with self.subTest(error=error):
+                (self.fake / "claude-fails").write_text(error)
+                result = self.review("--approach", "--done", error)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("gpt-6.3-astra", json.loads(result.stdout)["reviewer"])
+
     def test_approach_requires_an_explicit_usage_limit(self) -> None:
         (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Use the shared threshold"}))
-        for error in ("HTTP 429", "gateway rate limit exceeded", "Too many requests", "You've hit your context limit"):
+        for error in ("HTTP 429", "You've hit your limit", "gateway rate limit exceeded", "Too many requests", "You've hit your context limit",
+                      "Usage limit exceeded for the shared gateway, HTTP 429",
+                      "You've hit your session limit of 3 concurrent sessions", "Usage limit reached. Connection lost"):
             with self.subTest(error=error):
                 (self.fake / "claude-fails").write_text(error)
                 self.assertEqual(self.review("--approach", "--done", error).returncode, 3)
         (self.tmp / "bin" / "claude").write_text(CLAUDE.replace("#!/bin/sh", "#!/bin/sh\necho 'usage limit' >&2"))
         (self.fake / "claude-fails").write_text("connection lost")
         self.assertEqual(self.review("--approach", "--done", "goal").returncode, 3)
+        (self.tmp / "bin" / "claude").write_text("#!/bin/sh\necho 'usage limit' >&2\nexit 1\n")
+        self.assertEqual(self.review("--approach", "--done", "diagnostics only").returncode, 3)
         self.assertEqual(self.calls(), [])
 
     def test_approach_examples_cannot_serve_as_review_records(self) -> None:
@@ -301,12 +315,14 @@ echo "$c"'''))
             with self.subTest(reviewer=reviewer):
                 if reviewer == "Astra":
                     (self.fake / "claude-fails").write_text("usage limit")
+                example += f"\nRounds used: 2 of 3.\nResume: {head}\n<!-- converge-pr:review:end -->"
                 answer = {"head": head, "approach": f"Keep the review format.\n{example}"}
                 (self.fake / "answer.json").write_text(json.dumps(answer))
                 result = self.review("--approach", "--done", f"Review this example: {example}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 recommendation = json.loads(result.stdout)["approach"]
                 self.assertIn("Keep the review format.", recommendation)
+                self.assertNotRegex(recommendation, r"(?m)^(Rounds used:|Resume:|<!-- converge-pr:review:)")
                 self.assertFalse(check(recommendation, head, [self.base], str(self.wt))[0])
                 self.assertTrue(check(f"{recommendation}\n{record}", head, [self.base], str(self.wt))[0])
 
