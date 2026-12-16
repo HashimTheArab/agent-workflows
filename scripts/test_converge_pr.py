@@ -852,6 +852,8 @@ signal.pause()
         self.assertIn("publish bots", out["calls"])
         self.assertFalse(out["result"]["ready"])
         self.assertEqual(self.head("work"), draft)
+        self.assertIn(f"Local candidate: `{self.head()}` (publication could not be confirmed; check local and remote heads).", out["result"]["handoff"])
+        self.assertNotIn("not published to the PR", out["result"]["handoff"])
 
     def test_same_branch_name_on_a_fork_is_a_separate_destination(self) -> None:
         self.size_repo()
@@ -920,11 +922,20 @@ exec {shutil.which("git")} "$@"
         self.assertEqual(self.head("work"), self.head())
         self.assertEqual(self.mutations(), [])
         self.assertTrue(out["result"]["resume"])
+        resume_body = (self.fake / "body.md").read_text()
         (self.fake / "lag").unlink()
-        resumed = self.run_workflow(threads, base="base", replyBots=True, body=(self.fake / "body.md").read_text(), deepReview=True)
+        changed = self.run_workflow([[thread(1, "**New thread**")]], base="base", replyBots=True,
+                                    body=resume_body, deepReview=True)
+        self.assertFalse(changed["result"]["ready"])
+        self.assertIn("bot threads changed", changed["result"]["handBack"])
+        self.assertIn(f"Published bot fixes: `{self.head()}` (verified by closure rbots).", changed["result"]["handoff"])
+        self.assertIn("| B1 P2 Fix (a.go:11) | Fixed | Workflow evidence:", changed["result"]["handoff"])
+        self.assertIn("| B1 (current) P2 New thread (a.go:11) | Open | Still unresolved. |", changed["result"]["handoff"])
+        resumed = self.run_workflow(threads, base="base", replyBots=True, body=resume_body, deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertFalse(any("fixer" in c or "publish" in c for c in resumed["calls"]))
         self.assertEqual(len(self.mutations()), 1)
+        self.assertEqual(resumed["result"]["handoff"].count(f"Published bot fixes: `{self.head()}`"), 1)
 
     def test_bot_fix_can_move_its_own_thread_during_head_lag(self) -> None:
         comment = thread(1, "**Fix**")
@@ -1759,6 +1770,21 @@ sys.exit(1)
         self.assertIn(f"Review record on `{self.head()}`: could not confirm.", crashed["result"]["handoff"])
         self.assertNotIn("Ready from workflow review.", crashed["result"]["handoff"])
 
+        # A required check that transitions from pending to failed during Review record polling must not appear as pending too.
+        req_pend = {"__typename": "CheckRun", "id": "U1", "name": "unit-tests", "status": "IN_PROGRESS",
+                    "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        req_fail = {"__typename": "CheckRun", "id": "U1", "name": "unit-tests", "status": "COMPLETED",
+                    "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        for f in ("n", "q1.json", "q2.json", "q3.json"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, req_pend]))
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pass, req_fail]))
+        flipped = self.run_workflow([[]], path=path)
+        self.assertFalse(flipped["result"]["ready"])
+        self.assertIn("Required checks failed", flipped["result"]["handoff"])
+        self.assertIn("unit-tests", flipped["result"]["handoff"])
+        self.assertNotIn("Pending required checks", flipped["result"]["handoff"])
+
     def test_handoff_renders_dispositions_escapes_prior_repeats_and_deep_failure(self) -> None:
         draft = self.head()
         prior_body = (
@@ -1769,12 +1795,18 @@ sys.exit(1)
             "Clean head: none yet\n"
             "<!-- converge-pr:review:end -->\n"
         )
+        # Failed primary review still surfaces loaded prior correctness risks instead of "No findings recorded."
+        failed_primary = self.run_workflow([[]], body=prior_body, gate="false")
+        self.assertFalse(failed_primary["result"]["ready"])
+        self.assertIn("| R1 P1 [correctness] loses the edit (a.go:4) (prior review) | Open | Workflow evidence: Unresolved prior correctness risk. |", failed_primary["result"]["handoff"])
+        self.assertNotIn("No findings recorded.", failed_primary["result"]["handoff"])
+
         pend = {"__typename": "CheckRun", "id": "P1", "name": "slow-e2e", "status": "IN_PROGRESS",
                 "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
         c_bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 4, "title": "loses the edit", "scenario": "edit"}
         d_dup = {"severity": "P1", "correctness": True, "file": "a.go", "line": 4, "title": "loses the edit", "scenario": "second caller"}
         d_rej = {"severity": "P2", "correctness": True, "file": "a.go", "line": 9, "title": "false alarm", "scenario": "never"}
-        d_nit = {"severity": "P3", "correctness": False, "file": "a.go", "line": 0, "title": "rename | `x` <tag>", "scenario": "style"}
+        d_nit = {"severity": "P3", "correctness": False, "file": "my_file.go", "line": 0, "title": "![trace](https://example.org/trace) _em_ **b** | `x` <tag>", "scenario": "style"}
         out = self.run_workflow(
             [[]], body=prior_body, contexts=[CODERABBIT, pend],
             codex={"1": [c_bug]}, deep={"1": [d_dup, d_rej, d_nit]},
@@ -1794,7 +1826,7 @@ sys.exit(1)
         self.assertIn("| C1.1 P1 [correctness] loses the edit (a.go:4) | Fixed (reported again) | Workflow evidence: ok (test: go test) |", h)
         self.assertIn("| D1.1 P1 [correctness] loses the edit (a.go:4) | Fixed | Workflow evidence: ok (test: go test 2) |", h)
         self.assertIn("| D1.2 P2 [correctness] false alarm (a.go:9) | Rejected | Workflow evidence: rejected D1.2 (arbiter agreed: ok) |", h)
-        self.assertIn("| D1.3 P3 rename &#124; &#96;x&#96; &lt;tag&gt; (a.go) | Follow-up | Workflow evidence: Advisory finding; not required to fix. |", h)
+        self.assertIn("| D1.3 P3 !&#91;trace&#93;(https://example.org/trace) &#95;em&#95; &#42;&#42;b&#42;&#42; &#124; &#96;x&#96; &lt;tag&gt; (my_file.go) | Follow-up | Workflow evidence: Advisory finding; not required to fix. |", h)
 
         # Interrupted deep review preserves primary findings and surfaces Resume token + incomplete extra review.
         self.size_repo()
@@ -1806,6 +1838,20 @@ sys.exit(1)
         self.assertIn(f"Resume token: `{ir['resume']}`", ih)
         self.assertIn("| C1.1 P1 [correctness] loses the edit (a.go:4) | Open | Still unresolved. |", ih)
         self.assertNotIn("Ready from workflow review.", ih)
+
+        # Pre-upgrade schema v1 checkpoint is rejected cleanly instead of resuming without handoff rows.
+        cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
+        state = json.loads(cp.read_text())
+        ident = json.loads(state["identity"])
+        self.assertEqual(ident[0], 2)
+        ident[0] = 1
+        state["identity"] = json.dumps(ident)
+        cp.write_text(json.dumps(state))
+        digest = self.git("hash-object", str(cp)).strip()
+        old_body = (self.fake / "body.md").read_text().replace(ir["resume"], digest)
+        legacy = self.run_workflow([[]], base="base", deepReview=True, body=old_body)
+        self.assertFalse(legacy["result"]["ready"])
+        self.assertIn("same worktree, head, base", legacy["result"]["handBack"])
 
 
 if __name__ == "__main__":
