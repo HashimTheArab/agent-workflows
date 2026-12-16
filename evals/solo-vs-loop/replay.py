@@ -8,8 +8,6 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-HERE = Path(__file__).resolve().parent
-
 
 def check(repo, task, source, tests, patch=""):
     with tempfile.TemporaryDirectory() as work:
@@ -41,33 +39,30 @@ def check(repo, task, source, tests, patch=""):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("click", help="Local Click repository containing the pinned commits")
-    tasks = json.loads((HERE / "tasks.json").read_text())
-    parser.add_argument("--case", choices=[t["case"] for t in tasks])
-    args = parser.parse_args()
-    rows = [json.loads(line) for line in (HERE / "results.jsonl").read_text().splitlines()]
+    repo = parser.parse_args().click
+    archive = Path(__file__).resolve().with_name("results.jsonl")
+    tasks = [json.loads(line) for line in archive.read_text().splitlines()]
+    if len(tasks) != 6 or len({task["case"] for task in tasks}) != 6:
+        sys.exit("Expected six distinct Click cases")
+    versions = (("solo", "final"), ("loop", "draft"), ("loop", "final"))
     for task in tasks:
         case = task["case"]
-        if args.case and case != args.case:
-            continue
         base, ref = task["base"], task["reference"]
         print(case, "base / base with reference tests / reference", flush=True)
         if (
-            check(args.click, task, base, base)["failed"]
-            or not check(args.click, task, base, ref)["failed"]
-            or check(args.click, task, ref, ref)["failed"]
+            check(repo, task, base, base)["failed"]
+            or not check(repo, task, base, ref)["failed"]
+            or check(repo, task, ref, ref)["failed"]
         ):
             sys.exit(f"{case}: calibration failed")
-        for arm in ("solo", "loop"):
-            row, = [r for r in rows if r["case"] == case and r["arm"] == arm]
-            for stage in ("draft", "final"):
-                if stage in row:
-                    print(case, arm, stage, flush=True)
-                    saved = row[stage]
-                    patch = saved["patch"]
-                    visible = check(args.click, task, base, base, patch + saved["tests"])
-                    held_out = check(args.click, task, base, ref, patch)
-                    if visible != saved["visible"] or held_out != saved["checks"]:
-                        sys.exit(f"{case} {arm} {stage}: outcome changed")
+        for arm, stage in versions:
+            saved = task[arm][stage]
+            print(case, arm, stage, flush=True)
+            patch = saved["patch"]
+            visible = check(repo, task, base, base, patch + saved["tests"])
+            held_out = check(repo, task, base, ref, patch)
+            if visible != saved["visible"] or held_out != saved["checks"]:
+                sys.exit(f"{case} {arm} {stage}: outcome changed")
 
 
 if __name__ == "__main__":
