@@ -162,9 +162,7 @@ ${bullets([...followUps, ...rejected])}
 **Bots:**
 ${bullets(bots)}
 ${END}`
-// Replaces the marked section of the PR body, or appends it once. With head, writes only while the PR is at that head,
-// and reports a move during the write so the caller rewrites it as not ready.
-// A failed write is reported, never thrown.
+// A moved PR invalidates the result. A rollback could overwrite a newer review.
 async function writeBody(text, head) {
   const check = `p="$(${remote})" && { [ "$p" = ${q(head + ' ' + target + ' ' + BASE)} ] || { echo "MOVED=$p"; exit 3; }; }`
   const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `${clean} && test "$(git rev-parse HEAD)" = ${head} && ${check} && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null${head ? ` && ${check}` : ''} && echo WROTE`
@@ -178,11 +176,11 @@ const result = async (extra) => {
   r.review = section(r)
   // A failed first review before any findings are collected must leave the prior review section intact for the next run.
   if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
-  let w = await writeBody(r.review, r.ready && r.reviewedHead)
+  const w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })
     r.review = section(r)
-    w = await writeBody(r.review)
+    return { ...r, bodyWritten: false }
   }
   r.bodyWritten = w.ok
   // Without the saved count a later run would start the rounds over.

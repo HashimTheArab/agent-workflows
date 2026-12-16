@@ -125,7 +125,7 @@ case "$1 $2" in
     *defaultBranchRef*) jq -n --arg d "$(cat "$FAKE/default" 2>/dev/null || echo main)" '{id:"REPO_ID",defaultBranchRef:{name:$d}}' ;;
     *) echo REPO_ID ;; esac ;;
   "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md"
-             [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; } ;;
+             [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; } ;;
   "auth git-credential") cat > /dev/null; echo username=x-access-token; echo password=GHTOKEN ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
@@ -676,10 +676,13 @@ signal.pause()
 
     def test_a_push_during_the_ready_write_is_not_recorded_ready(self) -> None:
         (self.fake / "edit.moves").touch()
+        newer = "<!-- converge-pr:review:start -->\nAnother review\n<!-- converge-pr:review:end -->\n"
+        (self.fake / "newer").write_text(newer)
         r = self.run_workflow([[]])["result"]
         self.assertFalse(r["ready"], r)
         self.assertIn("moved to " + "e" * 40, r["handBack"])
-        self.assertIn("Clean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("Clean head: none yet\n", r["review"])
+        self.assertEqual((self.fake / "body.md").read_text(), newer)
 
     def test_a_review_of_another_commit_than_the_gated_one_is_refused(self) -> None:
         # HEAD moved between the gate and the review: the reviewed head never passed the gate.
@@ -769,7 +772,8 @@ signal.pause()
     def test_rebased_target_before_ready_write_blocks_clean_head(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), rebase="write PR body")
         self.assertFalse(out["result"]["ready"])
-        self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
+        self.assertIn("Clean head: none yet", out["result"]["review"])
+        self.assertEqual((self.fake / "body.md").read_text(), "")
 
     def test_retarget_before_replies_leaves_threads_untouched(self) -> None:
         out = self.run_workflow([[thread(1, "**Wrong**")]], replyBots=True, retarget="reply to bot threads",
@@ -806,7 +810,8 @@ signal.pause()
     def test_retarget_before_ready_write_blocks_clean_head(self) -> None:
         out = self.run_workflow([[]], retarget="write PR body")
         self.assertFalse(out["result"]["ready"])
-        self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
+        self.assertIn("Clean head: none yet", out["result"]["review"])
+        self.assertEqual((self.fake / "body.md").read_text(), "")
 
     def test_head_repository_default_branch_is_never_pushed(self) -> None:
         draft = self.head()
