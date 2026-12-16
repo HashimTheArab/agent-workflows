@@ -540,6 +540,7 @@ for (const file of changed) {
     if (left.length) return { handBack: 'findings still open after verification' }
     if (claimed && !published) {
       candidate = { head, uncertain: true }
+      for (const f of open) if (by.get(f.id).action === 'fixed') record(f, 'Open', `Verified locally; publication unconfirmed (${closureReasons.get(f.id) || 'verified'})`)
       // The lease pins the remote tip. The ancestry check permits only fast-forwards from that exact tip.
       const push = await sh(`publish ${r}`, `set -o pipefail; ${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${head} &&
 branch="$(gh pr view ${q(PR)} --json headRefName -q .headRefName)" && test -n "$branch" && { test "$branch" != ${q(target)} || test "$(gh pr view ${q(PR)} --json isCrossRepository -q .isCrossRepository)" = true; } && git check-ref-format "refs/heads/$branch" &&
@@ -561,7 +562,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`, phase)
       fixed.push({ ...f, test: d.test || 'none' })
       record(f, 'Fixed', `${closureReasons.get(f.id) || 'verified'}${d.test ? ` (test: ${d.test})` : ''}`)
     }
-    if (r === 'bots' && claimed) saved.botPublished = { head, rows: open.map((f) => rows.get(f.id)).filter(Boolean) }
+    if (r === 'bots' && claimed) saved.botPublished = { head, rows: open.map((f) => { const row = rows.get(f.id); return row ? { ...row, thread: f.thread || '' } : null }).filter(Boolean) }
     carried = []
     reviewedHead = head
     history.push(`Verified ${head.slice(0, 12)}`)
@@ -660,10 +661,12 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" 
     // Bot labels alone cannot rule out a correctness problem.
     const serious = open.filter(mandatory)
     const threadsChanged = Boolean(saved.threads && saved.threads !== threadHash)
+    const settledBotKey = (f) => JSON.stringify([f.thread || '', f.file || '', f.severity || '', oneLine(f.title)])
+    const settledBots = new Set((saved.botPublished?.rows || []).filter((r) => r.thread).map(settledBotKey))
     for (const f of open) {
-      if (saved.botPublished && rows.get(f.id)?.status === 'Fixed') {
-        if (serious.length || threadsChanged) record({ ...f, id: `${f.id} (current)` }, 'Open')
-      } else record(f, 'Open')
+      if (saved.botPublished && settledBots.has(settledBotKey(f))) continue
+      if (saved.botPublished && rows.has(f.id)) record({ ...f, id: `${f.id} (current)` }, 'Open')
+      else record(f, 'Open')
     }
     if (serious.length) return finish(await result({ handBack: `unresolved P0/P1 bot thread(s), which may predate the last fixes: ${serious.map((f) => f.id).join(', ')}` }))
     if (threadsChanged) return finish(await result({ handBack: 'bot threads changed during the interruption' }))

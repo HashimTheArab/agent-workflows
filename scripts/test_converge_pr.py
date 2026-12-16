@@ -854,6 +854,8 @@ signal.pause()
         self.assertEqual(self.head("work"), draft)
         self.assertIn(f"Local candidate: `{self.head()}` (publication could not be confirmed; check local and remote heads).", out["result"]["handoff"])
         self.assertNotIn("not published to the PR", out["result"]["handoff"])
+        self.assertNotIn("Verified locally, not published", out["result"]["handoff"])
+        self.assertIn("| B1 P2 Fix (a.go:11) | Open | Workflow evidence: Verified locally; publication unconfirmed", out["result"]["handoff"])
 
     def test_same_branch_name_on_a_fork_is_a_separate_destination(self) -> None:
         self.size_repo()
@@ -912,29 +914,39 @@ exec {shutil.which("git")} "$@"
 
     def test_delayed_pr_head_after_bot_fix_resumes_before_replies(self) -> None:
         self.size_repo()
-        threads = [[thread(1, "**Fix**")]]
+        threads = [[thread(1, "**Fix**"), thread(2, "**Wrong**")]]
         (self.fake / "lag").touch()
         out = self.run_workflow(threads, base="base", replyBots=True,
                                 deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
-                                        "bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+                                        "bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t"), disp("B2", "rejected")]}})
         self.assertIn("publish bots", out["calls"])
         self.assertEqual(self.head("work"), self.head())
         self.assertEqual(self.mutations(), [])
         self.assertTrue(out["result"]["resume"])
         resume_body = (self.fake / "body.md").read_text()
         (self.fake / "lag").unlink()
+        # Adding one unrelated thread preserves unchanged Fixed/Rejected rows without duplicating or overwriting them.
+        added = self.run_workflow([[thread(1, "**Fix**"), thread(2, "**Wrong**"), thread(3, "**Extra**")]],
+                                  base="base", replyBots=True, body=resume_body, deepReview=True)
+        self.assertFalse(added["result"]["ready"])
+        self.assertIn("bot threads changed", added["result"]["handBack"])
+        ah = added["result"]["handoff"]
+        self.assertIn(f"Published bot fixes: `{self.head()}` (verified by closure rbots).", ah)
+        self.assertIn("| B1 P2 Fix (a.go:11) | Fixed | Workflow evidence:", ah)
+        self.assertNotIn("B1 (current)", ah)
+        self.assertIn("| B2 P2 Wrong (a.go:12) | Rejected | Workflow evidence: rejected B2 |", ah)
+        self.assertIn("| B3 P2 Extra (a.go:13) | Open | Still unresolved. |", ah)
+        # Replacing/editing a settled thread keeps the prior Fixed row and lists the changed thread separately.
         changed = self.run_workflow([[thread(1, "**New thread**")]], base="base", replyBots=True,
                                     body=resume_body, deepReview=True)
         self.assertFalse(changed["result"]["ready"])
-        self.assertIn("bot threads changed", changed["result"]["handBack"])
-        self.assertIn(f"Published bot fixes: `{self.head()}` (verified by closure rbots).", changed["result"]["handoff"])
         self.assertIn("| B1 P2 Fix (a.go:11) | Fixed | Workflow evidence:", changed["result"]["handoff"])
         self.assertIn("| B1 (current) P2 New thread (a.go:11) | Open | Still unresolved. |", changed["result"]["handoff"])
         resumed = self.run_workflow(threads, base="base", replyBots=True, body=resume_body, deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertFalse(any("fixer" in c or "publish" in c for c in resumed["calls"]))
-        self.assertEqual(len(self.mutations()), 1)
+        self.assertEqual(len(self.mutations()), 2)
         self.assertEqual(resumed["result"]["handoff"].count(f"Published bot fixes: `{self.head()}`"), 1)
 
     def test_bot_fix_can_move_its_own_thread_during_head_lag(self) -> None:
