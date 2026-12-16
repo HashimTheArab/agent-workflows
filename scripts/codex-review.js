@@ -186,12 +186,23 @@ if (o['--pr']) {
     ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`),
     ...v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   ].join('\n')
-  const earlier = old.replace(`\n${report}\n`, '\n').replace(/^> Prior review — /gm, '')
-  const reviews = earlier.match(/^(?:Round \d+ at [0-9a-f]{12}: .*? to fix|(?:Codex|Claude).* reviewed [0-9a-f]{40} .*)/gm) || []
-  const remaining = earlier.split(/^\*\*Remaining, not fixed here:\*\*$/m)[1]?.split(/^\*\*/m)[0] || ''
+  const summary = text => {
+    const title = text.match(/^(?:Codex|Claude).* reviewed [0-9a-f]{40} .*$/m)?.[0]
+    const rows = Array.from(text.matchAll(/^- \[(P[0-3])\] (.+)$/gm), ([, severity, finding]) => `> - ${severity} ${finding}`)
+    return title && [`> Prior review — ${title}`, ...rows].join('\n')
+  }
+  const earlier = new Set(old.match(/^> Prior review — .+(?:\n> - .+)*/gm))
+  const previous = summary(old)
+  if (previous) earlier.add(previous)
+  earlier.delete(summary(report))
+  const history = [...earlier].join('\n')
+  const remaining = old.split(/^\*\*Remaining, not fixed here:\*\*$/m)[1]?.split(/^\*\*/m)[0] || ''
+  const reviews = [
+    ...(old.match(/^Round \d+ at [0-9a-f]{12}: .*? to fix/gm) || []),
+    ...Array.from(history.matchAll(/^> Prior review — (.+)$/gm), m => m[1])
+  ]
   const findings = [
-    ...Array.from(earlier.matchAll(/^- \[(P[0-3])\] (.+)$/gm), ([, severity, title]) => `${severity} ${title}`),
-    ...Array.from(earlier.matchAll(/^> - (.+)$/gm), m => m[1]),
+    ...Array.from(history.matchAll(/^> - (.+)$/gm), m => m[1]),
     ...Array.from(remaining.matchAll(/^- (\S+ P[0-3] .+)$/gm), m => m[1])
   ]
   process.once('exit', () => printReview(v, reviews, findings))
@@ -217,7 +228,7 @@ if (o['--pr']) {
   const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
   const approved = !blocks && !since && small
   const section = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`,
-    ...reviews.map(r => `> Prior review — ${r}`), ...findings.map(f => `> - ${f}`), END].join('\n')
+    ...earlier, END].join('\n')
   if (prev === head && old !== section && !cleanBefore && !changedDiff) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }

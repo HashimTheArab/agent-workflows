@@ -454,7 +454,11 @@ exec {real} "$@"
         self.assertEqual((self.fake / "body.md").read_text(), first)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
-        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        last = self.review("--pr", "1", "--last")
+        self.assertEqual(last.returncode, 0, last.stderr)
+        handoff = json.loads(last.stdout)["handoff"]
+        self.assertIn("| Prior 1 P2 bug (a.go:3) |", handoff)
+        self.assertIn("| 1 P2 bug |", handoff)
         body = (self.fake / "body.md").read_text()
         self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + " from ", body)
         # No third review follows.
@@ -488,6 +492,19 @@ exec {real} "$@"
         self.assertEqual(json.loads(retry.stdout)["handoff"], review["handoff"])
         self.assertEqual((self.fake / "body.md").read_text(), saved)
         self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_alternating_cached_reviews_keeps_each_report_once(self) -> None:
+        for findings, flags in [([P3], []), ([], ["--opus-first"])] * 2:
+            self.answer(findings)
+            result = self.review("--pr", "1", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            handoff = json.loads(result.stdout)["handoff"]
+            self.assertEqual(handoff.count("P3 nit"), 1, handoff)
+            self.assertLessEqual(handoff.count("Prior review"), 1, handoff)
+            body = (self.fake / "body.md").read_text()
+            self.assertLessEqual(body.count(" reviewed "), 2, body)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.claude_calls()), 1)
 
     def test_changing_reviewers_can_revoke_a_clean_head(self) -> None:
         result = self.review("--pr", "1")
