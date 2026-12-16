@@ -16,6 +16,7 @@ const SMALL_LINES = 50
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
   ['*_test.*', '*.test.*', '*.spec.*', 'test_*.py', '*Test.*', '*Tests.*', '*.snap', '*.lock', '*.lockb', 'package-lock.json', 'pnpm-lock.yaml', 'go.sum', '*.pb.go', '*_pb2.py', '*.gen.*', '*.generated.*', '*_generated.*', '*.min.js'].map((f) => `**/${f}`))
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
+const HISTORY = '<!-- codex-review:history:start -->', HISTORY_END = '<!-- codex-review:history:end -->'
 const die = (code, msg) => { process.stderr.write(`${msg}\n`); process.exit(code) }
 const run = (cmd, args, opts = {}) => {
   const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28, ...opts })
@@ -180,7 +181,10 @@ if (o['--pr']) {
   const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
   if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
-  const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e + 1).join('\n') : ''
+  const s = body.indexOf(START), end = body.indexOf(END)
+  const old = s >= 0 && end > s ? body.slice(s, end + 1).join('\n') : ''
+  const historyEnd = old && body[end + 1] === HISTORY ? body.indexOf(HISTORY_END, end + 2) : -1
+  const archived = historyEnd > end ? body.slice(end + 2, historyEnd).join('\n') : ''
   const report = [
     `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`,
     ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`),
@@ -191,7 +195,7 @@ if (o['--pr']) {
     const rows = Array.from(text.matchAll(/^- \[(P[0-3])\] (.+)$/gm), ([, severity, finding]) => `> - ${severity} ${finding}`)
     return title && [`> Prior review — ${title}`, ...rows].join('\n')
   }
-  const earlier = new Set(old.match(/^> Prior review — .+(?:\n> - .+)*/gm))
+  const earlier = new Set((archived || old).match(/^> Prior review — .+(?:\n> - .+)*/gm))
   const previous = summary(old)
   if (previous) earlier.add(previous)
   earlier.delete(summary(report))
@@ -227,13 +231,13 @@ if (o['--pr']) {
   const why = v.risky ? v.risk : needsClosure ? 'correctness needs independent verification' : ''
   const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
   const approved = !blocks && !since && small
-  const section = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`,
-    ...earlier, END].join('\n')
+  const section = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`, END].join('\n')
   if (prev === head && old !== section && !cleanBefore && !changedDiff) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
   if (old !== section) {
-    const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
+    const next = old ? [...body.slice(0, s), section, ...(history ? [HISTORY, history, HISTORY_END] : []),
+      ...body.slice(Math.max(end, historyEnd) + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
     fs.writeFileSync(at('body.md'), next)
     run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
   }

@@ -587,6 +587,29 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1", "--opus-first").returncode, 2)
         self.assertEqual((self.fake / "body.md").read_text(), before)
 
+    def test_standalone_history_survives_replacement_of_the_workflow_record(self) -> None:
+        previous = self.git("rev-parse", "HEAD")
+        self.answer([P2], risky=True)
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        (self.wt / "a.go").write_text("updated\n")
+        self.commit("update")
+        self.answer([], risky=True)
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        body = self.fake / "body.md"
+        saved = body.read_text()
+        self.assertNotIn("Rounds used:", saved)
+        start, end = "<!-- converge-pr:review:start -->", "<!-- converge-pr:review:end -->"
+        record = "\nRounds used: 1 of 1. Ready.\nClean head: " + self.git("rev-parse", "HEAD") + "\n"
+        replaced = saved[:saved.index(start)] + start + record + saved[saved.index(end):]
+        body.write_text(replaced)
+        result = self.review("--pr", "1")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("workflow review", result.stderr)
+        handoff = json.loads(result.stdout)["handoff"]
+        self.assertIn(f"{CODEX_NAME} reviewed {previous}", handoff)
+        self.assertEqual(handoff.count("P2 bug (a.go:3)"), 1)
+        self.assertEqual(body.read_text(), replaced)
+
     def test_refused_review_reports_only_open_workflow_findings_as_open(self) -> None:
         body = (
             "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
