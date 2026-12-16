@@ -59,7 +59,7 @@ Write the checks before building, or before opening the result. Never move a che
   outside the builder's. With one family, each judge still takes the whole bar through a distinct lens (first-time
   user, the bar line by line, the facts); state plainly it was one model. Report missing families, broken isolation
   or missing modalities; never substitute silently.
-- Every judge gets the same packet: the user and the task, the labelled checks, the fact sheet, the evidence and
+- Every judge gets the same packet: the user and the task, the labeled checks, the fact sheet, the evidence and
   read access to the pinned version only (an export without git history, PR threads, builder notes or decision logs).
   Each takes the whole bar, not one dimension.
 - Keep out: builder notes and rationale, earlier reviews, the owner's leaning or complaints, rejected options and
@@ -69,8 +69,8 @@ Write the checks before building, or before opening the result. Never move a che
 - Use a two-stage packet for first impressions or naming. Stage 1 sends only the candidate artifact (no task framing,
   fact sheet, checks or shortlist) to collect the unaided reading (what is this, who is it for, what can I do now)
   or the judge's own name candidates. Stage 2 sends the full packet. A primed answer is not blind evidence.
-- Each judge does the core task first, then returns under a word cap: met, failed or unknown for every non-measured
-  Sourced check, with evidence (screenshot region, URL and selector, file and line, walkthrough step); every claim
+- Each judge does the core task first, then returns under a word cap: met, failed or unknown for every Sourced
+  check, with evidence (screenshot region, URL and selector, file and line, walkthrough step); every claim
   missing from or contradicting the fact sheet; risk notes on Predicted items; for each failure, what the person
   hits, the effect and the smallest fix; what it could not verify; Taste notes in a separate, unscored list. Allow
   no findings or a tie. No numeric scores. A pass without evidence counts as unknown. No edits, posting or further
@@ -90,14 +90,14 @@ Write the checks before building, or before opening the result. Never move a che
   - **Owner**: Taste, a Predicted outcome to bet on, or a conflict between owner constraints.
   - **Later**: real, but outside this result.
   - Drop nits that violate no Measured or Sourced check and have no effect on the user.
-- When taste carries most findings, the bar is too thin. Strengthen it with owner approval for a subsequent review;
+- When Taste carries most findings, the bar is too thin. Strengthen it with owner approval for a subsequent review;
   do not add judges or move frozen checks mid-review.
 - For comparisons, recommend the strongest passing option on the ranked outcomes. Say when none passes or they tie.
 
 ## 5. Fix once
 
-- If authorized, fix every Fix in one pass. Rebuild, rerun every measured check, and repeat the affected
-  walkthroughs, fact-sheet checks and adjacent cases on the new version.
+- If authorized, fix every Fix in one pass. Rebuild, rerun every measured check, and repeat the affected Sourced
+  checks, walkthroughs, fact-sheet checks and adjacent cases on the new version.
 - Where direct checks cannot settle a fix, one judge from a family other than the builder's checks the new version
   against the Fix list plus any Sourced checks or fact-sheet claims the edits touched: each fix done, nothing
   nearby broken.
