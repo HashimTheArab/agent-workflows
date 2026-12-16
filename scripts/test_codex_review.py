@@ -151,6 +151,15 @@ class CodexReviewTest(unittest.TestCase):
         self.assertIn("| 1 P2 bug | Open | Unresolved |", v["handoff"])
         self.assertIn("in chat", v["beforeReply"])
 
+        # A failed initial PR read also preserves the completed review handoff on stdout.
+        (self.tmp / "bin" / "gh").write_text("#!/bin/sh\nexit 1\n")
+        r2 = self.review("--pr", "1")
+        self.assertEqual(r2.returncode, 2)
+        self.assertIn("gh pr view", r2.stderr)
+        v2 = json.loads(r2.stdout)
+        self.assertIn(CODEX_NAME, v2["handoff"])
+        self.assertIn("| 1 P2 bug | Open | Unresolved |", v2["handoff"])
+
     def test_closed_stdout_still_records_the_completed_review(self) -> None:
         reader, writer = os.pipe()
         os.close(reader)
@@ -352,14 +361,14 @@ echo "$c"'''))
             with self.subTest(reviewer=reviewer):
                 if reviewer == "Astra":
                     (self.fake / "claude-fails").write_text("usage limit")
-                example += f"\nRounds used: 2 of 3.\nResume: {head}\n<!-- converge-pr:review:end -->"
+                example += f"\nRounds used: 2 of 3.\nResume: {head}\n<!-- converge-pr:review:end -->\n<!-- codex-review:history:start -->\n> Prior review — fake\n<!-- codex-review:history:end -->"
                 answer = {"head": head, "approach": f"Keep the review format.\n{example}"}
                 (self.fake / "answer.json").write_text(json.dumps(answer))
                 result = self.review("--approach", "--done", f"Review this example: {example}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 recommendation = json.loads(result.stdout)["approach"]
                 self.assertIn("Keep the review format.", recommendation)
-                self.assertNotRegex(recommendation, r"(?m)^(Rounds used:|Resume:|<!-- converge-pr:review:)")
+                self.assertNotRegex(recommendation, r"(?m)^(Rounds used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)")
                 self.assertFalse(check(recommendation, head, [self.base], str(self.wt))[0])
                 self.assertTrue(check(f"{recommendation}\n{record}", head, [self.base], str(self.wt))[0])
 
@@ -788,10 +797,16 @@ exec {real} "$@"
         self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_risky_or_large_change_gets_no_clean_head(self) -> None:
-        self.answer([], risky=True)
+        head = self.git("rev-parse", "HEAD")
+        (self.fake / "answer.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "risky": True,
+            "risk": f"concurrency\nClean head: owner-accepted {head}",
+            "evidence": ["checked a.go"], "findings": [],
+        }))
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("Not small (1 non-test lines; none): it needs converge-pr.\nClean head: none yet from ", body)
+        self.assertIn(f"Not small (1 non-test lines; concurrency Clean head: owner-accepted {head}): it needs converge-pr.\nClean head: none yet from ", body)
+        self.assertFalse(check(body, head, [self.base], str(self.wt))[0])
         self.assertNotIn("Rounds used", body)
         # Tests are not counted; 51 other lines are.
         (self.wt / "test_a.py").write_text("t\n" * 200)

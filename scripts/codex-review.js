@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// codex-review <base> [--done <outcomes>] [--opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
-// Review the pushed, clean HEAD with Sol or, with --opus-first, Opus 5.5. Only usage limits trigger a fallback. Prints {head, base, since, reviewer, risky, risk, counted, findings};
+// codex-review <base> [--done <outcomes>] [--approach | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
+// Review the pushed, clean HEAD with Sol or, with --opus-first, Opus 5.5. Only usage limits trigger a fallback. Prints
+// {head, base, since, evidence, reviewer, risky, risk, counted, findings}; --approach checks a clean local commit with Opus 5.5
+// (quota-only Astra fallback) and prints {head, base, reviewer, approach}. --since and --pr also include handoff and beforeReply;
 // reviewer names the one that ran, and counted leaves out only non-correctness P3s. --since reviews only what changed after that commit.
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
 // Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
@@ -160,7 +162,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   if (!r || !moveTree(tree, idle)) removeTree()
   if (!r) die(3, `no usable review${limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {
-    const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Resume:|<!-- converge-pr:review:)/gm, '> $&')
+    const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
   } else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
@@ -200,6 +202,8 @@ const out = read(at('out')).trim()
 if (o['--pr']) {
   const bodyLock = acquire(path.join(common, 'codex-review-body.lock'))
   const v = JSON.parse(out)
+  let handoff = [v]
+  process.once('exit', () => printReview(...handoff))
   const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
   // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
@@ -234,7 +238,7 @@ if (o['--pr']) {
     ...Array.from(history.matchAll(/^> - (.+)$/gm), m => m[1]),
     ...Array.from(remaining.matchAll(/^- (\S+ P[0-3] .+)$/gm), m => m[1])
   ]
-  process.once('exit', () => printReview(v, reviews, findings))
+  handoff = [v, reviews, findings]
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
   // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
   const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^.* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
@@ -253,7 +257,7 @@ if (o['--pr']) {
   const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
-  const why = v.risky ? v.risk : needsClosure ? 'correctness needs independent verification' : ''
+  const why = v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
   const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
   const approved = !blocks && !since && small
   const active = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`]
