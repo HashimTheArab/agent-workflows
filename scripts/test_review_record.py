@@ -55,14 +55,35 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn(f"Clean head names {self.clean[:12]}", reason)
 
+    def test_criss_cross_history_has_no_unique_reviewed_diff(self) -> None:
+        left, right = self.clean, self.on_main("b.txt", "main\n")
+        tree = self.git("merge-tree", "--write-tree", left, right)
+        head = self.git("commit-tree", tree, "-p", left, "-p", right, "-m", "left")
+        target = self.git("commit-tree", tree, "-p", right, "-p", left, "-m", "right")
+        for fork in (left, right):
+            body = f"Clean head: {head} from {fork}\n"
+            self.assertFalse(self.run_check(body, head, (target,))[0])
+
+    def test_plain_updates_with_multiple_current_merge_bases_fail(self) -> None:
+        branch = self.git("rev-parse", "HEAD")
+        main = self.on_main("b.txt", "main\n")
+        self.git("switch", "-qc", "release", branch)
+        self.git("merge", "-q", "--no-edit", main)
+        self.git("switch", "-q", "feat")
+        topic = self.commit("c.txt", "topic\n")
+        self.git("merge", "-q", "--no-edit", main)
+        body = f"Clean head: {topic} from {branch}\n"
+        self.assertFalse(self.run_check(body, bases=("main", "release"))[0])
+
     def test_plain_merge_of_main_passes(self) -> None:
+        body = f"Clean head: {self.clean} from {self.git('rev-parse', 'main')}\n"
         self.on_main("b.txt", "main\n")
         self.git("merge", "-q", "--no-edit", "main")
-        self.assertEqual(self.run_check(f"Clean head: {self.clean}\n")[0], True)
+        self.assertTrue(self.run_check(body)[0])
         # A second update from main stacks on the first.
         self.on_main("c.txt", "main\n")
         self.git("merge", "-q", "--no-edit", "main")
-        self.assertTrue(self.run_check(f"Clean head: {self.clean}\n")[0])
+        self.assertTrue(self.run_check(body)[0])
 
     def test_update_branch_merge_passes(self) -> None:
         upstream = self.on_main("b.txt", "main\n")

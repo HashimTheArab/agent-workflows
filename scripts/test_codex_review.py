@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+from review_record import check
+
 
 SCRIPT = Path(__file__).resolve().parent / "codex-review.js"
 WORKFLOW = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
@@ -82,14 +84,26 @@ class CodexReviewTest(unittest.TestCase):
         return head
 
     def answer(self, findings: list, risky: bool = False) -> None:
-        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "risky": risky, "risk": "none", "findings": findings}))
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "risky": risky, "risk": "none", "evidence": ["checked a.go"], "findings": findings}))
 
     def review(self, *args: str, base: str = "", cwd: Path | None = None) -> subprocess.CompletedProcess:
+        if "--pr" in args and "--done" not in args:
+            args = (*args, "--done", "show the requested value")
         return subprocess.run(["node", str(SCRIPT), base or self.base, *args], cwd=cwd or self.wt, env=self.env, capture_output=True, text=True)
 
     def calls(self) -> list[str]:
         f = self.fake / "calls"
         return f.read_text().splitlines() if f.exists() else []
+
+    def test_same_head_different_request_needs_new_evidence(self) -> None:
+        for request in ("original", "corrected", "corrected"):
+            r = self.review("--done", request, "--opus-first")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.claude_calls()), 2)
+        self.assertIn("corrected", self.claude_calls()[-1])
+        missing = self.review("--done", "corrected\nsecond outcome", "--pr", "1")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
 
     def test_prints_the_findings_and_counts_all_but_p3(self) -> None:
         self.answer([P2, P3], risky=True)
@@ -337,13 +351,44 @@ exec {real} "$@"
         self.assertIn("push first", r.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_retarget_during_edit_cannot_certify_a_different_diff(self) -> None:
+        original = self.git("rev-parse", "HEAD")
+        (self.wt / "a.go").write_text("next\n")
+        head = self.commit("next")
+        (self.fake / "prbase").write_text(original)
+        gh = self.tmp / "bin" / "gh"
+        gh.write_text(GH.replace('cp "$5" "$FAKE/body.md"', f'cp "$5" "$FAKE/body.md"; test -e "$FAKE/written" || cp "$5" "$FAKE/written"; echo {self.base} > "$FAKE/prbase"'))
+        result = self.review("--pr", "1", base=original)
+        self.assertIn("PR moved", result.stderr)
+        written = (self.fake / "written").read_text()
+        self.assertNotIn(f"Clean head: {head}\n", written)  # A head-only checker must fail closed.
+        self.assertTrue(check(written, head, [original], str(self.wt))[0])
+        self.assertFalse(check(written, head, [self.base], str(self.wt))[0])
+        self.assertEqual((self.fake / "body.md").read_text(), written)
+        gh.write_text(GH)
+        retry = self.review("--pr", "1", base=self.base)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue(check((self.fake / "body.md").read_text(), head, [self.base], str(self.wt))[0])
+
+    def test_full_review_can_replace_a_blocker_on_a_different_diff(self) -> None:
+        new_base = self.git("rev-parse", "HEAD")
+        (self.wt / "a.go").write_text("next\n")
+        head = self.commit("next")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        (self.fake / "prbase").write_text(new_base)
+        self.answer([])
+        result = self.review("--pr", "1", base=new_base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(check((self.fake / "body.md").read_text(), head, [new_base], str(self.wt))[0])
+
     def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
         self.answer([P2])
         head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet\n", body)
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet from ", body)
         # The fix's review replaces the section; a P3 alone leaves the head clean.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -352,7 +397,7 @@ exec {real} "$@"
         body = (self.fake / "body.md").read_text()
         self.assertEqual(body.count("<!-- converge-pr:review:start -->"), 1, body)
         self.assertNotIn("[P2]", body)
-        self.assertIn(f"Clean head: {head}\n", body)
+        self.assertIn(f"Clean head: {head} from ", body)
 
     def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:
         self.answer([P2])
@@ -365,7 +410,7 @@ exec {real} "$@"
         head = self.commit("fix")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("so these remain.\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + "\n", body)
+        self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + " from ", body)
         # No third review follows.
         (self.wt / "a.go").write_text("again\n")
         self.commit("again")
@@ -410,14 +455,22 @@ exec {real} "$@"
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
 
+    def test_target_advance_does_not_erase_a_late_blocker(self) -> None:
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.answer([{**P2, "severity": "P1"}])
+        tip = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}"), "-p", self.base, "-m", "advance")
+        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5" "$FAKE/body.md"', f'cp "$5" "$FAKE/body.md"; echo {tip} > "$FAKE/prbase"'))
+        self.assertIn("PR moved", self.review("--opus-first", "--pr", "1").stderr)
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+
     def test_concurrent_hosts_preserve_a_blocking_review(self) -> None:
         self.answer([{**P2, "severity": "P1"}])
-        self.assertEqual(self.review().returncode, 0)
+        self.assertEqual(self.review("--done", "show the requested value").returncode, 0)
         self.answer([])
-        self.assertEqual(self.review("--opus-first").returncode, 0)
+        self.assertEqual(self.review("--opus-first", "--done", "show the requested value").returncode, 0)
         (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5"', 'grep -q "Claude Opus" "$5" && sleep 1; cp "$5"')
                                             .replace("baseRefOid: $o}' ;;", "baseRefOid: $o}'; sleep 1 ;;"))
-        runs = [subprocess.Popen(["node", SCRIPT, self.base, "--pr", "1", *flags], cwd=self.wt, env=self.env,
+        runs = [subprocess.Popen(["node", SCRIPT, self.base, "--pr", "1", "--done", "show the requested value", *flags], cwd=self.wt, env=self.env,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for flags in ([], ["--opus-first"])]
         for run in runs:
             run.communicate(timeout=15)
@@ -450,7 +503,7 @@ exec {real} "$@"
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("grow")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet\n",
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet from ",
                       (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n")
         self.commit("trim")
@@ -462,7 +515,7 @@ exec {real} "$@"
         (self.wt / "b.go").write_text("b\n" * 60)
         self.commit("outside")
         self.assertEqual(self.review("--pr", "1", cwd=self.wt / "sub").returncode, 0)
-        self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_correctness_requires_closure_instead_of_a_fresh_small_review(self) -> None:
         self.answer([{**P3, "correctness": True, "title": "Reusing storage overwrites retained output"}, P3])
@@ -511,13 +564,13 @@ exec {real} "$@"
         self.commit("fix")
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_risky_or_large_change_gets_no_clean_head(self) -> None:
         self.answer([], risky=True)
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("Not small (1 non-test lines; none): it needs converge-pr.\nClean head: none yet\n", body)
+        self.assertIn("Not small (1 non-test lines; none): it needs converge-pr.\nClean head: none yet from ", body)
         self.assertNotIn("Rounds used", body)
         # Tests are not counted; 51 other lines are.
         (self.wt / "test_a.py").write_text("t\n" * 200)
@@ -525,11 +578,11 @@ exec {real} "$@"
         head = self.commit("small with tests")
         self.answer([])
         self.review("--pr", "1")
-        self.assertIn(f"Clean head: {head}\n", (self.fake / "body.md").read_text())
+        self.assertIn(f"Clean head: {head} from ", (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("large")
         self.review("--pr", "1")
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
         # A local base with an unpublished commit that is part of the PR would hide it from the review.

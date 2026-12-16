@@ -24,8 +24,9 @@ def git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.Complet
     return r
 
 
-def trace(repo: str, commit: str, clean: set[str], bases: list[str]) -> str | None:
+def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]) -> str | None:
     """Returns None when commit is a clean head with only plain merges of commits on every base on top, else why not."""
+    head = commit
     base = " and ".join(bases)
     while commit not in clean:
         parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()[1:]
@@ -41,6 +42,13 @@ def trace(repo: str, commit: str, clean: set[str], bases: list[str]) -> str | No
         if merged.stdout.split()[0] != git(repo, "rev-parse", f"{commit}^{{tree}}").stdout.strip():
             return f"merge {commit[:12]} changed code beyond a plain merge of {base} into {side[:12]}"
         commit = side
+    reviewed = clean[commit]
+    if reviewed:
+        def fork(revision: str) -> list[str]:
+            return git(repo, "merge-base", "--all", revision, bases[-1], ok=(0, 1)).stdout.split()
+
+        if fork(commit) != [reviewed] or (head != commit and len(fork(head)) != 1):
+            return "the PR target does not share the unique reviewed merge base"
     return None
 
 
@@ -48,7 +56,13 @@ def check(body: str, head: str, bases: list[str], repo: str = ".") -> tuple[bool
     values = re.findall(r"^Clean head:[ \t]*(.*?)[ \t]*$", body.replace("\r", ""), re.M)
     if f"owner-accepted {head}" in values:
         return True, f"the owner accepted {head[:12]}"
-    clean = {v for v in values if SHA.fullmatch(v)}
+    clean = {}
+    for value in values:
+        commit, _, fork = value.partition(" from ")
+        if SHA.fullmatch(value):
+            clean.setdefault(value, None)  # older writers recorded only the head
+        elif SHA.fullmatch(commit) and SHA.fullmatch(fork):
+            clean[commit] = fork
     if not clean:
         return False, "no reviewed head in a `Clean head:` line of the PR body; run converge-pr"
     reason = trace(repo, head, clean, bases)

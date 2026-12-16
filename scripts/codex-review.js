@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// codex-review <base> [--opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
+// codex-review <base> [--done <outcomes>] [--opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
 // Review the pushed, clean HEAD with Sol or, with --opus-first, Opus 5.5. Only usage limits trigger a fallback. Prints {head, base, since, reviewer, risky, risk, counted, findings};
 // reviewer names the one that ran, and counted leaves out only non-correctness P3s. --since reviews only what changed after that commit.
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
@@ -28,13 +28,15 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
-  if (['--since', '--pr', '--wait', '--now'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
+  if (['--since', '--pr', '--wait', '--now', '--done'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
   else if (a[i] === '--opus-first') o.opusFirst = true
   else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
 if (o._.length !== 1) die(2, 'usage: codex-review <base> [--opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 
+const done = (o['--done'] || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+if ((o['--pr'] || '--done' in o) && !done.length) die(2, 'supply the current request with --done before recording a review')
 const root = git('rev-parse', '--show-toplevel')
 const sha = (r) => git('rev-parse', '--verify', '--end-of-options', `${r}^{commit}`)
 // The worker (--now <head>) reviews the head its caller checked, even if the checkout has moved since.
@@ -42,14 +44,21 @@ const head = o['--now'] ? sha(o['--now']) : git('rev-parse', 'HEAD')
 if (!o['--now'] && git('status', '--porcelain')) die(2, 'commit first: the checkout has uncommitted changes')
 if (!o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
+const mergeBase = git('merge-base', '--all', base, head)
+if (!mergeBase || mergeBase.includes('\n')) die(2, 'review requires a unique merge base')
 const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
-const dir = path.join(common, o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
+const request = done.length ? require('node:crypto').createHash('sha256').update(JSON.stringify(done)).digest('hex') : ''
+const dir = path.join(common, o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
 const FINDING = { type: 'object', additionalProperties: false, required: ['correctness', 'severity', 'file', 'line', 'title', 'scenario'], properties: { correctness: { type: 'boolean' }, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: { type: 'number' }, title: str, scenario: str } }
 const REVIEW = { type: 'object', additionalProperties: false, required: ['head', 'risky', 'risk', 'findings'], properties: { head: str, risky: { type: 'boolean' }, risk: str, findings: { type: 'array', items: FINDING } } }
 
+if (done.length) {
+  REVIEW.required.push('evidence')
+  REVIEW.properties.evidence = { type: 'array', items: str }
+}
 if (o['--now']) {
   // A detached checkout of that head, so edits made while the review runs never reach it.
   const tree = at('tree')
@@ -81,6 +90,8 @@ if (o['--now']) {
   }
   const prompt = `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
 ${since ? `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.` : `Read git diff ${base}...HEAD and the code around it.`}
+${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
+Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as correctness findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.
 A finding needs a realistic trigger (who or what hits it) and a material effect, with evidence; trace it to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. No findings is a valid answer.
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
@@ -89,7 +100,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   fs.writeFileSync(at('prompt.md'), prompt)
   fs.writeFileSync(at('schema.json'), JSON.stringify(REVIEW))
   // An empty, prose or wrong-commit answer is no review.
-  const usable = (v) => v && v.head === head && Array.isArray(v.findings) && v.findings.every((f) => typeof f?.correctness === 'boolean') ? v : null
+  const usable = (v) => v && v.head === head && typeof v.risky === 'boolean' && (!done.length || (Array.isArray(v.evidence) && v.evidence.length === done.length && v.evidence.every(e => typeof e === 'string' && e.trim()))) && Array.isArray(v.findings) && v.findings.every((f) => typeof f?.correctness === 'boolean') ? v : null
   const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
   const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
   const codex = (model, name) => {
@@ -130,12 +141,12 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     r.risky = true
     r.risk = 'correctness needs independent verification'
   }
-  console.log(JSON.stringify({ head, base, since, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+  console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -152,7 +163,7 @@ if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another re
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   for (const f of ['exit', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
@@ -171,8 +182,8 @@ if (o['--pr']) {
   const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
   // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
-  const fork = (r) => spawnSync('git', ['merge-base', r, head], { encoding: 'utf8' }).stdout.trim()
-  if (!fork(pr.baseRefOid) || fork(pr.baseRefOid) !== fork(base)) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
+  if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e + 1).join('\n') : ''
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
@@ -181,20 +192,23 @@ if (o['--pr']) {
   if (!used && /^- (?:\[P[0-3]\] \[correctness\] |\S+ P[0-3] .+: \[correctness\] )/m.test(old)) die(2, 'an earlier correctness finding needs converge-pr on this PR')
   if (used && !prev) die(2, 'this PR already has a workflow review; the owner decides what runs next')
   const again = !o.last && used === 1 && prev === head
-  const cleanBefore = old.split('\n').includes(`Clean head: ${head}`)
-  const revoke = used >= 2 && prev === head && cleanBefore
+  const prior = old.match(/^Clean head: (none yet|[0-9a-f]{40})(?: from ([0-9a-f]{40}))?$/m)
+  const cleanBefore = prior?.[1] === head
+  const changedDiff = prev === head && !since && prior?.[2] && prior[2] !== mergeBase
+  const revoke = used >= 2 && prev === head && (cleanBefore || changedDiff)
   if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
   const small = n <= SMALL_LINES && !v.risky
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
   const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
-  if (revoke && !(blocks || !small)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
+  if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
-  const section = [START, '### Review', '', said, ...lines, ...size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
-  if (prev === head && old !== section && !cleanBefore) {
+  const approved = !blocks && !since && small
+  const section = [START, '### Review', '', said, ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`), ...lines, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`, END].join('\n')
+  if (prev === head && old !== section && !cleanBefore && !changedDiff) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
   if (old !== section) {
@@ -202,6 +216,9 @@ if (o['--pr']) {
     fs.writeFileSync(at('body.md'), next)
     run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
   }
+  // A second body write could erase a concurrent edit. The checker validates the recorded merge base.
+  const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
+  if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
   fs.closeSync(bodyLock)
 }
 console.log(out)

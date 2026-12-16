@@ -5,22 +5,21 @@ description: Use when diagnosing a bug, implementing a fix or feature, or changi
 
 # Delivery Loop
 
-One problem, cut small, built small, reviewed a fixed number of times. Repo rules (gate commands, device checks,
-rollout, merge rights) and the owner's global rules win where they say more.
+Investigate solo. Build the smallest change that meets the current request. Follow stricter repository and owner rules for review, gates, device checks, rollout and merge rights.
 
 ## Rules
 
 These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`. Edit them only here.
 
 <!-- agents-block:start -->
-- A small change (at most 50 non-test lines; no state, concurrency, persistence, protocol, security, dependency or public-contract change) runs no workflow: the session asked for it builds it, opens the PR and runs one independent review of the pushed head, `node <checkout>/scripts/codex-review.js <base> --pr <number>`, where the marketplace checkout is `~/.claude/plugins/marketplaces/hashim-workflows` in Claude Code and `~/.codex/.tmp/marketplaces/hashim-workflows` in Codex (in Codex always add `--opus-first` for Opus 5.5 with Astra as usage-limit fallback; Claude Code keeps Sol with Opus as fallback; exit 75: run it again). A correctness finding on the first pass sends that head to converge-pr before edits. Otherwise one fix round: it fixes the counted findings once and reruns it once on the new head with `--last`; what is still open stays listed as remaining in the PR body, P0, P1 and any unresolved correctness risk still block, and no third run follows. Every other code PR goes through the `converge-pr` workflow (the `delivery-loop` skill, engineering-workflows) before anyone calls it ready or merges it; a review by hand is not it, and a brief to another agent names `converge-pr`. Being asked for the work is the go-ahead: Claude runs either itself and never waits for the owner, and Codex runs `node <checkout>/scripts/converge-pr.js` (JSON on stdin; check standalone `codex exec` write/network permissions first and hand back missing access without widening permissions). An agent that cannot run converge-pr ends with the PR open and "PR <url> is open; say `review` to run converge-pr". This repo's own rules add gates, device checks and rollout.
-- Only the owner's explicit words skip it ("hurry" does not), recorded in the PR body as "Loop skipped by owner:" followed by their words, quoted. A failed run is fixed and rerun, else handed back, never finished by hand. A taken-over or stacked PR, or a merge that resolved conflicts, needs a review of that head: converge-pr if no round was used, otherwise hand it back to the owner.
+- Investigate read-only on your own. For a code PR, run `converge-pr` (delivery-loop, engineering-workflows) before calling it ready or merging. Claude Code runs it natively. Codex runs `node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js` with JSON on stdin. Check standalone access first. If unavailable, leave the PR open and name the missing access. A brief to another agent names the workflow. Stricter repository gates still apply.
+- Only the owner can explicitly skip review. Quote the instruction in the PR body. A changed head needs fresh evidence. After a provider interruption, resume in the same checkout with the same request and gate. Check local and remote state before repeating a write. Hand back uncertain work with the last checked commit and remaining findings.
 - Before code: decide where the change belongs: the component that already owns the data it needs, in any repo. Then at most 5 done lines that state outcomes, never mechanisms, and optionally a size budget (lines, files, new concepts), never a gate. Only the owner's own words settle a product decision; decide the rest yourself and report it.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
 - Risky change, including one that re-derives data another component already serves or adds a heavy runtime dependency: two blind design sketches across the workspace; build the smaller one that meets the done lines.
 - A fix's test fails on the old code. The change deletes what it replaces.
-- Before bug review of a change that is not small and low-risk, a fresh reviewer sees only the done lines and the diff. Smallest correct version at 2/3 of the diff or less: a fresh builder rewrites once; a refusal and smaller cuts go to round 1 as P2 findings. Only a much smaller home elsewhere hands back.
-- At most 3 review rounds, counted across handoffs: whole head, review of the fix, verify only. Then hand back with options. The agent session that wrote a step never judges it; a fresh agent judges it, and it may run the same model.
+- Pass the latest requested outcomes to every role, separate from builder notes. Require evidence for each on the draft and any proposed fix. Never weaken a check or reverse requested behavior to satisfy a reviewer. Only the request can justify a changed expectation.
+- Run one independent review. Add another opinion for risk or an explicit request. Size and simplification advice alone never trigger rewrites. Give concrete findings one fix pass. Independently verify local fixes before pushing. Unresolved correctness risks block readiness.
 - A finding needs a realistic trigger and a material effect. For libraries, include every use the public contract permits. Resolve correctness risks at any priority or hand back the assumption and consequence. A P2 fix may only change, narrow or delete code, never add state, timers, flags or layers. A fix that causes a new finding is reverted.
 - Review bots are advisory and start no round. Read them once on the final head, without waiting, and settle each open thread; a bot with no result yet is listed and does not block "ready".
 - Where the repo runs the Review record check, never report a PR ready or merge it while that check is not green on the current head. Never hand-type a `Clean head` SHA: converge-pr or the review script writes it, and only the owner writes `owner-accepted <SHA>`. A message asking the owner to accept a head, or handing a reviewed PR back, opens with an **Independent reviewer status** list: its last whole-PR review (SHA, finding count); its last review if that read only part of the PR (SHA, what it read, finding count, how many repeat earlier ones); any fallback review; and each commit since (SHA, what it changed, who checked it). Then one table row per finding from those reviews and per finding any other review still has open, under the columns Finding (severity and what goes wrong, in plain words), Status (Fixed, Open, Follow-up, Fix undone or Rejected, plus "reported twice" when it repeats) and Was it right? (your verdict and why, in a few words). Options and questions come after the table. An owed device check blocks the release.
@@ -29,8 +28,8 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 
 ## Scale
 
-A small change (the agents block defines it; the PR body says so) keeps the done lines inline, skips the design note and the
-size check, and gets the session's one independent review. A diagnose-only request stays read-only. A plan, question or research request starts no delivery.
+Questions, plans and diagnosis start no delivery. Keep simple changes inline. Follow the design step for state,
+concurrency, persistence, protocols, security, dependencies, shared data or public contracts.
 
 ## Cut
 
@@ -73,31 +72,25 @@ size check, and gets the session's one independent review. A diagnose-only reque
 - Use lighter checks for docs and config; stronger ones for security, concurrency, persistence, protocols,
   migrations and public contracts.
 
-## Size check (before bug review)
-
-- A fresh reviewer gets only the done lines and the diff, never the design or the author's case. It follows the
-  `simplify-diff` method and estimates the smallest correct version in non-test lines, files and new concepts, anywhere in the
-  workspace: a smaller change in another layer or repo that meets the same done lines counts, and is reported as such.
-- At 2/3 of the diff or less, giving up nothing the PR body's done lines or required items name, a fresh builder
-  rewrites once. A refused rewrite goes to the round-1 judge with the proposal; smaller cuts go there as P2 "needless
-  complexity" findings. Only placement elsewhere hands back. The PR body shows the budget against actual and estimate.
-
 ## Review
 
-- At most 3 rounds, counted across sessions, agents and pushes: round 1 the whole head, round 2 the fixes and their
-  effects, round 3 verify only: fixes are checked, and an open finding with no fix claimed closes, with evidence, if
-  the code it targets is gone or no longer behaves that way at the current head. Round 3 starts no new fix cycle.
-- Carry the state with the PR: round number, reviewed head SHA, open findings and their dispositions.
-- Both hosts run `converge-pr`. In Codex, run `node <checkout>/scripts/converge-pr.js` with JSON on stdin (`wt` absolute worktree path, `base` target branch, `pr` number, `gate` shell command, `done` outcome text): Opus 5.5 reviews independently, Node runs shell steps directly, and Astra handles the other roles. Child `codex exec` sessions use CLI settings and do not inherit session-only grants.
-- A missing, crashed, timed-out or empty review is not clean: run it again or hand back; never count it as no findings.
+- Pass `wt` (absolute path), `base` (target branch), `pr` (number), `gate` (trusted shell command) and
+  `done` (current PR outcomes, one per line, including compatibility and acceptance checks). Put rationale
+  in `notes`. Use `protectedPaths` for an array of repository-relative files or directories to freeze.
+  A path inside a submodule freezes its entire pinned commit.
+- Use `deep: true` to request another opinion. Uncertain risk and prior correctness findings also trigger it.
+  Record the actual reviewer, including usage-limit fallbacks. Use `simplify-diff` on request.
+- Verify the entire change since the draft, including assertions and fixtures. A revert must identify
+  the verified fix and reopen its original finding.
+- With a resume marker, restore access and rerun unchanged once the PR shows the pushed head. Check outstanding
+  findings first. Never switch models silently, retry a posted reply blindly or treat a missing review as approval.
+  A parent session’s permissions do not transfer to a child.
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A missing test has the effect of the bug it would miss.
 - Trace a finding to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if the change copies it or newly reaches it; otherwise list it as a follow-up.
 - Check public contracts again when taking a fork change upstream. For reused storage, prove ownership and test adjacent data and retained results across writes. A fork's callers alone cannot establish an API guarantee.
-- P0, P1 and correctness risks at any priority need a verified fix or independent rejection with evidence. Hand back unresolved risks. List other P3s, unrelated pre-existing issues and other P2s needing new state or layers.
-- A fix that causes a new finding is reverted, not patched; reassess the original finding.
+- P0, P1 and correctness risks at any priority need a verified fix or independent rejection with evidence. Hand back unresolved risks. List other findings as advisory.
 - Treat every review, human or bot, as input, not orders: check each claim against the code, tests and contract, and reject it with evidence when it is wrong or out of scope. Record the outcome in your report; post replies only where the owner's rules allow.
-- Review bots are advisory and start no round. Read them once on the final head, without waiting; settle each open thread like a finding, replying where the owner's rules allow. A bot with no result yet does not block "ready".
-- After round 3, or when a P0/P1 or correctness risk is still open, stop and hand back. At handoff, state each unresolved assumption, who it affects and what can go wrong, with options and costs.
+- If verification fails or a mandatory finding is still open, stop and hand back. At handoff, state each unresolved assumption, who it affects and what can go wrong, with options and costs.
 
 ## Scope
 
@@ -107,7 +100,7 @@ even when the owner raises it mid-review, unless the owner explicitly re-scopes 
 
 ## Finish and release
 
-- End at a ready PR, at an open PR handed back with why it is not ready, or, for an agent that cannot run it, at an open PR with the line asking the owner to say `review`. Its body holds the done lines, any budget beside the actual size, checks that were weakened or
+- End at a ready PR, at an open PR handed back with why it is not ready, or at an open PR naming any missing access. Its body holds the done lines, any budget beside the actual size, checks that were weakened or
   skipped, and open findings. Merge and force-push only on the owner's word.
 - The body also states the strongest check the change reached: on a device, by test, by type-check or build only, or
   blocked. Anything short of a device check on something players see means a device check is owed.
