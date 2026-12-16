@@ -562,7 +562,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`, phase)
       fixed.push({ ...f, test: d.test || 'none' })
       record(f, 'Fixed', `${closureReasons.get(f.id) || 'verified'}${d.test ? ` (test: ${d.test})` : ''}`)
     }
-    if (r === 'bots' && claimed) saved.botPublished = { head, rows: open.map((f) => { const row = rows.get(f.id); return row ? { ...row, thread: f.thread || '' } : null }).filter(Boolean) }
+    if (r === 'bots' && claimed) saved.botPublished = { head, rows: open.map((f) => { const row = rows.get(f.id); return row ? { ...row, hash: f.hash || '' } : null }).filter(Boolean) }
     carried = []
     reviewedHead = head
     history.push(`Verified ${head.slice(0, 12)}`)
@@ -616,7 +616,7 @@ scenario: $raw})`
   // Metadata prints with printf after the thread page and CISTATE is bounded so a 6000-character tail and zsh never break it.
   const botRead = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && f="$g/converge-bots.json" && t="$g/converge-bot-threads.json" && s='' && for i in 1 2 3; do
 { id="$(gh pr view ${q(PR)} --json id -q .id)" && gh api graphql --paginate -f query=${q(BOT_Q)} -f id="$id" > "$f.pages" && jq -s '. as $p | if any(.[]; .data.node.headRefOid != "${saved.published || gatedHead}" or (([.data.node.commits.nodes[]?.commit.oid] | index("${saved.published || gatedHead}")) == null)) then error("the PR does not yet show the reviewed head") else . end | .[0] | .data.node.reviewThreads.nodes = [$p[].data.node.reviewThreads.nodes[]]' "$f.pages" > "$f" && s="$(jq -c ${q(BOT_STATE)} "$f")"; } 2> "$f.err" && break; s=''; [ "$i" -lt 3 ] && sleep $((i * 2))
-done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" > "$t" && jq -c ${q(CI_RR_IDS)} "$f" > "$g/converge-rr-ids.json" && jq -c '.[:${PAGE}][] | {id, thread, severity, file, line, title: .title[:80]}' "$t" && printf 'THREADHASH=%s\\n' "$(jq -c 'map(del(.line))' "$t" | git hash-object --stdin)" && printf 'CISTATE=%s\\n' "$(jq -c ${q(CI_COMPACT)} "$f")" && printf 'REMOTE=%s\\n' "$(jq -r .data.node.headRefOid "$f")" && printf 'SILENT=%s\\n' "$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"][:6]' <<<"$s")" && printf 'THREADS=%s\\n' "$t" && printf 'COUNT=%s\\n' "$(jq length "$t")"`
+done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" > "$t" && node -e 'const fs=require("fs"),c=require("crypto"),t=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));for(const x of t)x.hash=c.createHash("sha256").update(JSON.stringify([x.thread,x.file,x.severity,x.title,x.scenario])).digest("hex").slice(0,12);fs.writeFileSync(process.argv[1],JSON.stringify(t))' "$t" && jq -c ${q(CI_RR_IDS)} "$f" > "$g/converge-rr-ids.json" && jq -c '.[:${PAGE}][] | {id, thread, hash, severity, file, line, title: .title[:80]}' "$t" && printf 'THREADHASH=%s\\n' "$(jq -c 'map(del(.line))' "$t" | git hash-object --stdin)" && printf 'CISTATE=%s\\n' "$(jq -c ${q(CI_COMPACT)} "$f")" && printf 'REMOTE=%s\\n' "$(jq -r .data.node.headRefOid "$f")" && printf 'SILENT=%s\\n' "$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"][:6]' <<<"$s")" && printf 'THREADS=%s\\n' "$t" && printf 'COUNT=%s\\n' "$(jq length "$t")"`
   const say = (d, sha) => `${{ fixed: `Fixed in ${sha}`, reverted: `Reverted in ${sha}`, 'follow-up': 'Follow-up, not in this PR' }[d.action] || 'Not changed'}: ${d.reason}`.replace(/\s+/g, ' ')
   let ci, sha, botHead, refreshCI = false
   if (saved.botPublished && !saved.botsDone) {
@@ -650,7 +650,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" 
     if (!ciLine) throw new Error('bot read omitted CI state')
     ci = JSON.parse(ciLine)
     const silent = JSON.parse(m[2])
-    const file = m[3].trim(), threads = await readAll('read bot threads', file, '.', w.output.split('\n').filter((l) => l.startsWith('{"id"')), Number(m[4]), '{id, thread, severity, file, line, title: .title[:80]}', 'Bots')
+    const file = m[3].trim(), threads = await readAll('read bot threads', file, '.', w.output.split('\n').filter((l) => l.startsWith('{"id"')), Number(m[4]), '{id, thread, hash, severity, file, line, title: .title[:80]}', 'Bots')
     if (threads.some((t, i) => t.id !== `B${i + 1}`)) throw new Error(`bot threads: read ${threads.map((t) => t.id).join(' ')} of ${m[4]}`)
     const threadHash = w.output.match(/^THREADHASH=([a-f0-9]{40})$/m)?.[1]
     if (!threadHash) throw new Error('bot read omitted thread hash')
@@ -661,10 +661,9 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" 
     // Bot labels alone cannot rule out a correctness problem.
     const serious = open.filter(mandatory)
     const threadsChanged = Boolean(saved.threads && saved.threads !== threadHash)
-    const settledBotKey = (f) => JSON.stringify([f.thread || '', f.file || '', f.severity || '', oneLine(f.title)])
-    const settledBots = new Set((saved.botPublished?.rows || []).filter((r) => r.thread).map(settledBotKey))
+    const settledBots = new Set((saved.botPublished?.rows || []).map((r) => r.hash).filter(Boolean))
     for (const f of open) {
-      if (saved.botPublished && settledBots.has(settledBotKey(f))) continue
+      if (saved.botPublished && f.hash && settledBots.has(f.hash)) continue
       if (saved.botPublished && rows.has(f.id)) record({ ...f, id: `${f.id} (current)` }, 'Open')
       else record(f, 'Open')
     }

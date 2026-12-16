@@ -937,12 +937,12 @@ exec {shutil.which("git")} "$@"
         self.assertNotIn("B1 (current)", ah)
         self.assertIn("| B2 P2 Wrong (a.go:12) | Rejected | Workflow evidence: rejected B2 |", ah)
         self.assertIn("| B3 P2 Extra (a.go:13) | Open | Still unresolved. |", ah)
-        # Replacing/editing a settled thread keeps the prior Fixed row and lists the changed thread separately.
-        changed = self.run_workflow([[thread(1, "**New thread**")]], base="base", replyBots=True,
+        # Replacing/editing a settled thread (even a body-only edit keeping the title) lists the changed thread separately.
+        changed = self.run_workflow([[thread(1, "**Fix**\n\nupdated body")]], base="base", replyBots=True,
                                     body=resume_body, deepReview=True)
         self.assertFalse(changed["result"]["ready"])
         self.assertIn("| B1 P2 Fix (a.go:11) | Fixed | Workflow evidence:", changed["result"]["handoff"])
-        self.assertIn("| B1 (current) P2 New thread (a.go:11) | Open | Still unresolved. |", changed["result"]["handoff"])
+        self.assertIn("| B1 (current) P2 Fix (a.go:11) | Open | Still unresolved. |", changed["result"]["handoff"])
         resumed = self.run_workflow(threads, base="base", replyBots=True, body=resume_body, deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertFalse(any("fixer" in c or "publish" in c for c in resumed["calls"]))
