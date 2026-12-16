@@ -1,6 +1,6 @@
 # Agent Workflows
 
-A capped delivery loop and five specialist skills for coding agents, packaged as one plugin (`engineering-workflows`) for Claude Code and Codex. It keeps changes small, runs an independent review against the requested outcomes, and publishes only locally verified commits.
+A capped delivery loop and six specialist skills for coding agents, packaged as one plugin (`engineering-workflows`) for Claude Code and Codex. It keeps changes small, runs an independent review against the requested outcomes, and publishes only locally verified commits.
 
 The plugin is content only: no hooks, MCP servers, daemons, or injected `AGENTS.md`/`CLAUDE.md`.
 
@@ -61,6 +61,7 @@ Skills stay short and avoid restating what the host already does well.
 | [`delivery-loop`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md) | Cut, build, independently review, and verify a code PR against requested outcomes. | [Solo vs loop (6 Click tasks)](evals/solo-vs-loop/README.md), [18 merged PRs](evals/delivery-loop/README.md) (earlier multi-round workflow) |
 | [`simplify-diff`](plugins/engineering-workflows/skills/simplify-diff/SKILL.md) | Find the smallest correct version of an overgrown diff on request. | [12 paired Claude Code edits](evals/simplify-diff/README.md) |
 | [`best-practice-research`](plugins/engineering-workflows/skills/best-practice-research/SKILL.md) | Answer version-sensitive questions from primary sources, or run a multi-model panel on industry practice and settle on one recommendation. | — |
+| [`review-against-standards`](plugins/engineering-workflows/skills/review-against-standards/SKILL.md) | Judge a concrete design, flow, copy, campaign, product rule or architecture proposal against agreed standards with blind cross-family judges. | — |
 | [`design-product-identity`](plugins/engineering-workflows/skills/design-product-identity/SKILL.md) | Design and ship a product logo or app-icon family as deterministic vector geometry. | — |
 | [`service-dashboard-design`](plugins/engineering-workflows/skills/service-dashboard-design/SKILL.md) | Lay out and check an operational dashboard for a live service, with sourced query and threshold rules. | — |
 | [`macos-resource-triage`](plugins/engineering-workflows/skills/macos-resource-triage/SKILL.md) | Diagnose what is making a Mac hot, slow, or memory-constrained before stopping anything. | — |
