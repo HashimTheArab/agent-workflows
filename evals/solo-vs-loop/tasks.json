@@ -1,0 +1,67 @@
+[
+  {
+    "case": "defaults",
+    "first": "solo",
+    "base": "8a2b48901a08b3d2ec3a9bbd151948a9765368c6",
+    "reference": "c8da1fcc2cb4523c1fb5bef7f0ca82394dde1efd",
+    "suites": [
+      "tests/test_defaults.py"
+    ],
+    "request": "For multi-value options, including tuple types, accept a string in default_map as you would an environment variable. Preserve structured values, conversions and command-line precedence."
+  },
+  {
+    "case": "arguments",
+    "first": "loop",
+    "base": "1a994adbb114d402275a614942e2f838a654e648",
+    "reference": "c48021040a50c659b74e24ac2b11c9c9c6620a21",
+    "suites": [
+      "tests/test_arguments.py",
+      "tests/test_info_dict.py"
+    ],
+    "request": "Support help on positional arguments. Show documented or deprecated arguments before Options under \"Positional arguments:\", use usage metavars, format deprecation like options, and expose cleaned help (or None) through to_info_dict. Keep ordinary help unchanged when there are no rows."
+  },
+  {
+    "case": "names",
+    "first": "solo",
+    "base": "8c1a0a7abbc1c36f70d1f65f3604acc46c5ce6ab",
+    "reference": "b67832c2167e5b0ff6764a8c04a0a9087e697b5a",
+    "suites": [
+      "tests/test_basic.py",
+      "tests/test_options.py",
+      "tests/test_info_dict.py"
+    ],
+    "request": "Stop automatic help from shadowing user parameters named help or a custom help name. Reserve _click_default_help as the automatic option name, including in introspection. Preserve explicit help flags. Warn with UserWarning for collisions ('reserved for the automatic help option' for that name, \"'name' is used by an argument\" for duplicate destinations involving arguments). Keep options sharing a destination quiet."
+  },
+  {
+    "case": "echo",
+    "first": "loop",
+    "base": "2247b35ea1c47c727d7a06e51fa280e12a863ff6",
+    "reference": "ac0e297ec2d7d78455a7d18ce306996e668c4a85",
+    "suites": [
+      "tests/test_testing.py"
+    ],
+    "request": "When CliRunner echoes stdin, render input bytes 0x04 and 0x1a as ^D and ^Z followed by a newline. Omit those bytes from what the command reads, even inside a chunk. Preserve surrounding input, text and binary iteration and normal echo behavior."
+  },
+  {
+    "case": "context",
+    "first": "solo",
+    "base": "dd149eb3129d887a22202c3fafa5ceb0e0d7018d",
+    "reference": "fdb65f4809719580436acb067410cec64433e5de",
+    "suites": [
+      "tests/test_testing.py",
+      "tests/test_termui.py"
+    ],
+    "request": "Add context_settings to CliRunner.invoke for per-call context overrides, including color independent of runner color. Respect command defaults, avoid mutation, and raise the usual duplicate-keyword TypeError when a setting is also passed via extra."
+  },
+  {
+    "case": "suggest",
+    "first": "loop",
+    "base": "19fd4d6e18bc9fce451f92f422696b11169faa57",
+    "reference": "831c8f0948af519e45b90801d7430ff25451f972",
+    "suites": [
+      "tests/test_commands.py",
+      "tests/test_options.py"
+    ],
+    "request": "Expose NoSuchCommand and give close-match suggestions for misspelled commands like unknown options. Use the same wording for both. Examples are \"No such command 'foo'.\", \"No such option '--foo'.\", \"Did you mean 'push'?\" and \"(Did you mean one of: 'declare', 'refine'?)\". Keep candidates sorted and existing behavior otherwise."
+  }
+]
