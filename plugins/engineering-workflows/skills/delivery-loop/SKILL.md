@@ -77,6 +77,7 @@ concurrency, persistence, protocols, security, dependencies, shared data or publ
 - Pass `wt` (absolute path), `base` (target branch), `pr` (number), `gate` (trusted shell command) and
   `done` (current PR outcomes, one per line, including compatibility and acceptance checks). Put rationale
   in `notes`. Use `protectedPaths` for an array of repository-relative files or directories to freeze.
+  A path inside a submodule freezes its entire pinned commit.
 - Use `deep: true` to request another opinion. Uncertain risk and prior correctness findings also trigger it.
   Record the actual reviewer, including usage-limit fallbacks. Use `simplify-diff` on request.
 - Verify the entire change since the draft, including assertions and fixtures. A revert must identify

@@ -80,6 +80,7 @@ async function agent(prompt, { label, agentType, schema }) {
   }
   if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
   if (fx) {
+    if (fx.gitlink) git(`update-index --cacheinfo 160000,${fx.gitlink},sub`)
     if (fx.commit) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow || 1} >> a.go && git add a.go && git -c user.name=t -c user.email=t@t commit -qm grow`)
     return { outcome: fx.outcome || 'done', reason: fx.reason || '', head: git('rev-parse HEAD'), dispositions: fx.dispositions || [] }
   }
@@ -861,7 +862,7 @@ exec {shutil.which("git")} "$@"
         self.git("remote", "set-url", "origin", str(dest))
         self.git("tag", "-a", "release", "-m", "local only")
         self.git("config", "push.followTags", "true")
-        out = self.run_workflow([[thread(1, "**Fix**")]], base="base",
+        out = self.run_workflow([[thread(1, "**Fix**")]], base="base", protectedPaths=["tests2/"],
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertIn("publish bots", out["calls"])
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/work").split()[0], self.head())
@@ -930,6 +931,20 @@ exec {shutil.which("git")} "$@"
         self.assertIn("frozen acceptance", out["result"]["handBack"])
         self.assertNotIn("publish 1", out["calls"])
         self.assertEqual(self.head("work"), draft)
+
+    def test_frozen_file_in_submodule_blocks_a_gitlink_update(self) -> None:
+        self.size_repo()
+        old, new = self.head("base"), self.head()
+        (self.wt / "sub").mkdir()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{old},sub")
+        self.git("commit", "-qm", "pin submodule")
+        draft = self.head()
+        out = self.run_workflow([[]], base="base", protectedPaths=["sub/a.go"],
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                                fixers={"fixer r1": {"commit": True, "gitlink": new, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        self.assertEqual(self.head("HEAD:sub"), new)
+        self.assertEqual(self.head("work"), draft)
+        self.assertIn("frozen acceptance", out["result"]["handBack"])
 
     def test_green_gate_cannot_publish_a_weakened_contract(self) -> None:
         draft = self.head()

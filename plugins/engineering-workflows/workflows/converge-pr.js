@@ -17,7 +17,7 @@ if (!WT || !BASE_ARG || !PR || !GATE || !DONE) throw new Error('args.wt, base, p
 // Only the owner's quoted words settle a decision; builder notes stay open to challenge.
 const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them like any other claim, and treat one as the owner's decision only where it quotes the owner): ${A.notes}` : ''
 const protectedPaths = A.protectedPaths || []
-if (!Array.isArray(protectedPaths) || protectedPaths.some(p => typeof p !== 'string' || !p.trim())) throw new Error('invalid protectedPaths')
+if (!Array.isArray(protectedPaths) || protectedPaths.some(p => typeof p !== 'string' || !p.trim() || p.startsWith('/') || p.split('/').includes('..'))) throw new Error('invalid protectedPaths')
 const outcomes = DONE.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
 if (!outcomes.length) throw new Error('missing outcomes')
 const contract = `Current requested outcomes in order: ${JSON.stringify(outcomes)}
@@ -422,8 +422,15 @@ Return the exact checked head and one result per claim. For a revert confirm the
     const published = saved.published && (r === 1 || saved.published === head)
     if (claimed && !published) {
       if (protectedPaths.length) {
-        const paths = protectedPaths.map(p => q(`:(literal)${p}`)).join(' ')
-        const frozen = await sh('check acceptance files', `cd ${WTQ} && git diff --quiet ${cx.head} ${head} -- ${paths}`, phase)
+        // Git reports a changed submodule at its root, even when the frozen file is inside it.
+        const check = `const { resolve } = require('path')
+const paths = JSON.parse(process.argv[1]).map(p => resolve(p))
+const changed = require('fs').readFileSync(0, 'utf8').split('\\0').filter(Boolean)
+for (const file of changed) {
+  const name = resolve(file)
+  if (paths.some(p => p === name || name.startsWith(p + '/') || p.startsWith(name + '/'))) process.exit(1)
+}`
+        const frozen = await sh('check acceptance files', `set -o pipefail; cd ${WTQ} && git --no-replace-objects diff --ignore-submodules=none --no-renames --name-only -z ${cx.head} ${head} | node -e ${q(check)} ${q(JSON.stringify(protectedPaths))}`, phase)
         if (frozen.exitCode !== 0) return { handBack: 'could not confirm frozen acceptance files are unchanged' }
       }
       const out = await gated(`gate ${r}`, `git merge-base --is-ancestor ${before} ${head} && test "$h" = ${head}`, phase)
