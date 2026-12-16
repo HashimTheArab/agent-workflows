@@ -56,13 +56,14 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertIn(f"Clean head names {self.clean[:12]}", reason)
 
     def test_plain_merge_of_main_passes(self) -> None:
+        body = f"Clean head: {self.clean}\nReviewed base: {self.git('rev-parse', 'main')}\n"
         self.on_main("b.txt", "main\n")
         self.git("merge", "-q", "--no-edit", "main")
-        self.assertEqual(self.run_check(f"Clean head: {self.clean}\n")[0], True)
+        self.assertTrue(self.run_check(body)[0])
         # A second update from main stacks on the first.
         self.on_main("c.txt", "main\n")
         self.git("merge", "-q", "--no-edit", "main")
-        self.assertTrue(self.run_check(f"Clean head: {self.clean}\n")[0])
+        self.assertTrue(self.run_check(body)[0])
 
     def test_update_branch_merge_passes(self) -> None:
         upstream = self.on_main("b.txt", "main\n")

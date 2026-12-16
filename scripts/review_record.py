@@ -24,7 +24,7 @@ def git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.Complet
     return r
 
 
-def trace(repo: str, commit: str, clean: set[str], bases: list[str]) -> str | None:
+def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]) -> str | None:
     """Returns None when commit is a clean head with only plain merges of commits on every base on top, else why not."""
     base = " and ".join(bases)
     while commit not in clean:
@@ -41,14 +41,33 @@ def trace(repo: str, commit: str, clean: set[str], bases: list[str]) -> str | No
         if merged.stdout.split()[0] != git(repo, "rev-parse", f"{commit}^{{tree}}").stdout.strip():
             return f"merge {commit[:12]} changed code beyond a plain merge of {base} into {side[:12]}"
         commit = side
+    reviewed = clean[commit]
+    if reviewed:
+        # Ordinary target advances leave the reviewed diff unchanged. Retargeting can expose extra commits.
+        def fork(base: str) -> list[str]:
+            return sorted(git(repo, "merge-base", "--all", commit, base, ok=(0, 1)).stdout.split())
+
+        previous = fork(reviewed)
+        if not previous or previous != fork(bases[-1]):
+            return "the PR target changed the reviewed diff"
     return None
 
 
 def check(body: str, head: str, bases: list[str], repo: str = ".") -> tuple[bool, str]:
-    values = re.findall(r"^Clean head:[ \t]*(.*?)[ \t]*$", body.replace("\r", ""), re.M)
-    if f"owner-accepted {head}" in values:
+    lines = body.replace("\r", "").split("\n")
+    if any(line.startswith("Clean head:") and line.removeprefix("Clean head:").strip() == f"owner-accepted {head}" for line in lines):
         return True, f"the owner accepted {head[:12]}"
-    clean = {v for v in values if SHA.fullmatch(v)}
+    clean = {}
+    for line, following in zip(lines, lines[1:] + [""]):
+        if match := re.fullmatch(r"Clean head:[ \t]*([0-9a-f]{40})[ \t]*", line):
+            commit = match[1]
+            if following.startswith("Reviewed base:"):
+                base = following.removeprefix("Reviewed base:").strip()
+                if not SHA.fullmatch(base):
+                    return False, "invalid reviewed base"
+                clean[commit] = base
+            else:
+                clean.setdefault(commit, None)  # older writers recorded only the head
     if not clean:
         return False, "no reviewed head in a `Clean head:` line of the PR body; run converge-pr"
     reason = trace(repo, head, clean, bases)

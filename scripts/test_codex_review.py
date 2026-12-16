@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+from review_record import check
+
 
 SCRIPT = Path(__file__).resolve().parent / "codex-review.js"
 WORKFLOW = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
@@ -348,6 +350,20 @@ exec {real} "$@"
         self.assertEqual(r.returncode, 2)
         self.assertIn("push first", r.stderr)
         self.assertEqual(self.calls(), [])
+
+    def test_retarget_during_edit_cannot_certify_a_different_diff(self) -> None:
+        original = self.git("rev-parse", "HEAD")
+        (self.wt / "a.go").write_text("next\n")
+        head = self.commit("next")
+        (self.fake / "prbase").write_text(original)
+        gh = self.tmp / "bin" / "gh"
+        gh.write_text(GH.replace('cp "$5" "$FAKE/body.md"', f'cp "$5" "$FAKE/body.md"; test -e "$FAKE/written" || cp "$5" "$FAKE/written"; echo {self.base} > "$FAKE/prbase"'))
+        result = self.review("--pr", "1", base=original)
+        self.assertIn("PR moved", result.stderr)
+        written = (self.fake / "written").read_text()
+        self.assertTrue(check(written, head, [original], str(self.wt))[0])
+        self.assertFalse(check(written, head, [self.base], str(self.wt))[0])
+        self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
 
     def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
         self.answer([P2])

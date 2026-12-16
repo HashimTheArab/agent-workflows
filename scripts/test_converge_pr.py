@@ -59,7 +59,7 @@ async function agent(prompt, { label, agentType, schema }) {
     if (c) {
       const findings = ((S.codex || {})[c[1]] || []).map((f) => ({ correctness: false, ...f })), risk = S.risk || { risky: true, reason: 'changes state' }
       fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
-        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, evidence: ['ok'], counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
+        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, evidence: S.args.done.split('\n').map(() => 'x'.repeat(160)), counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
     }
     if (label.startsWith('publish ') && head === git('rev-parse work')) fs.writeFileSync(path.join(S.fake, 'real'), '')
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
@@ -104,10 +104,11 @@ case "$1 $2" in
     case "$*" in
     *url*) cat "$FAKE/url" 2>/dev/null || echo https://github.com/o/r/pull/1 ;;
     *headRefName*) echo work ;;
+    *isCrossRepository*) if [ -f "$FAKE/fork" ]; then echo true; else echo false; fi ;;
     *headRepository*) echo REPO_ID ;;
     *headRefOid*) if [ -f "$FAKE/real" ] && [ ! -f "$FAKE/lag" ]; then h=$(git -C "$WT" rev-parse work); else h=$(cat "$FAKE/head"); fi
                   case "$*" in
-                    *baseRefOid*) echo "$h $target $(git -C "$WT" rev-parse "$target")" ;;
+                    *baseRefOid*) echo "$h $target $(git -C "$(cat "$FAKE/fork" 2>/dev/null || echo "$WT")" rev-parse "$target")" ;;
                     *baseRefName*) echo "$h $target" ;;
                     *) echo "$h" ;; esac ;;
     *baseRefName*) echo "$target" ;;
@@ -336,7 +337,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         body = (self.fake / "body.md").read_text()
         self.assertIn("gpt-6.3-astra 2", body)
-        self.assertIn(f"Clean head: {final_head}", body)
+        self.assertIn(f"Clean head: {final_head}\nReviewed base: {self.head('main')}", body)
         self.assertIn("Claude Opus 5.5 (high) 0", body)
 
         (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
@@ -595,10 +596,10 @@ signal.pause()
         self.size_repo()
         draft = self.head()
         out = self.run_workflow([[]], base="base", nulls=["closure r1"],
-                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "private-trigger"}]},
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "private-trigger'🚀" * 10000}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
         body = (self.fake / "body.md").read_text()
-        self.assertIn("Resume: ", body, out)
+        self.assertIn("Resume: ", body)
         self.assertNotIn("private-trigger", body)
         self.assertIn("Clean head: none yet", body)
         self.assertEqual(self.head("work"), draft)
@@ -803,6 +804,37 @@ signal.pause()
         self.assertIn("publish bots", out["calls"])
         self.assertFalse(out["result"]["ready"])
         self.assertEqual(self.head("work"), draft)
+
+    def test_same_branch_name_on_a_fork_is_a_separate_destination(self) -> None:
+        self.size_repo()
+        parent = self.tmp / "parent"
+        self.git("clone", "--bare", str(self.wt), str(parent))
+        subprocess.run(["git", "-C", parent, "branch", "work", "base"], check=True)
+        self.git("config", f"url.{parent}.insteadOf", "https://github.com/up/r")
+        (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
+        (self.fake / "fork").write_text(str(parent))
+        out = self.run_workflow([[thread(1, "**Fix**")]], base="work",
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(self.head("work"), self.head())
+        self.assertEqual(self.git("ls-remote", str(parent), "refs/heads/work").split()[0], self.head("base"))
+
+    def test_deleted_branch_is_not_recreated_during_publication(self) -> None:
+        self.size_repo()
+        wrap = self.bin / "git"
+        wrap.write_text(f"""#!/bin/sh
+if [ "$1" = push ]; then
+  {shutil.which("git")} update-ref -d refs/heads/work || exit 1
+  touch "$FAKE/deleted"
+fi
+exec {shutil.which("git")} "$@"
+""")
+        wrap.chmod(0o755)
+        out = self.run_workflow([[thread(1, "**Fix**")]], base="base",
+                                fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+        self.assertTrue((self.fake / "deleted").exists())
+        self.assertEqual(self.git("branch", "--list", "work"), "")
+        self.assertFalse(out["result"]["ready"])
 
     def test_publication_does_not_follow_annotated_tags(self) -> None:
         self.size_repo()
@@ -1292,9 +1324,9 @@ exec {shutil.which("git")} "$@"
         self.assertLessEqual(int(wait[1]) + 420, 540)
 
     def test_many_long_codex_findings_survive_the_shell_step(self) -> None:
-        findings = [{"correctness": True, "severity": "P2", "file": "pkg/" + "deep/" * 30 + f"file{i}.go", "line": i, "title": f"finding {i} " + "x" * 300, "scenario": "s"}
+        findings = [{"correctness": True, "severity": "P2", "file": "pkg/" + "deep/" * 68 + f"file{i}.go", "line": i, "title": f"finding {i} " + "x" * 300, "scenario": "s"}
                     for i in range(1, 26)]
-        out = self.run_workflow([[]], codex={"1": findings},
+        out = self.run_workflow([[]], done="a\nb\nc\nd\ne", codex={"1": findings},
                                 fixers={"fixer r1": {"dispositions": [disp(f"C1.{i}", "rejected") for i in range(1, 26)]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         for i in range(1, 26):

@@ -80,7 +80,7 @@ Return its exit code and the last 6000 characters of its output.`, { label, mode
 }
 // A shell step's output is cut to its last 6000 characters, so a step prints the first PAGE entries of a list and the rest
 // are read PAGE at a time.
-const PAGE = 10
+const PAGE = 5
 async function readAll(label, file, list, firstLines, n, fields, phase) {
   const xs = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
   for (let i = PAGE; i < n; i += PAGE) {
@@ -148,7 +148,7 @@ const section = (r) => `${START}
 
 ${history.map((l) => `${oneLine(l)}.`).join('\n')}
 Rounds used: ${r.roundsUsed} of 1. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack.split('\n')[0])}`}
-${r.resume ? `Resume: ${r.resume}\n` : ''}Clean head: ${r.ready ? r.reviewedHead : 'none yet'}
+${r.resume ? `Resume: ${r.resume}\n` : ''}Clean head: ${r.ready ? `${r.reviewedHead}\nReviewed base: ${BASE}` : 'none yet'}
 
 **Fixed:**
 ${bullets(r.fixed)}
@@ -231,7 +231,15 @@ const remote = `gh pr view ${q(PR)} --json headRefOid,baseRefName,baseRefOid -q 
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save() {
   const data = JSON.stringify({ identity, saved, first, risks, roundsUsed, interrupted })
-  const r = await sh('save progress', `${checkpoint} && umask 077 && printf %s ${q(data)} > "$f.tmp" && mv "$f.tmp" "$f" && git hash-object "$f"`, 'Review')
+  // Bound each shell argument even after quoting. Keep partial writes outside the live checkpoint.
+  const tmp = await sh('start checkpoint', `${checkpoint} && mktemp "$f.XXXXXXXX"`, 'Review')
+  if (tmp.exitCode || !tmp.output.trim()) return
+  const file = q(tmp.output.trim())
+  for (const part of data.match(/.{1,16000}/gsu)) {
+    const write = await sh('write checkpoint', `printf %s ${q(part)} >> ${file}`, 'Review')
+    if (write.exitCode !== 0) return
+  }
+  const r = await sh('save progress', `${checkpoint} && digest="$(git hash-object ${file})" && mv ${file} "$f" && echo "$digest"`, 'Review')
   if (r.exitCode === 0 && /^[a-f0-9]{40}$/.test(r.output.trim())) return r.output.trim()
 }
 if (resume) {
@@ -262,7 +270,7 @@ try {
   // a head no Codex step reviews next. It needs a clean checkout, so it tests the commit it names.
   const gated = async (label, tail, phase = 'Review') => {
     const r = await sh(label, `set -o pipefail; t0="$(date +%s)" && cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && h="$(git rev-parse HEAD)" && { ${clean} || { echo 'uncommitted changes'; exit 1; }; } && ok="$g/converge-gate-$h-$(printf %s ${q(identity)} | git hash-object --stdin).ok" && { [ -f "$ok" ] || { ( ${GATE}
-) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; } && ${clean} && test "$(git rev-parse HEAD)" = "$h" && echo "GATED=$h" && ${tail}`, phase)
+) > "$g/converge-gate.log" 2>&1 && touch "$ok"; } || { echo "GATE FAILED: $g/converge-gate.log"; tail -c 3000 "$g/converge-gate.log"; exit 1; }; } && ${clean} && test "$(git rev-parse HEAD)" = "$h" && { ${tail}; } && echo "GATED=$h"`, phase)
     if (r.exitCode !== 0) throw new Error(`${label} failed (exit ${r.exitCode})${/GATE FAILED/.test(r.output) ? ': gate failed' : ''}\n${r.output.slice(-1500)}`)
     return r.output
   }
@@ -430,14 +438,15 @@ Return the exact checked head and one result per claim. For a revert confirm the
     carried = [...left, ...open.filter(f => by.get(f.id).action === 'fixed' && !left.some(l => l.id === f.id))]
     if (left.length) return { handBack: 'findings still open after verification' }
     if (claimed && !published) {
-      // Git confirms the push. The PR can lag behind it, so check GitHub before reading or replying to bots.
+      // The lease pins the remote tip. The ancestry check permits only fast-forwards from that exact tip.
       const push = await sh(`publish ${r}`, `set -o pipefail; ${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${head} &&
-branch="$(gh pr view ${q(PR)} --json headRefName -q .headRefName)" && test -n "$branch" && test "$branch" != ${q(target)} && git check-ref-format "refs/heads/$branch" &&
+branch="$(gh pr view ${q(PR)} --json headRefName -q .headRefName)" && test -n "$branch" && { test "$branch" != ${q(target)} || test "$(gh pr view ${q(PR)} --json isCrossRepository -q .isCrossRepository)" = true; } && git check-ref-format "refs/heads/$branch" &&
 dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 &&
 repo="$(gh pr view ${q(PR)} --json headRepository -q .headRepository.id)" && test -n "$repo" &&
 gh repo view "$dest" --json id,defaultBranchRef | jq -e --arg repo "$repo" --arg branch "$branch" '.id == $repo and (.defaultBranchRef.name | length > 0 and . != $branch)' >/dev/null &&
 test "$(${remote})" = ${q(before + ' ' + target + ' ' + BASE)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
-git push --no-follow-tags "$dest" "${head}:refs/heads/$branch" && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${head} &&
+git --no-replace-objects merge-base --is-ancestor ${before} ${head} &&
+git push --no-follow-tags "--force-with-lease=refs/heads/$branch:${before}" "$dest" "${head}:refs/heads/$branch" && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${head} &&
 echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`, phase)
       if (push.exitCode !== 0 || !/^PUBLISHED$/m.test(push.output)) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
       saved.published = head

@@ -202,17 +202,24 @@ if (o['--pr']) {
   const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
-  const section = [START, '### Review', '', said, ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`), ...lines, ...size, `Clean head: ${blocks || since || !small ? 'none yet' : head}`, END].join('\n')
+  const approved = !blocks && !since && small
+  const section = [START, '### Review', '', said, ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`), ...lines, ...size, `Clean head: ${approved ? `${head}\nReviewed base: ${pr.baseRefOid}` : 'none yet'}`, END].join('\n')
   if (prev === head && old !== section && !cleanBefore) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
-  if (old !== section) {
-    const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
-    fs.writeFileSync(at('body.md'), next)
+  const next = s >= 0 && e > s ? [...body.slice(0, s), section, ...body.slice(e + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
+  const write = text => {
+    fs.writeFileSync(at('body.md'), text)
     run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
   }
-  const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
-  if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
+  if (old !== section) write(next)
+  const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
+  if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) {
+    if (approved && current.body?.replace(/\r/g, '') === next) {
+      write(next.replace(section, section.replace(`Clean head: ${head}`, 'Clean head: none yet')))
+    }
+    die(2, 'PR moved while recording the review')
+  }
   fs.closeSync(bodyLock)
 }
 console.log(out)
