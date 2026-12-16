@@ -6,7 +6,7 @@ Codex. The plugin is content only: no hooks, MCP servers, daemons or injected `A
 ## Skills
 
 - `delivery-loop` keeps investigations solo and gives a code PR one independent review against the current request.
-  Risk or an explicit request adds a second opinion. The comparisons below evaluated the earlier multi-round workflow.
+  Explicit `deep: true` or unresolved prior correctness risks add a second opinion. The comparisons below evaluated the earlier multi-round workflow.
   [Compare the loop with a solo agent on six Click changes](evals/solo-vs-loop/README.md)
   or [see what changed during review on 18 merged PRs](evals/delivery-loop/README.md).
 - `simplify-diff`: find the smallest correct version of an overgrown diff on request.
@@ -28,8 +28,8 @@ Install Git, Node, Perl, jq, gh and both model CLIs. Use a local PR branch with 
 | --- | --- | --- |
 | Extra review, fixes, closure and arbitration | Opus, high | GPT-6.3 Astra, high |
 | Shell steps | Sonnet, low | Direct bash (Node) |
-| Independent review | GPT-6.2 Sol, high | Opus 5.5, high |
-| Independent review on a usage limit | Opus 5.5, high | GPT-6.3 Astra, high |
+| Independent review | GPT-6.2 Sol, high | GPT-6.2 Sol, high |
+| Independent review on a usage limit | Opus 5.5, high | Opus 5.5, high |
 
 In Codex, pass the workflow arguments as JSON on stdin. For example, from a clean, pushed PR worktree
 with a trusted gate command, replace the sample values with those for the change.
@@ -39,8 +39,7 @@ jq -n --arg wt "$PWD" '{wt: $wt, base: "main", pr: 123, gate: "warmrack run -- n
   node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
 ```
 
-Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps, and uses the signed-in `claude` CLI for independent reviews. The independent and extra reviews
-run read-only. Check that standalone `codex exec` sessions can write to the worktree
+Codex runs shell steps directly in Node, starts fresh `codex exec` sessions for AI steps with explicit sandbox modes (`read-only` for review/arbitration, `workspace-write` for fixes/closure) and one retry on untouched rate limits, and uses `codex-review.js` (GPT-6.2 Sol primary, Claude Opus fallback on limit) for independent reviews. Check that standalone `codex exec` sessions can write to the worktree
 and Git directory. Node needs access to the gate, Git push, the network and `gh`. A permission granted only to the parent session does
 not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
 stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
@@ -53,7 +52,7 @@ with the same arguments and checkout once GitHub shows the pushed head. Changed 
 unexpected head changes require reconciliation. Without a matching checkpoint, spent rounds stay spent.
 
 [The detached reviewer](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
-Codex uses `--opus-first`. Exit 75 means the worker is still active. Repeat the same command to collect it.
+Both hosts run GPT-6.2 Sol primary (`--opus-first` remains available for explicit Opus-first CLI runs). Exit 75 means the worker is still active. Repeat the same command to collect it.
 The cache includes the outcomes. Use the workflow for delivery, including small PRs.
 
 Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`.

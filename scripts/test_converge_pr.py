@@ -241,7 +241,7 @@ class ConvergeBotsTest(unittest.TestCase):
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
             "args": {"wt": str(self.wt), "base": "main", "pr": "1", "gate": "true", "done": "x",
-                     "deep": args.pop("deepReview", False), **args},
+                     "deep": args.pop("deepReview", bool(deep)), **args},
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
@@ -256,7 +256,7 @@ class ConvergeBotsTest(unittest.TestCase):
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
-    def test_codex_host_runs_the_workflow_with_astra_and_opus(self) -> None:
+    def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
         codex = self.bin / "codex"
         codex.write_text(r"""#!/usr/bin/env python3
 import json, os, re, subprocess, sys
@@ -273,57 +273,66 @@ def check_schema(s):
     if s["type"] == "array":
         check_schema(s["items"])
 
-prompt = sys.stdin.read()
-assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
+model = arg("-m")
 schema = json.loads(Path(arg("--output-schema")).read_text())
 check_schema(schema)
 props = schema["properties"]
 assert "exitCode" not in props, "shell steps should run directly in Node, not via codex exec"
-model, effort = "gpt-6.3-astra", "high"
-assert "original outcome" in prompt
-if "findings" in props:
-    role = "deep"
+if model == "gpt-6.2-sol":
     assert arg("--sandbox") == "read-only"
-    first = not Path(os.environ["FAKE"], "deep-seen").exists()
-    Path(os.environ["FAKE"], "deep-seen").write_text("1")
-    answer = dict(findings=[
-        dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
-        dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
-    ] if first else [])
-elif "dispositions" in props:
-    role = "fixer"
-    assert "--sandbox" not in sys.argv
-    wt = Path(arg("-C"))
-    (wt / "a.go").write_text("fixed\n")
-    subprocess.run(["git", "-C", str(wt), "add", "a.go"], check=True)
-    subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix"], check=True)
-    head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
-    answer = dict(outcome="done", reason="ok", head=head, dispositions=[
-        dict(id="D1.1", correctness=True, action="rejected", reason="not real", test="", causedBy=""),
-        dict(id="D1.2", correctness=False, action="fixed", reason="fixed", test="t", causedBy=""),
-    ])
-elif "results" in props:
-    role = "closure"
-    ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
-    answer = dict(head=head, preserved=True, evidence=["checked"], results=[dict(id=i, closed=True, reason="ok") for i in ids])
-elif "verdict" in props:
-    role = "arbiter"
-    answer = dict(verdict="rejection-valid", reason="confirmed")
+    role = "review"
+    answer = dict(head=head, risky=True, risk="state", evidence=["checked"], findings=[])
 else:
-    raise AssertionError(f"unexpected schema: {props}")
-assert arg("-m") == model and arg("-c") == f'model_reasoning_effort="{effort}"'
+    prompt = sys.stdin.read()
+    assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
+    assert "original outcome" in prompt
+    assert model == "gpt-6.3-astra" and arg("-c") == 'model_reasoning_effort="high"'
+    if "findings" in props:
+        role = "deep"
+        assert arg("--sandbox") == "read-only"
+        first = not Path(os.environ["FAKE"], "deep-seen").exists()
+        Path(os.environ["FAKE"], "deep-seen").write_text("1")
+        answer = dict(findings=[
+            dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
+            dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+        ] if first else [])
+    elif "dispositions" in props:
+        role = "fixer"
+        assert arg("--sandbox") == "workspace-write"
+        wt = Path(arg("-C"))
+        (wt / "a.go").write_text("fixed\n")
+        subprocess.run(["git", "-C", str(wt), "add", "a.go"], check=True)
+        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix"], check=True)
+        head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+        answer = dict(outcome="done", reason="ok", head=head, dispositions=[
+            dict(id="D1.1", correctness=True, action="rejected", reason="not real", test="", causedBy=""),
+            dict(id="D1.2", correctness=False, action="fixed", reason="fixed", test="t", causedBy=""),
+        ])
+    elif "results" in props:
+        role = "closure"
+        assert arg("--sandbox") == "workspace-write"
+        ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
+        head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+        answer = dict(head=head, preserved=True, evidence=["checked"], results=[dict(id=i, closed=True, reason="ok") for i in ids])
+    elif "verdict" in props:
+        role = "arbiter"
+        assert arg("--sandbox") == "read-only"
+        flag = Path(os.environ["FAKE"], "arbiter-limited")
+        if not flag.exists():
+            flag.write_text("1")
+            print("ERROR: HTTP 429 rate limit exceeded; retry-after 1s", file=sys.stderr)
+            sys.exit(1)
+        answer = dict(verdict="rejection-valid", reason="confirmed")
+    else:
+        raise AssertionError(f"unexpected schema: {props}")
 with Path(os.environ["FAKE"], "roles").open("a") as log:
     print(role, file=log)
 Path(arg("-o")).write_text(json.dumps(answer))
 """)
         codex.chmod(0o755)
         claude = self.bin / "claude"
-        claude.write_text("""#!/bin/sh
-[ "$2" = --model ] && [ "$3" = claude-opus-5-5 ] && [ "$5" = high ] || exit 1
-echo review >> "$FAKE/roles"
-jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risky: true, risk: "state", evidence: ["checked"], findings: []}}'
-""")
+        claude.write_text("#!/bin/sh\necho 'claude should not run when Sol succeeds' >&2\nexit 1\n")
         claude.chmod(0o755)
         subprocess.run(["git", "-C", self.wt, "branch", "work"], check=True)
         (self.fake / "real").touch()
@@ -332,7 +341,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
-        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="original outcome")
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="original outcome", deep=True)
         env = {**os.environ, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
@@ -344,7 +353,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         body = (self.fake / "body.md").read_text()
         self.assertIn("gpt-6.3-astra 2", body)
         self.assertIn(f"Clean head: {final_head} from {self.head('main')}", body)
-        self.assertIn("Claude Opus 5.5 (high) 0", body)
+        self.assertIn("Codex (gpt-6.2-sol, high) 0", body)
 
         (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
         denied = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
@@ -357,24 +366,27 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
     def test_codex_host_sigterm_kills_active_codex_child_and_cleans_tmpdir(self) -> None:
         codex = self.bin / "codex"
         codex.write_text(r"""#!/usr/bin/env python3
-import json, os, signal, sys
+import json, os, signal, subprocess, sys
 from pathlib import Path
-spec = Path(sys.argv[sys.argv.index("--output-schema") + 1])
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+if arg("-m") == "gpt-6.2-sol":
+    head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+    Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "none", "evidence": ["checked"], "findings": []}))
+    sys.exit(0)
+spec = Path(arg("--output-schema"))
 tmp = Path(os.environ["FAKE"], "codex.started.tmp")
 tmp.write_text(json.dumps({"pid": os.getpid(), "dir": str(spec.parent)}))
 os.replace(tmp, Path(os.environ["FAKE"], "codex.started"))
 signal.pause()
 """)
         codex.chmod(0o755)
-        claude = self.bin / "claude"
-        claude.write_text('#!/bin/sh\njq -n --arg head "$(git rev-parse HEAD)" \'{structured_output: {head: $head, risky: true, risk: "state", evidence: ["checked"], findings: []}}\'\n')
-        claude.chmod(0o755)
         subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
         subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/main"], check=True, capture_output=True)
         head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
-        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", deep=True)
         env = {**os.environ, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         proc = subprocess.Popen(["node", ROOT / "scripts/converge-pr.js"], stdin=subprocess.PIPE,
@@ -610,10 +622,10 @@ signal.pause()
         self.assertIn("Clean head: none yet", body)
         self.assertEqual(self.head("work"), draft)
         self.assertNotEqual(self.head(), draft)
-        stale = self.run_workflow([[]], base="base", body=body, done="new behavior")
+        stale = self.run_workflow([[]], base="base", body=body, done="new behavior", deepReview=True)
         self.assertFalse(stale["result"]["ready"])
         self.assertEqual(self.head("work"), draft)
-        resumed = self.run_workflow([[]], base="base", body=body)
+        resumed = self.run_workflow([[]], base="base", body=body, deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertEqual(self.head("work"), self.head())
         self.assertIn("closure r1", resumed["calls"])
@@ -629,17 +641,17 @@ signal.pause()
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
         self.assertTrue(out["result"]["resume"])
         (self.fake / "target").write_text("main")
-        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertFalse(resumed["result"]["ready"])
         self.assertNotIn("closure r1", resumed["calls"])
         self.assertEqual(self.head("work"), draft)
 
     def test_changed_base_commit_invalidates_interrupted_review(self) -> None:
         self.size_repo()
-        out = self.run_workflow([[]], base="base", nulls=["deep review r1"])
+        out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True)
         self.assertTrue(out["result"]["resume"])
         self.git("branch", "-f", "base", "HEAD")
-        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertIn("same worktree, head, base", resumed["result"]["handBack"])
         self.assertNotIn("deep review r1", resumed["calls"])
 
@@ -729,7 +741,7 @@ signal.pause()
         self.assertIn("publish 1", out["calls"])
         self.assertEqual(self.head("work"), self.head())
         body = (self.fake / "body.md").read_text()
-        resumed = self.run_workflow(threads, base="base", body=body,
+        resumed = self.run_workflow(threads, base="base", body=body, deepReview=True,
                                     fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertNotIn("publish 1", resumed["calls"])
@@ -891,7 +903,7 @@ exec {shutil.which("git")} "$@"
         self.assertEqual(self.mutations(), [])
         self.assertTrue(out["result"]["resume"])
         (self.fake / "lag").unlink()
-        resumed = self.run_workflow(threads, base="base", replyBots=True, body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow(threads, base="base", replyBots=True, body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertFalse(any("fixer" in c or "publish" in c for c in resumed["calls"]))
         self.assertEqual(len(self.mutations()), 1)
@@ -919,7 +931,7 @@ exec {shutil.which("git")} "$@"
         self.assertFalse(out["result"]["ready"])
         self.assertEqual(self.head("work"), self.head())
         self.assertTrue(out["result"]["resume"])
-        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertNotIn("publish 1", resumed["calls"])
 
@@ -1188,7 +1200,7 @@ exec {shutil.which("git")} "$@"
 
     def test_the_record_names_the_reviewer_that_ran(self) -> None:
         out = self.run_workflow([[]], reviewer="Claude Opus (Codex over its limit)", codex={"1": [{"severity": "P3", "file": "a.go", "line": 0, "title": "nit", "scenario": "s"}]})
-        self.assertIn("Round 1 at " + self.head()[:12] + ": Claude Opus (Codex over its limit) 1, Opus 0", out["result"]["review"])
+        self.assertIn("Round 1 at " + self.head()[:12] + ": Claude Opus (Codex over its limit) 1, 0 to fix:", out["result"]["review"])
 
     def test_small_clean_change_takes_four_agents(self) -> None:
         out = self.run_workflow([[]], base=self.size_repo(), risk={"risky": False, "reason": "none"})
@@ -1377,6 +1389,165 @@ exec {shutil.which("git")} "$@"
         self.assertEqual([f["id"] for f in out["result"]["open"]], ["B1"])
         self.assertEqual(self.mutations(), [])
         self.assertEqual(self.head("work"), self.head("HEAD~1"))
+
+    def test_risky_flag_alone_does_not_trigger_deep_review(self) -> None:
+        out = self.run_workflow([[]], risk={"risky": True, "reason": "changes persistence"})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertNotIn("deep review r1", out["calls"])
+        asked = self.run_workflow([[]], risk={"risky": True, "reason": "changes persistence"}, deepReview=True)
+        self.assertIn("deep review r1", asked["calls"])
+        prior = ("<!-- converge-pr:review:start -->\n### Review\n"
+                 "- [P3] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
+                 "<!-- converge-pr:review:end -->\n")
+        carried = self.run_workflow([[]], body=prior, risk={"risky": False, "reason": "none"},
+                                    fixers={"fixer r1": {"dispositions": [disp("R1", "rejected")]}})
+        self.assertIn("deep review r1", carried["calls"])
+
+    def test_preflight_blocks_uncommitted_unpushed_and_missing_reviewer(self) -> None:
+        saved = "Intro\n"
+        (self.wt / "dirty.txt").write_text("x\n")
+        dirty = self.run_workflow([[]], body=saved)
+        self.assertFalse(dirty["result"]["ready"])
+        self.assertEqual(dirty["result"]["roundsUsed"], 0)
+        self.assertIn("uncommitted changes", dirty["result"]["handBack"])
+        self.assertEqual(dirty["calls"], ["fetch base"])
+        (self.wt / "dirty.txt").unlink()
+
+        gh_orig = (self.bin / "gh").read_text()
+        (self.bin / "gh").write_text(gh_orig.replace('*) echo "$h" ;;', '*) echo "' + 'a' * 40 + '" ;;'))
+        unpushed = self.run_workflow([[]], body=saved)
+        self.assertFalse(unpushed["result"]["ready"])
+        self.assertEqual(unpushed["result"]["roundsUsed"], 0)
+        self.assertIn("HEAD does not match the PR head", unpushed["result"]["handBack"])
+        self.assertEqual(unpushed["calls"], ["fetch base"])
+        (self.bin / "gh").write_text(gh_orig)
+
+        reviewer = self.home / ".claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"
+        reviewer_src = reviewer.read_text()
+        reviewer.unlink()
+        missing = self.run_workflow([[]], body=saved)
+        reviewer.write_text(reviewer_src)
+        self.assertFalse(missing["result"]["ready"])
+        self.assertEqual(missing["result"]["roundsUsed"], 0)
+        self.assertIn("reviewer script not found", missing["result"]["handBack"])
+        self.assertEqual(missing["calls"], ["fetch base"])
+
+    def test_clean_round_bot_read_failure_saves_resume_and_backs_off(self) -> None:
+        sleep_bin = self.tmp / "sleepbin"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE/sleeps"\n')
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+        for n in range(1, 4):
+            (self.fake / f"q{n}.json").write_text("")
+        failed = self.run_workflow([[]], path=path)
+        self.assertFalse(failed["result"]["ready"])
+        self.assertIn("bot read failed", failed["result"]["handBack"])
+        self.assertTrue(failed["result"].get("resume"), failed["result"])
+        self.assertEqual((self.fake / "sleeps").read_text().splitlines(), ["2", "4"])
+        for n in range(1, 4):
+            (self.fake / f"q{n}.json").unlink()
+        (self.fake / "n").unlink(missing_ok=True)
+        resumed = self.run_workflow([[]], body=(self.fake / "body.md").read_text(), path=path)
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("codex r1", resumed["calls"])
+        self.assertIn("read bots", resumed["calls"])
+
+    def test_codex_host_linked_worktree_adds_common_dir_and_skips_dirty_retry(self) -> None:
+        wt2 = self.tmp / "linked-wt"
+        subprocess.run(["git", "-C", self.wt, "worktree", "add", "-q", "-b", "linked", str(wt2), "HEAD"], check=True)
+        subprocess.run(["git", "-C", wt2, "fetch", "origin"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", wt2, "branch", "-u", "origin/main"], check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", wt2, "rev-parse", "HEAD"], text=True).strip()
+        (self.fake / "head").write_text(head)
+        (self.fake / "threads.json").write_text(self.snapshot([], []))
+        codex = self.bin / "codex"
+        codex.write_text(r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+model = arg("-m")
+if model == "gpt-6.2-sol":
+    head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+    Path(arg("-o")).write_text(json.dumps({
+        "head": head, "risky": False, "risk": "none", "evidence": ["checked"],
+        "findings": [{"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}],
+    }))
+    sys.exit(0)
+assert arg("--sandbox") == "workspace-write"
+common = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()
+assert arg("--add-dir") == str(Path(common).resolve()), f"expected {common}, got {sys.argv}"
+with Path(os.environ["FAKE"], "fixer-calls").open("a") as f:
+    print("called", file=f)
+(Path(arg("-C")) / "partial.txt").write_text("dirty\n")
+print("ERROR: 429 rate limit exceeded", file=sys.stderr)
+sys.exit(1)
+""")
+        codex.chmod(0o755)
+        args = dict(wt=str(wt2), base="main", pr=1, gate="true", done="x")
+        env = {**os.environ, "WT": str(wt2), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+                             env=env, capture_output=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(len((self.fake / "fixer-calls").read_text().splitlines()), 1)
+
+    def test_failed_required_check_blocks_ready_and_pending_is_listed(self) -> None:
+        fail_ctx = {"__typename": "CheckRun", "id": "C1", "name": "unit-tests", "status": "COMPLETED",
+                    "conclusion": "FAILURE", "isRequired": True, "completedAt": "2026-12-16T01:00:00Z"}
+        failed = self.run_workflow([[]], contexts=[CODERABBIT, fail_ctx])
+        self.assertFalse(failed["result"]["ready"])
+        self.assertIn("required check(s) failed", failed["result"]["handBack"])
+        self.assertIn("unit-tests", failed["result"]["handBack"])
+        self.assertIn("Clean head: none yet", failed["result"]["review"])
+
+        pend_ctx = {"__typename": "CheckRun", "id": "C2", "name": "slow-e2e", "status": "IN_PROGRESS",
+                    "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        pending = self.run_workflow([[]], contexts=[CODERABBIT, pend_ctx])
+        self.assertTrue(pending["result"]["ready"], pending["result"])
+        self.assertIn("Pending required checks", pending["result"]["review"])
+        self.assertIn("slow-e2e", pending["result"]["review"])
+
+    def test_review_record_check_waits_for_post_edit_pass_and_blocks_failure_or_pending(self) -> None:
+        sleep_bin = self.tmp / "rrsleep"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE/rrsleeps"\n')
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+
+        rr_stale = {"__typename": "CheckRun", "id": "RR1", "name": "review / Review record", "status": "COMPLETED",
+                    "conclusion": "FAILURE", "isRequired": True, "completedAt": "2026-12-16T01:00:00Z"}
+        rr_pass = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "COMPLETED",
+                   "conclusion": "SUCCESS", "isRequired": True, "completedAt": "2026-12-16T01:00:10Z"}
+        rr_fail = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "COMPLETED",
+                   "conclusion": "FAILURE", "isRequired": True, "completedAt": "2026-12-16T01:00:10Z"}
+        rr_pend = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "IN_PROGRESS",
+                   "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:05Z"}
+
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pend]))
+        (self.fake / "q3.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pass]))
+        ok = self.run_workflow([[]], path=path)
+        self.assertTrue(ok["result"]["ready"], ok["result"])
+        self.assertIn("check review record", ok["calls"])
+        self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+
+        for f in ("n", "q1.json", "q2.json", "q3.json"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_fail]))
+        bad = self.run_workflow([[]], path=path)
+        self.assertFalse(bad["result"]["ready"])
+        self.assertIn("Review record check failed", bad["result"]["handBack"])
+
+        for f in ("n", "q1.json", "q2.json", "q3.json"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+        stuck = self.run_workflow([[]], contexts=[CODERABBIT, rr_stale, rr_pend], path=path)
+        self.assertFalse(stuck["result"]["ready"])
+        self.assertIn("Review record check is still pending", stuck["result"]["handBack"])
+        self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
 
 
 if __name__ == "__main__":

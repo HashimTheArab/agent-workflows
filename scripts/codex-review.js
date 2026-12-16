@@ -96,7 +96,7 @@ Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a cha
 A finding needs a realistic trigger (who or what hits it) and a material effect, with evidence; trace it to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. No findings is a valid answer.
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
-Return head: the full HEAD SHA you reviewed. findings: severity, file relative to the repository root, line (0 if none), title, and scenario: who hits it, the trigger and the effect. risky: true if the whole change (git diff ${base}...HEAD) changes state, concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a dependency, or re-derives data another component already serves, or if you are unsure; risk: which, in a few words, or "none".`
+Return head: the full HEAD SHA you reviewed. findings: severity, file relative to the repository root, line (0 if none), title, and scenario: who hits it, the trigger and the effect. risky: true only if the whole change (git diff ${base}...HEAD) changes concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a runtime dependency, or re-derives data another component already serves; false for ordinary edits; risk: which, in a few words, or "none".`
   fs.writeFileSync(at('prompt.md'), prompt)
   fs.writeFileSync(at('schema.json'), JSON.stringify(REVIEW))
   // An empty, prose or wrong-commit answer is no review.
@@ -136,11 +136,6 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   if (!r || !moveTree(tree, idle)) removeTree()
   if (!r) die(3, `no usable review${limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
-  // The standalone re-review has no closure step. Keep these findings for converge-pr on this head.
-  if (!r.risky && r.findings.some((f) => f.correctness)) {
-    r.risky = true
-    r.risk = 'correctness needs independent verification'
-  }
   console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
@@ -198,14 +193,16 @@ if (o['--pr']) {
   const revoke = used >= 2 && prev === head && (cleanBefore || changedDiff)
   if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
-  const small = n <= SMALL_LINES && !v.risky
+  const needsClosure = v.findings.some((f) => f.correctness)
+  const small = n <= SMALL_LINES && !v.risky && !needsClosure
   const lines = v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
   const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   const said = `${v.reviewer} reviewed ${head}${since ? ` since ${since}` : ''} against ${base}: ${v.findings.length} findings, ${v.counted} counted${o.last ? '; re-review after the one fix round, so these remain' : ''}.`
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
-  const size = [!small && `Not small (${n} non-test lines${v.risky ? `; ${v.risk}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
+  const why = v.risky ? v.risk : needsClosure ? 'correctness needs independent verification' : ''
+  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
   const approved = !blocks && !since && small
   const section = [START, '### Review', '', said, ...v.evidence.map((e, i) => `Outcome ${i+1}: ${e.replace(/\s+/g, ' ')}`), ...lines, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`, END].join('\n')
   if (prev === head && old !== section && !cleanBefore && !changedDiff) {
