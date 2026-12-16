@@ -18,7 +18,10 @@ def check(repo, task, source, tests, patch=""):
             subprocess.run(["git", "apply", "-"], cwd=work, input=patch, text=True, check=True)
         run = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--junitxml=report.xml", *task["suites"]],
-            cwd=work, env=dict(os.environ, PYTHONPATH="src", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"),
+            cwd=work,
+            env=dict(
+                os.environ, PYTHONPATH="src", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS=""
+            ),
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         if run.returncode not in (0, 1):
