@@ -1,6 +1,6 @@
 {
   "name": "engineering-workflows",
-  "version": "0.12.0",
+  "version": "0.11.0",
   "description": "A short delivery loop for coding agents (cut, build, review, verify) plus a few specialist skills.",
   "author": {
     "name": "HashimTheArab",
