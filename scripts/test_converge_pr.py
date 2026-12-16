@@ -131,7 +131,7 @@ case "$1 $2" in
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
-       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h' "$FAKE/threads.json"; exit; fi
+       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h' "$FAKE/threads.json"; exit; fi
        q="$FAKE/q$n.json"; [ -f "$q" ] || q="$FAKE/threads.json"; [ -s "$q" ] || exit 1
        case "$*" in *--paginate*'$endCursor'*pageInfo*) cat "$q" ;; *) jq -c -n input "$q" ;; esac ;;
   esac ;;
@@ -1573,13 +1573,31 @@ sys.exit(1)
         self.assertNotIn("reply to bot threads", resumed["calls"])
         self.assertIn("check CI", resumed["calls"])
         self.assertEqual(len(self.mutations()), 1)
+        self.assertTrue(any(f.startswith("B1 ") for f in resumed["result"]["fixed"]), resumed["result"]["fixed"])
+        self.assertIn("Verified " + self.head()[:12], resumed["result"]["review"])
+
+        # A required check that fails during bot arbitration (without a new commit) is caught by check CI.
+        (self.fake / "n").unlink(missing_ok=True)
+        pend = {"__typename": "CheckRun", "id": "R1", "name": "ci-check", "status": "IN_PROGRESS",
+                "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        fail = {"__typename": "CheckRun", "id": "R1", "name": "ci-check", "status": "COMPLETED",
+                "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        (self.fake / "q1.json").write_text(self.snapshot([thread(1, "**Check**")], [CODERABBIT, pend]))
+        (self.fake / "q2.json").write_text(self.snapshot([thread(1, "**Check**")], [CODERABBIT, fail]))
+        late_fail = self.run_workflow([[thread(1, "**Check**")]], path=path,
+                                      fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
+        self.assertIn("check CI", late_fail["calls"])
+        self.assertFalse(late_fail["result"]["ready"])
+        self.assertIn("ci-check", late_fail["result"]["handBack"])
 
     def test_ci_guards_bound_metadata_handle_zsh_newlines_lagging_commits_and_rr_status_context(self) -> None:
-        # 1. 100 failed checks with 65-char names do not push THREADHASH out of the 6000-char tail.
+        # 1. 100 failed checks with 65-char names and a 5000-char bot description do not truncate threads or THREADHASH.
         many = [{"__typename": "CheckRun", "id": f"M{i}", "name": f"check-{i:03d}-" + "x" * 55,
                  "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
                 for i in range(100)]
-        bounded = self.run_workflow([[]], contexts=[CODERABBIT, *many])
+        huge_bot = {**CODERABBIT, "description": "Rate limit exceeded: " + "z" * 5000}
+        bounded = self.run_workflow([[thread(1, "**Nit**")]], contexts=[huge_bot, *many],
+                                    fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertFalse(bounded["result"]["ready"])
         self.assertIn("and 80 more", bounded["result"]["handBack"])
 
@@ -1661,6 +1679,25 @@ sys.exit(1)
         self.assertFalse(stuck["result"]["ready"])
         self.assertIn("Review record check is still pending", stuck["result"]["handBack"])
         self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+
+        # A CheckRun missing startedAt with only completedAt cannot pass; a queued run with empty startedAt or
+        # a second Review record app without a post-edit pass keeps the check pending.
+        rr_no_start_pass = {"__typename": "CheckRun", "id": "RR_NS", "name": "review / Review record", "status": "COMPLETED",
+                            "conclusion": "SUCCESS", "isRequired": True, "startedAt": None, "completedAt": "2099-01-01T00:00:10Z"}
+        rr_queued = {"__typename": "CheckRun", "id": "RR_Q", "name": "review / Review record", "status": "QUEUED",
+                     "conclusion": None, "isRequired": True, "startedAt": None}
+        rr_app_b_old_fail = {"__typename": "CheckRun", "id": "RR_B1", "name": "Review record", "status": "COMPLETED",
+                             "conclusion": "FAILURE", "isRequired": True, "startedAt": "2020-01-01T00:00:00Z",
+                             "checkSuite": {"app": {"slug": "other-app"}}}
+        for case_ctxs in ([CODERABBIT, rr_stale, rr_no_start_pass],
+                          [CODERABBIT, rr_stale, rr_pass, rr_queued],
+                          [CODERABBIT, rr_stale, rr_app_b_old_fail, rr_pass]):
+            for f in ("n", "q1.json", "q2.json", "q3.json"):
+                (self.fake / f).unlink(missing_ok=True)
+            (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_app_b_old_fail]))
+            res = self.run_workflow([[]], contexts=case_ctxs, path=path)
+            self.assertFalse(res["result"]["ready"], case_ctxs)
+            self.assertIn("Review record check is still pending", res["result"]["handBack"])
 
         # If the check review record shell agent crashes/returns null, Clean head must stay intact on the PR body.
         for f in ("n", "q1.json", "q2.json", "q3.json"):
