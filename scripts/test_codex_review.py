@@ -361,6 +361,7 @@ exec {real} "$@"
         result = self.review("--pr", "1", base=original)
         self.assertIn("PR moved", result.stderr)
         written = (self.fake / "written").read_text()
+        self.assertNotIn(f"Clean head: {head}\n", written)  # A head-only checker must fail closed.
         self.assertTrue(check(written, head, [original], str(self.wt))[0])
         self.assertFalse(check(written, head, [self.base], str(self.wt))[0])
         self.assertEqual((self.fake / "body.md").read_text(), written)
@@ -369,13 +370,25 @@ exec {real} "$@"
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertTrue(check((self.fake / "body.md").read_text(), head, [self.base], str(self.wt))[0])
 
+    def test_full_review_can_replace_a_blocker_on_a_different_diff(self) -> None:
+        new_base = self.git("rev-parse", "HEAD")
+        (self.wt / "a.go").write_text("next\n")
+        head = self.commit("next")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        (self.fake / "prbase").write_text(new_base)
+        self.answer([])
+        result = self.review("--pr", "1", base=new_base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(check((self.fake / "body.md").read_text(), head, [new_base], str(self.wt))[0])
+
     def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
         self.answer([P2])
         head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet\n", body)
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet from ", body)
         # The fix's review replaces the section; a P3 alone leaves the head clean.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -384,7 +397,7 @@ exec {real} "$@"
         body = (self.fake / "body.md").read_text()
         self.assertEqual(body.count("<!-- converge-pr:review:start -->"), 1, body)
         self.assertNotIn("[P2]", body)
-        self.assertIn(f"Clean head: {head}\n", body)
+        self.assertIn(f"Clean head: {head} from ", body)
 
     def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:
         self.answer([P2])
@@ -397,7 +410,7 @@ exec {real} "$@"
         head = self.commit("fix")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + "\n", body)
+        self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + " from ", body)
         # No third review follows.
         (self.wt / "a.go").write_text("again\n")
         self.commit("again")
@@ -490,7 +503,7 @@ exec {real} "$@"
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("grow")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet\n",
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet from ",
                       (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n")
         self.commit("trim")
@@ -502,7 +515,7 @@ exec {real} "$@"
         (self.wt / "b.go").write_text("b\n" * 60)
         self.commit("outside")
         self.assertEqual(self.review("--pr", "1", cwd=self.wt / "sub").returncode, 0)
-        self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_correctness_requires_closure_instead_of_a_fresh_small_review(self) -> None:
         self.answer([{**P3, "correctness": True, "title": "Reusing storage overwrites retained output"}, P3])
@@ -551,13 +564,13 @@ exec {real} "$@"
         self.commit("fix")
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_risky_or_large_change_gets_no_clean_head(self) -> None:
         self.answer([], risky=True)
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("Not small (1 non-test lines; none): it needs converge-pr.\nClean head: none yet\n", body)
+        self.assertIn("Not small (1 non-test lines; none): it needs converge-pr.\nClean head: none yet from ", body)
         self.assertNotIn("Rounds used", body)
         # Tests are not counted; 51 other lines are.
         (self.wt / "test_a.py").write_text("t\n" * 200)
@@ -565,11 +578,11 @@ exec {real} "$@"
         head = self.commit("small with tests")
         self.answer([])
         self.review("--pr", "1")
-        self.assertIn(f"Clean head: {head}\n", (self.fake / "body.md").read_text())
+        self.assertIn(f"Clean head: {head} from ", (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("large")
         self.review("--pr", "1")
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet\n", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
         # A local base with an unpublished commit that is part of the PR would hide it from the review.

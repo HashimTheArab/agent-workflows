@@ -53,20 +53,16 @@ def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]
 
 
 def check(body: str, head: str, bases: list[str], repo: str = ".") -> tuple[bool, str]:
-    lines = body.replace("\r", "").split("\n")
-    if any(line.startswith("Clean head:") and line.removeprefix("Clean head:").strip() == f"owner-accepted {head}" for line in lines):
+    values = re.findall(r"^Clean head:[ \t]*(.*?)[ \t]*$", body.replace("\r", ""), re.M)
+    if f"owner-accepted {head}" in values:
         return True, f"the owner accepted {head[:12]}"
     clean = {}
-    for line, following in zip(lines, lines[1:] + [""]):
-        if match := re.fullmatch(r"Clean head:[ \t]*([0-9a-f]{40})[ \t]*", line):
-            commit = match[1]
-            if following.startswith("Reviewed merge base:"):
-                base = following.removeprefix("Reviewed merge base:").strip()
-                if not SHA.fullmatch(base):
-                    return False, "invalid reviewed base"
-                clean[commit] = base
-            else:
-                clean.setdefault(commit, None)  # older writers recorded only the head
+    for value in values:
+        commit, _, fork = value.partition(" from ")
+        if SHA.fullmatch(value):
+            clean.setdefault(value, None)  # older writers recorded only the head
+        elif SHA.fullmatch(commit) and SHA.fullmatch(fork):
+            clean[commit] = fork
     if not clean:
         return False, "no reviewed head in a `Clean head:` line of the PR body; run converge-pr"
     reason = trace(repo, head, clean, bases)

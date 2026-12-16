@@ -43,6 +43,11 @@ async function agent(prompt, { label, agentType, schema }) {
   if (agentType) agentTypes[label] = agentType
   prompts[label] = prompt
   if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
+  if (label === 'codex r1' && S.args.sync) {
+    git('-c user.name=t -c user.email=t@t commit -qm sync --allow-empty')
+    git('branch -f work HEAD')
+    setHead(git('rev-parse work'))
+  }
   if (S.rebase === label) git('branch -f base base~1')
   if (S.retarget === label) fs.writeFileSync(path.join(S.fake, 'target'), 'other')
   if ((S.nulls || []).includes(label)) return null // an agent that died
@@ -337,7 +342,7 @@ jq -n --arg head "$(git rev-parse HEAD)" '{structured_output: {head: $head, risk
         final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         body = (self.fake / "body.md").read_text()
         self.assertIn("gpt-6.3-astra 2", body)
-        self.assertIn(f"Clean head: {final_head}\nReviewed merge base: {self.head('main')}", body)
+        self.assertIn(f"Clean head: {final_head} from {self.head('main')}", body)
         self.assertIn("Claude Opus 5.5 (high) 0", body)
 
         (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
@@ -566,7 +571,7 @@ signal.pause()
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertTrue(any("Rename y" in f for f in out["result"]["followUps"]))
         # The record names the head the bot fix moved to, which the closure check verified.
-        self.assertIn("Clean head: " + self.head() + "\n", (self.fake / "body.md").read_text())
+        self.assertIn("Clean head: " + self.head() + " from ", (self.fake / "body.md").read_text())
         # The bots were read before that fix, so the report claims nothing about them on it.
         self.assertEqual(out["result"]["bots"][-1], "Not read on " + self.head() + ": the bot fix came after the bot read")
 
@@ -781,6 +786,13 @@ signal.pause()
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertFalse(out["result"]["ready"])
         self.assertEqual(self.mutations(), [])
+
+    def test_branch_update_between_fetch_and_review_stops_publication(self) -> None:
+        draft = self.head()
+        out = self.run_workflow([[]], sync=True)
+        self.assertNotEqual(self.head(), draft)
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("Clean head: none yet", out["result"]["review"])
 
     def test_retarget_before_publication_leaves_draft_untouched(self) -> None:
         draft = self.head()

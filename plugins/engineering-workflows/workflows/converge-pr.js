@@ -148,7 +148,7 @@ const section = (r) => `${START}
 
 ${history.map((l) => `${oneLine(l)}.`).join('\n')}
 Rounds used: ${r.roundsUsed} of 1. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack.split('\n')[0])}`}
-${r.resume ? `Resume: ${r.resume}\n` : ''}Clean head: ${r.ready ? `${r.reviewedHead}\nReviewed merge base: ${FORK}` : 'none yet'}
+${r.resume ? `Resume: ${r.resume}\n` : ''}Clean head: ${r.ready ? `${r.reviewedHead} from ${FORK}` : 'none yet'}
 
 **Fixed:**
 ${bullets(r.fixed)}
@@ -206,8 +206,9 @@ const result = async (extra) => {
 const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; set -o pipefail; cd ${WTQ} && function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(gh pr view ${q(PR)} --json baseRefName -q .baseRefName)" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(gh pr view ${q(PR)} --json baseRefOid -q .baseRefOid)"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
-fork="$(git merge-base --all "$x" HEAD | paste -sd, -)" && echo "FORK=$fork" &&
+draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
 echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'converge-gate-*.ok' -delete; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } index($0, "] [correctness] ") || (rem && index($0, ": [correctness] ")) { print "PRIOR=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const DRAFT = fetched.output.match(/^DRAFT=([a-f0-9]{40})$/m)?.[1]
 const FORK = fetched.output.match(/^FORK=([a-f0-9]{40})$/m)?.[1]
 const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
 const BASE = fetched.output.match(/^BASE=([0-9a-f]{40})\s*$/m)?.[1]
@@ -308,6 +309,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   }
   phase('Review')
   const cx = saved.primary ||= await codex('codex r1')
+  if (!resume && cx.head !== DRAFT) throw new Error('the draft moved before review')
   gatedHead = reviewedHead = cx.head
   const extra = A.deep === true || cx.risky !== false || risks.length > 0
   const B = A.budget, planned = [[B?.lines, 'lines'], [B?.files, 'files'], [B?.concepts, 'new concepts']].filter(([v]) => v != null).map(([v, u]) => `${v} ${u}`).join(', ')
