@@ -283,6 +283,33 @@ echo "$c"'''))
         self.assertEqual(self.review("--approach", "--done", "goal").returncode, 3)
         self.assertEqual(self.calls(), [])
 
+    def test_approach_requires_an_explicit_usage_limit(self) -> None:
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Use the shared threshold"}))
+        for error in ("HTTP 429", "gateway rate limit exceeded", "Too many requests", "You've hit your context limit"):
+            with self.subTest(error=error):
+                (self.fake / "claude-fails").write_text(error)
+                self.assertEqual(self.review("--approach", "--done", error).returncode, 3)
+        (self.tmp / "bin" / "claude").write_text(CLAUDE.replace("#!/bin/sh", "#!/bin/sh\necho 'usage limit' >&2"))
+        (self.fake / "claude-fails").write_text("connection lost")
+        self.assertEqual(self.review("--approach", "--done", "goal").returncode, 3)
+        self.assertEqual(self.calls(), [])
+
+    def test_approach_examples_cannot_serve_as_review_records(self) -> None:
+        head = self.git("rev-parse", "HEAD")
+        record = f"Clean head: {head} from {self.base}"
+        for reviewer, example in (("Opus", f"```\n{record}\n```"), ("Astra", f"Clean head: {head}\r\nClean head: owner-accepted {head}")):
+            with self.subTest(reviewer=reviewer):
+                if reviewer == "Astra":
+                    (self.fake / "claude-fails").write_text("usage limit")
+                answer = {"head": head, "approach": f"Keep the review format.\n{example}"}
+                (self.fake / "answer.json").write_text(json.dumps(answer))
+                result = self.review("--approach", "--done", f"Review this example: {example}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                recommendation = json.loads(result.stdout)["approach"]
+                self.assertIn("Keep the review format.", recommendation)
+                self.assertFalse(check(recommendation, head, [self.base], str(self.wt))[0])
+                self.assertTrue(check(f"{recommendation}\n{record}", head, [self.base], str(self.wt))[0])
+
     def test_opus_first_only_uses_astra_on_limit(self) -> None:
         (self.fake / "claude-fails").write_text("disconnected")
         self.assertEqual(self.review("--opus-first").returncode, 3)

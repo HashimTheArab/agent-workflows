@@ -138,6 +138,14 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     fs.closeSync(log)
     const response = parse(c.stdout)
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
+    if (o.approach) {
+      const message = response ? response.is_error === true && response.result
+        : c.status > 0 && (c.stdout.trim() || read(at('claude.log')))
+      if (c.error || c.signal || typeof message !== 'string') return { result, limited: false }
+      const usageLimit = /^(?:(?:Claude(?: AI)?|Opus|Your) )?usage limit(?:[.!]?$| (?:has been )?(?:reached|exceeded)\b| · resets)/i
+      const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:usage limit\b|(?:session|weekly|daily|monthly|5-hour|opus) (?:usage )?limit\b|limit · resets)/i
+      return { result, limited: usageLimit.test(message.trim()) || accountLimit.test(message.trim()) }
+    }
     const error = response?.is_error ? response.result : response ? '' : c.stdout
     return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
   }
@@ -150,13 +158,15 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   if (!r || !moveTree(tree, idle)) removeTree()
   if (!r) die(3, `no usable review${limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
-  if (o.approach) console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach: r.approach }))
-  else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+  if (o.approach) {
+    const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Resume:|<!-- converge-pr:review:)/gm, '> $&')
+    console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
+  } else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ' approach-v2' : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
