@@ -21,6 +21,7 @@ CODEX_NAME, CLAUDE_NAME = "Codex (gpt-6.2-sol, high)", "Claude Opus 5.5 (high; C
 # Answers with $FAKE/answer.json, HEAD_SHA replaced by the checkout's HEAD, and logs the directory it reviewed.
 CODEX = """#!/bin/sh
 case " $* " in *" --ephemeral "*) ;; *) exit 1 ;; esac
+echo "$*" | tr '\n' ' ' >> "$FAKE/codex-args"
 while [ $# -gt 0 ]; do case "$1" in -m) model="$2"; shift ;; -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
 echo "$c" >> "$FAKE/calls"
 echo "$model" >> "$FAKE/models"
@@ -251,6 +252,36 @@ echo "$c"'''))
         self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
         self.assertIn("Claude Opus 5.5 (high) reviewed", (self.fake / "body.md").read_text())
         self.assertEqual(len(self.calls()), 1)
+
+    def test_approach_falls_back_before_push_without_counting_as_review(self) -> None:
+        self.git("commit", "-q", "--allow-empty", "-m", "local")
+        request = ("--done", "Keep small recordings attached")
+        (self.fake / "claude-fails").write_text("You've hit your weekly limit · resets Dec 19, 3pm (UTC)")
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Use the shared threshold"}))
+        r = self.review("--approach", *request)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        result = json.loads(r.stdout)
+        self.assertEqual(result["approach"], "Use the shared threshold")
+        self.assertIn("gpt-6.3-astra", result["reviewer"])
+        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.3-astra"])
+        brief = self.claude_calls()[0].split(" -- ", 1)[1].strip()
+        self.assertIn(request[1], brief)
+        self.assertEqual((self.fake / "codex-args").read_text().split(" -- ", 1)[1].strip(), brief)
+        self.assertEqual(self.review("--opus-first", *request).returncode, 2)
+        self.git("push", "-q", "origin", "main")
+        self.assertEqual(self.review("--approach", "--pr", "1", *request).returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+        self.answer([])
+        (self.fake / "claude-fails").unlink()
+        full = self.review("--opus-first", *request)
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(json.loads(full.stdout)["findings"], [])
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_approach_stops_on_other_errors(self) -> None:
+        (self.fake / "claude-fails").write_text("connection lost")
+        self.assertEqual(self.review("--approach", "--done", "goal").returncode, 3)
+        self.assertEqual(self.calls(), [])
 
     def test_opus_first_only_uses_astra_on_limit(self) -> None:
         (self.fake / "claude-fails").write_text("disconnected")

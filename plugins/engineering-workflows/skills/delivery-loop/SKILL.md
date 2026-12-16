@@ -16,7 +16,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - Only the owner can explicitly skip review. Quote the instruction in the PR body. A changed head needs fresh evidence. After a provider interruption, resume in the same checkout with the same request and gate. Check local and remote state before repeating a write. Hand back uncertain work with the last checked commit and remaining findings.
 - Before code: decide where the change belongs: the component that already owns the data it needs, in any repo. Then at most 5 done lines that state outcomes, never mechanisms, and optionally a size budget (lines, files, new concepts), never a gate. Only the owner's own words settle a product decision; decide the rest yourself and report it.
 - A PR under review takes no new behavior. A new decision, second fix or new event becomes a new issue and PR.
-- Risky change, including one that re-derives data another component already serves or adds a heavy runtime dependency: two blind design sketches across the workspace; build the smaller one that meets the done lines.
+- Risky change, including one that re-derives data another component already serves or adds a heavy runtime dependency: two blind design sketches across the workspace; build the smaller one that meets the done lines. For a required Opus approach or design check use `codex-review.js <base> --approach --done "<brief>"`. For a direct Opus 5.5 high delegate hitting a usage limit, give the same brief to a fresh GPT-6.3 Astra high delegate. Only a usage limit permits this fallback. Name the actual reviewer in the PR.
 - A fix's test fails on the old code. The change deletes what it replaces.
 - Pass the latest requested outcomes to every role, separate from builder notes. Require evidence for each on the draft and any proposed fix. Never weaken a check or reverse requested behavior to satisfy a reviewer. Only the request can justify a changed expectation.
 - Run one independent review. Add another opinion on explicit `deep: true` or unresolved prior correctness risks. Size and simplification advice alone never trigger rewrites. Give concrete findings one fix pass. Independently verify local fixes before pushing. Unresolved correctness risks and failed required checks block readiness.
@@ -57,6 +57,13 @@ concurrency, persistence, protocols, security, dependencies, shared data or publ
 - Get two sketches from authors who cannot see each other's work, each a short list of what changes and what it adds.
   Each author may place the change in any repo or service the workspace has, not only the one where the symptom showed.
 - Build the smaller one that meets the done lines. No revision round. A real product trade-off goes to the owner.
+
+## Approach checks
+
+- When the repository requires an Opus check, run the marketplace's `scripts/codex-review.js <base> --approach --done "<brief>"`.
+  Supply the problem and outcomes. Include the proposed design for a pre-code check, or commit the diff locally first.
+  The check runs Opus 5.5 high, then GPT-6.3 Astra high only on a usage limit. Record the returned reviewer and decision.
+  A failed check stays incomplete. An approach recommendation never counts toward the independent PR review.
 
 ## Build
 
