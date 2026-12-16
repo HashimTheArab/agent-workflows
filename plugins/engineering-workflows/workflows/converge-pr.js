@@ -423,12 +423,13 @@ Return the exact checked head and one result per claim. For a revert confirm the
     if (claimed && !published) {
       if (protectedPaths.length) {
         // Git reports a changed submodule at its root, even when the frozen file is inside it.
-        const check = `const { resolve } = require('path')
-const paths = JSON.parse(process.argv[1]).map(p => resolve(p))
+        const check = `const { posix } = require('path')
+const key = p => posix.join('/', process.platform === 'darwin' ? p.normalize() : p, '/')
+const paths = JSON.parse(process.argv[1]).map(key)
 const changed = require('fs').readFileSync(0, 'utf8').split('\\0').filter(Boolean)
 for (const file of changed) {
-  const name = resolve(file)
-  if (paths.some(p => p === name || name.startsWith(p + '/') || p.startsWith(name + '/'))) process.exit(1)
+  const name = key(file)
+  if (paths.some(p => name.startsWith(p) || p.startsWith(name))) process.exit(1)
 }`
         const frozen = await sh('check acceptance files', `set -o pipefail; cd ${WTQ} && git --no-replace-objects diff --ignore-submodules=none --no-renames --name-only -z ${cx.head} ${head} | node -e ${q(check)} ${q(JSON.stringify(protectedPaths))}`, phase)
         if (frozen.exitCode !== 0) return { handBack: 'could not confirm frozen acceptance files are unchanged' }
