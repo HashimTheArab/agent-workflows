@@ -166,7 +166,7 @@ ${END}`
 // and reports a move during the write so the caller rewrites it as not ready.
 // A failed write is reported, never thrown.
 async function writeBody(text, head) {
-  const check = `p="$(${remote})" && { [ "$p" = ${q(head + ' ' + target)} ] || { echo "MOVED=$p"; exit 3; }; }`
+  const check = `p="$(${remote})" && { [ "$p" = ${q(head + ' ' + target + ' ' + BASE)} ] || { echo "MOVED=$p"; exit 3; }; }`
   const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `${clean} && test "$(git rev-parse HEAD)" = ${head} && ${check} && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null${head ? ` && ${check}` : ''} && echo WROTE`
   try {
     const w = await sh('write PR body', cmd, 'Bots')
@@ -227,7 +227,7 @@ if (!context) return { ready: false, roundsUsed: prior, handBack: 'cannot identi
 const identity = JSON.stringify([1, context, protectedPaths, PR, BASE, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain)" && test -z "$changes"'
-const remote = `gh pr view ${q(PR)} --json headRefOid,baseRefName -q '[.headRefOid, .baseRefName] | join(" ")'`
+const remote = `gh pr view ${q(PR)} --json headRefOid,baseRefName,baseRefOid -q '[.headRefOid, .baseRefName, .baseRefOid] | join(" ")'`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save() {
   const data = JSON.stringify({ identity, saved, first, risks, roundsUsed, interrupted })
@@ -250,7 +250,7 @@ if (resume) {
     const start = saved.primary.head
     const local = saved['bot fixer']?.head || saved['fixer r1']?.head || start
     if (![start, local, saved.published || start].every(h => /^[a-f0-9]{40}$/.test(h))) throw new Error()
-    const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && test "$(${remote})" = ${q((saved.published || start) + ' ' + target)}`, 'Review')
+    const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && test "$(${remote})" = ${q((saved.published || start) + ' ' + target + ' ' + BASE)}`, 'Review')
     if (check.exitCode !== 0) throw new Error()
     log(`Resuming ${state.interrupted}`)
   } catch { return { ready: false, roundsUsed: prior, handBack: 'interrupted review needs the same worktree, head, base, request and settings' } }
@@ -353,32 +353,6 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
     return missed.length ? { handBack: `${label} skipped ${missed.map((f) => f.id).join(', ')}` } : { by, head: fx.head }
   }
 
-  // Returns the findings a disposition reopens.
-  function triage(open, by) {
-    const reopened = [], start = [...fixed] // several findings may name the same fix
-    for (const f of open) {
-      const d = by.get(f.id)
-      if (d.correctness) f.correctness = true
-      const cause = d.causedBy
-      const orig = d.action === 'reverted' && start.find((x) => x.id === cause)
-      if (d.action === 'follow-up' && mandatory(f)) {
-        reopened.push({ ...f, mustFix: true, scenario: `${f.scenario} [fixer said ${d.action}: ${d.reason}]` })
-        by.set(f.id, { ...d, action: 'parked' })
-        continue
-      }
-      if (d.action === 'follow-up') followUps.push(`${brief(f)}: ${d.reason}`)
-      if (d.action === 'rejected' && !mandatory(f)) rejected.push(`${brief(f)}: ${d.reason}`)
-      if (d.action !== 'reverted') continue
-      // A fix that caused a new finding is reverted; its original finding is open again.
-      history.push(`${f.id} reverted ${cause}: ${d.reason}`)
-      if (!fixed.includes(orig)) continue
-      fixed.splice(fixed.indexOf(orig), 1)
-      if (mandatory(orig)) reopened.push({ ...orig, mustFix: true, scenario: `${orig.scenario} [fix reverted: ${d.reason}]` })
-      else followUps.push(`${brief(orig)}: fix reverted, ${d.reason}`)
-    }
-    return reopened
-  }
-
   // Verify fixes and reverts, and arbitrate rejected mandatory findings; the rest carries over.
   async function verify(r, open, by, phase = 'Review') {
     const claims = open.filter((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))
@@ -398,7 +372,6 @@ Return the exact checked head and one result per claim. For a revert confirm the
         throw new Error(`the candidate did not preserve the requested behavior or its checks: ${reason}`)
       }
       if (!validEvidence(checked.evidence) || results.size !== claims.length || checked.results.length !== claims.length || claims.some(f => !results.has(f.id))) throw new Error('incomplete verification of the candidate')
-      evidence(gatedHead, checked.evidence)
     }
     disputed.forEach((f, i) => {
       const v = must(verdicts[i], `arbiter ${f.id}`)
@@ -406,10 +379,19 @@ Return the exact checked head and one result per claim. For a revert confirm the
         throw new Error(`arbiter ${f.id} returned an invalid verdict or missing reason`)
       }
     })
+    if (claims.length) evidence(gatedHead, checked.evidence)
     const left = []
+    for (const f of open) {
+      const d = by.get(f.id)
+      if (d.action === 'follow-up') {
+        if (mandatory(f)) left.push({ ...f, mustFix: true, scenario: `${f.scenario} [fixer said ${d.action}: ${d.reason}]` })
+        else followUps.push(`${brief(f)}: ${d.reason}`)
+      } else if (d.action === 'rejected' && !mandatory(f)) rejected.push(`${brief(f)}: ${d.reason}`)
+    }
     for (const f of claims) {
       const c = results.get(f.id)
       if (c?.closed !== true || !c.reason?.trim()) left.push({ ...f, mustFix: true, title: `${f.title.replace(/ \(verification failed: .*\)$/, '')} (verification failed: ${oneLine(c?.reason || 'not checked')})` })
+      else if (by.get(f.id).action === 'reverted') left.push(f)
     }
     disputed.forEach((f, i) => {
       const v = verdicts[i]
@@ -438,13 +420,15 @@ Return the exact checked head and one result per claim. For a revert confirm the
       if (!out.includes(`GATED=${head}`)) throw new Error('wrong candidate gated')
     }
     gatedHead = head
-    const reopened = triage(open, by)
-    carried = [...open, ...reopened]
-    const left = [...await verify(r, open, by, phase), ...reopened]
-    if (left.length) {
-      carried = [...left, ...open.filter(f => by.get(f.id).action === 'fixed' && !left.some(l => l.id === f.id))]
-      return { handBack: 'findings still open after verification' }
+    for (const f of open) {
+      const d = by.get(f.id)
+      if (d.correctness) f.correctness = true
+      // Only mandatory draft fixes are eligible, so undoing one always blocks the bot batch.
+      if (d.action === 'reverted') history.push(`Local revert for ${f.id} reopens ${d.causedBy}: ${d.reason}`)
     }
+    const left = await verify(r, open, by, phase)
+    carried = [...left, ...open.filter(f => by.get(f.id).action === 'fixed' && !left.some(l => l.id === f.id))]
+    if (left.length) return { handBack: 'findings still open after verification' }
     if (claimed && !published) {
       // Git confirms the push. The PR can lag behind it, so check GitHub before reading or replying to bots.
       const push = await sh(`publish ${r}`, `set -o pipefail; ${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${head} &&
@@ -452,12 +436,12 @@ branch="$(gh pr view ${q(PR)} --json headRefName -q .headRefName)" && test -n "$
 dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 &&
 repo="$(gh pr view ${q(PR)} --json headRepository -q .headRepository.id)" && test -n "$repo" &&
 gh repo view "$dest" --json id,defaultBranchRef | jq -e --arg repo "$repo" --arg branch "$branch" '.id == $repo and (.defaultBranchRef.name | length > 0 and . != $branch)' >/dev/null &&
-test "$(${remote})" = ${q(before + ' ' + target)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
+test "$(${remote})" = ${q(before + ' ' + target + ' ' + BASE)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
 git push --no-follow-tags "$dest" "${head}:refs/heads/$branch" && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${head} &&
-${r === 'bots' ? `if test "$(${remote})" != ${q(head + ' ' + target)}; then echo PENDING; else echo PUBLISHED; fi` : 'echo PUBLISHED'}`, phase)
-      if (push.exitCode !== 0 || !/^(PUBLISHED|PENDING)$/m.test(push.output)) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
+echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`, phase)
+      if (push.exitCode !== 0 || !/^PUBLISHED$/m.test(push.output)) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
       saved.published = head
-      if (/^PENDING$/m.test(push.output)) interrupted = 'confirm bot head'
+      if (r === 'bots' && !push.output.split('\n').includes(head + ' ' + target + ' ' + BASE)) interrupted = 'confirm bot head'
     }
     for (const f of open) if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
     carried = []
@@ -497,7 +481,7 @@ scenario: $raw})`
   // with no review on it and why, the file of open bot threads, their count and the first PAGE.
   const botRead = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && f="$g/converge-bots.json" && t="$g/converge-bot-threads.json" && id="$(gh pr view ${q(PR)} --json id -q .id)" && s='' && for i in 1 2 3; do
 { gh api graphql --paginate -f query=${q(BOT_Q)} -f id="$id" > "$f.pages" && jq -s '. as $p | if any(.[]; .data.node.headRefOid != "${saved.published || gatedHead}") then error("the PR does not yet show the reviewed head") else . end | .[0] | .data.node.reviewThreads.nodes = [$p[].data.node.reviewThreads.nodes[]]' "$f.pages" > "$f" && s="$(jq -c ${q(BOT_STATE)} "$f")"; } 2> "$f.err" && break; s=''
-done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" > "$t" && echo "THREADHASH=$(git hash-object "$t")" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")" && jq -c '.[:${PAGE}][] | {id, thread, severity, file, line, title: .title[:80]}' "$t"`
+done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" > "$t" && echo "THREADHASH=$(jq -c 'map(del(.line))' "$t" | git hash-object --stdin)" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")" && jq -c '.[:${PAGE}][] | {id, thread, severity, file, line, title: .title[:80]}' "$t"`
   const say = (d, sha) => `${{ fixed: `Fixed in ${sha}`, reverted: `Reverted in ${sha}`, 'follow-up': 'Follow-up, not in this PR' }[d.action] || 'Not changed'}: ${d.reason}`.replace(/\s+/g, ' ')
   const w = await sh('read bots', botRead, 'Bots')
   const m = w.output.match(/REMOTE=(\w+)\s+SILENT=(.*)\s+THREADS=(.+?)\s+COUNT=(\d+)(?:\s|$)/)
@@ -521,7 +505,7 @@ done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" 
   if (fx.handBack) return result(fx)
   const { by } = fx, sha = reviewedHead, settled = open
   bots.push(...settled.map((f) => `${brief(f)}: ${say(by.get(f.id), sha)}${A.replyBots === true ? '' : ' (reply not posted: replyBots is off)'}`))
-  const rp = A.replyBots === true && settled.length && await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `t="$(jq -er --arg i ${f.id} '.[] | select(.id == $i) | .thread' ${q(file)})" && gh api graphql -f query=${q(BOT_M)} -f t="$t" -f b=${q(say(by.get(f.id), sha))} > /dev/null`).join(' && ')}`, 'Bots')
+  const rp = A.replyBots === true && settled.length && await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `t="$(jq -er --arg i ${f.id} '.[] | select(.id == $i) | .thread' ${q(file)})" && test "$(${remote})" = ${q(sha + ' ' + target + ' ' + BASE)} && gh api graphql -f query=${q(BOT_M)} -f t="$t" -f b=${q(say(by.get(f.id), sha))} > /dev/null`).join(' && ')}`, 'Bots')
   if (rp && rp.exitCode !== 0) throw new Error(`bot thread replies failed\n${rp.output.slice(-800)}`)
   // The bot read came before the bot fix, so it says nothing about the fixed head.
   bots.push(...(sha === botHead ? silent : [`Not read on ${sha}: the bot fix came after the bot read`]))
