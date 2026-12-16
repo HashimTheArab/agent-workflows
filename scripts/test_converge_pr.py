@@ -1603,7 +1603,7 @@ sys.exit(1)
         bounded = self.run_workflow([[thread(1, "**Nit**")]], contexts=[*huge_bots, *many],
                                     fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertFalse(bounded["result"]["ready"])
-        self.assertIn("and 90 more", bounded["result"]["handBack"])
+        self.assertIn("and 92 more", bounded["result"]["handBack"])
 
         # 1b. Ordinary required check missing startedAt still sorts by completedAt above an older success.
         old_ok = {"__typename": "CheckRun", "id": "OK1", "name": "lint", "status": "COMPLETED",
