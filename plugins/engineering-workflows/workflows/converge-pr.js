@@ -206,7 +206,7 @@ const result = async (extra) => {
 // Preflight verifies required tools, reviewer script, writable Git dir, clean checkout, origin push URL and PR head before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
-const fetched = await sh('fetch base', `for cmd in git node jq gh perl codex; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER_PATH} ] || { echo "reviewer script not found: ${REVIEWER_PATH}"; exit 1; }; set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
+const fetched = await sh('fetch base', `for cmd in git node jq gh perl codex; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER_PATH} ] || { echo "reviewer script not found: ${REVIEWER_PATH}"; exit 1; }; set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(gh pr view ${q(PR)} --json baseRefName -q .baseRefName)" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(gh pr view ${q(PR)} --json baseRefOid -q .baseRefOid)"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
@@ -232,7 +232,7 @@ const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return { ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' }
 const identity = JSON.stringify([1, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
-const clean = 'changes="$(git status --porcelain)" && test -z "$changes"'
+const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 const remote = `gh pr view ${q(PR)} --json headRefOid,baseRefName,baseRefOid -q '[.headRefOid, .baseRefName, .baseRefOid] | join(" ")'`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save() {
@@ -587,7 +587,11 @@ done; [ -n "$out" ] || { tail -c 500 "$f.err"; exit 1; }; printf 'CISTATE=%s\\n'
     ci = { ...next, hasRR: ci.hasRR || next.hasRR }
     interrupted = ''
   }
-  if (ci.failedReq?.length) return result({ handBack: `required check(s) failed on ${sha.slice(0, 12)}: ${ci.failedReq.join(', ')}` })
+  if (ci.failedReq?.length) {
+    interrupted = 'check CI'
+    const token = await save().catch(() => null)
+    return result({ handBack: `required check(s) failed on ${sha.slice(0, 12)}: ${ci.failedReq.join(', ')}`, resume: token })
+  }
   if (ci.pendingReq?.length) history.push(`Pending required checks on ${sha.slice(0, 12)}: ${ci.pendingReq.join(', ')}`)
   const out = await result({ ready: true })
   if (!out.ready || !ci.hasRR) return out

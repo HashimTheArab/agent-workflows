@@ -1528,6 +1528,15 @@ sys.exit(1)
         self.assertIn("required check(s) failed", failed["result"]["handBack"])
         self.assertIn("unit-tests", failed["result"]["handBack"])
         self.assertIn("Clean head: none yet", failed["result"]["review"])
+        self.assertTrue(failed["result"].get("resume"))
+        # Rerunning after the flaky required check turns green on the same SHA completes without re-reviewing.
+        pass_ctx = {**fail_ctx, "id": "C1_OK", "conclusion": "SUCCESS", "startedAt": "2026-12-16T01:05:00Z"}
+        recovered = self.run_workflow([[]], contexts=[CODERABBIT, pass_ctx, same_name_status],
+                                      body=(self.fake / "body.md").read_text())
+        self.assertTrue(recovered["result"]["ready"], recovered["result"])
+        self.assertNotIn("codex r1", recovered["calls"])
+        self.assertNotIn("read bots", recovered["calls"])
+        self.assertIn("check CI", recovered["calls"])
 
         pend_ctx = {"__typename": "CheckRun", "id": "C2", "name": "slow-e2e", "status": "IN_PROGRESS",
                     "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
