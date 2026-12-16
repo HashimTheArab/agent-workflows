@@ -124,6 +124,7 @@ The check fails unless the PR body's `Clean head:` line covers the current head,
 <summary>Standalone detached reviewer (<code>scripts/codex-review.js</code>)</summary>
 
 - [`scripts/codex-review.js`](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
+- For an optional design or approach check, run `node scripts/codex-review.js <base> --approach --done "<brief>"` on a clean checkout. Include a proposed design in the brief or commit the change locally. Opus 5.5 high runs first. Only a structured Opus error reporting a usage limit sends the same brief to GPT-6.3 Astra high. A generic HTTP 429, log output or an unknown error leaves the check incomplete. Name the returned `reviewer` and summarize the `approach` outside the PR's review section. Keep any example review markers quoted. The independent review is still required.
 - Both hosts run GPT-6.2 Sol primary; `--opus-first` remains available for explicit Opus-first CLI runs (with GPT-6.3 Astra fallback on usage limit).
 - Exit `75` means the detached worker is still active. Repeat the same command to collect its output. The cache includes the outcomes.
 - Use `converge-pr` for delivery, including small PRs.
@@ -134,7 +135,7 @@ The check fails unless the PR body's `Clean head:` line covers the current head,
 <summary>Idle worktree reuse and Linux I/O benchmark</summary>
 
 - Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`. The next review moves it into its own directory and switches to the requested commit, leaving unchanged files in place. Concurrent reviews get separate checkouts; if reuse fails or the checkout contains extra or modified files, the reviewer gets a fresh checkout.
-- Codex runs with `--ephemeral`; the review script keeps its logs and structured results under `<git-common-dir>/codex-review/` (or `opus-review/`).
+- Codex runs with `--ephemeral`; the review script keeps its logs and structured results under `<git-common-dir>/codex-review/`, `opus-review/` or `approach-review/`.
 - Reclaim the space between reviews with:
 
   ```bash

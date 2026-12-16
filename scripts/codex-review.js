@@ -29,33 +29,40 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (['--since', '--pr', '--wait', '--now', '--done'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
+  else if (a[i] === '--approach') o.approach = true
   else if (a[i] === '--opus-first') o.opusFirst = true
   else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
-if (o._.length !== 1) die(2, 'usage: codex-review <base> [--opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 
 const done = (o['--done'] || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+if (o.approach) {
+  if (!done.length || '--pr' in o || '--since' in o || o.last) die(2, '--approach requires --done and cannot record or re-review a PR')
+  o.opusFirst = true
+}
 if ((o['--pr'] || '--done' in o) && !done.length) die(2, 'supply the current request with --done before recording a review')
 const root = git('rev-parse', '--show-toplevel')
 const sha = (r) => git('rev-parse', '--verify', '--end-of-options', `${r}^{commit}`)
 // The worker (--now <head>) reviews the head its caller checked, even if the checkout has moved since.
 const head = o['--now'] ? sha(o['--now']) : git('rev-parse', 'HEAD')
 if (!o['--now'] && git('status', '--porcelain')) die(2, 'commit first: the checkout has uncommitted changes')
-if (!o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
+if (!o.approach && !o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
 const mergeBase = git('merge-base', '--all', base, head)
 if (!mergeBase || mergeBase.includes('\n')) die(2, 'review requires a unique merge base')
 const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 const request = done.length ? require('node:crypto').createHash('sha256').update(JSON.stringify(done)).digest('hex') : ''
-const dir = path.join(common, o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
+const dir = path.join(common, o.approach ? 'approach-review' : o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
 const FINDING = { type: 'object', additionalProperties: false, required: ['correctness', 'severity', 'file', 'line', 'title', 'scenario'], properties: { correctness: { type: 'boolean' }, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: { type: 'number' }, title: str, scenario: str } }
-const REVIEW = { type: 'object', additionalProperties: false, required: ['head', 'risky', 'risk', 'findings'], properties: { head: str, risky: { type: 'boolean' }, risk: str, findings: { type: 'array', items: FINDING } } }
+const REVIEW = o.approach
+  ? { type: 'object', additionalProperties: false, required: ['head', 'approach'], properties: { head: str, approach: str } }
+  : { type: 'object', additionalProperties: false, required: ['head', 'risky', 'risk', 'findings'], properties: { head: str, risky: { type: 'boolean' }, risk: str, findings: { type: 'array', items: FINDING } } }
 
-if (done.length) {
+if (!o.approach && done.length) {
   REVIEW.required.push('evidence')
   REVIEW.properties.evidence = { type: 'array', items: str }
 }
@@ -88,7 +95,10 @@ if (o['--now']) {
     removeTree()
     git('worktree', 'add', '-q', '--detach', '--force', tree, head)
   }
-  const prompt = `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
+  const prompt = o.approach ? `Assess the approach at ${head}. Only inspect and report. Never edit, commit, push, post or start another review.
+Read git diff ${base}...HEAD and the surrounding code. The brief may describe a proposed design before implementation.
+Problem and requested outcomes: ${JSON.stringify(done)}
+Is this the best way to solve the problem? Consider a simpler alternative. Return the full head SHA and a short recommendation in approach, with concrete reasons and trade-offs.` : `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
 ${since ? `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.` : `Read git diff ${base}...HEAD and the code around it.`}
 ${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
 Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as correctness findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
@@ -100,7 +110,11 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   fs.writeFileSync(at('prompt.md'), prompt)
   fs.writeFileSync(at('schema.json'), JSON.stringify(REVIEW))
   // An empty, prose or wrong-commit answer is no review.
-  const usable = (v) => v && v.head === head && typeof v.risky === 'boolean' && (!done.length || (Array.isArray(v.evidence) && v.evidence.length === done.length && v.evidence.every(e => typeof e === 'string' && e.trim()))) && Array.isArray(v.findings) && v.findings.every((f) => typeof f?.correctness === 'boolean') ? v : null
+  const usable = (v) => {
+    if (v?.head !== head) return null
+    if (o.approach) return typeof v.approach === 'string' && v.approach.trim() ? v : null
+    return typeof v.risky === 'boolean' && (!done.length || (Array.isArray(v.evidence) && v.evidence.length === done.length && v.evidence.every(e => typeof e === 'string' && e.trim()))) && Array.isArray(v.findings) && v.findings.every((f) => typeof f?.correctness === 'boolean') ? v : null
+  }
   const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
   const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
   const codex = (model, name) => {
@@ -124,6 +138,14 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     fs.closeSync(log)
     const response = parse(c.stdout)
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
+    if (o.approach) {
+      if (c.error || c.signal || response?.is_error !== true || typeof response.result !== 'string') return { result, limited: false }
+      const message = response.result.trim().replace(/ · resets [^\r\n]+$/i, '')
+      const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
+      const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
+      const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
+      return { result, limited: usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(response.result.trim()) }
+    }
     const error = response?.is_error ? response.result : response ? '' : c.stdout
     return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
   }
@@ -136,12 +158,15 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   if (!r || !moveTree(tree, idle)) removeTree()
   if (!r) die(3, `no usable review${limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
-  console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+  if (o.approach) {
+    const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Resume:|<!-- converge-pr:review:)/gm, '> $&')
+    console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
+  } else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
 }
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ' approach-v3' : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -158,7 +183,7 @@ if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another re
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   for (const f of ['exit', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach'] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
