@@ -166,10 +166,11 @@ ${END}`
 // and reports a move during the write so the caller rewrites it as not ready.
 // A failed write is reported, never thrown.
 async function writeBody(text, head) {
-  const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `${clean} && test "$(git rev-parse HEAD)" = ${head} && p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; } && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null${head ? ` && p="$(gh pr view ${q(PR)} --json headRefOid -q .headRefOid)" && { [ "$p" = ${head} ] || { echo "MOVED=$p"; exit 3; }; }` : ''} && echo WROTE`
+  const check = `p="$(${remote})" && { [ "$p" = ${q(head + ' ' + target)} ] || { echo "MOVED=$p"; exit 3; }; }`
+  const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `${clean} && test "$(git rev-parse HEAD)" = ${head} && ${check} && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh pr view ${q(PR)} --json body -q .body | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && gh pr edit ${q(PR)} --body-file "$o.new" > /dev/null${head ? ` && ${check}` : ''} && echo WROTE`
   try {
     const w = await sh('write PR body', cmd, 'Bots')
-    return { ok: w.exitCode === 0 && /WROTE/.test(w.output), moved: w.output.match(/^MOVED=(\w+)\s*$/m)?.[1] }
+    return { ok: w.exitCode === 0 && /WROTE/.test(w.output), moved: w.output.match(/^MOVED=(.+)$/m)?.[1] }
   } catch { return { ok: false } }
 }
 const result = async (extra) => {
@@ -179,7 +180,7 @@ const result = async (extra) => {
   if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
   let w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
-    Object.assign(r, { ready: false, handBack: `the PR head moved to ${w.moved} after the review of ${r.reviewedHead}` })
+    Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })
     r.review = section(r)
     w = await writeBody(r.review)
   }
@@ -202,9 +203,13 @@ const result = async (extra) => {
 // The bot phase needs jq; a missing one must fail before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
-const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; set -o pipefail; cd ${WTQ} && function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'converge-gate-*.ok' -delete; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } index($0, "] [correctness] ") || (rem && index($0, ": [correctness] ")) { print "PRIOR=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const fetched = await sh('fetch base', `command -v jq > /dev/null || { echo 'jq is not installed'; exit 1; }; set -o pipefail; cd ${WTQ} && function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
+target="$(gh pr view ${q(PR)} --json baseRefName -q .baseRefName)" && test -n "$target" &&
+if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(gh pr view ${q(PR)} --json baseRefOid -q .baseRefOid)"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
+echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(gh pr view ${q(PR)} --json body -q .body)" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'converge-gate-*.ok' -delete; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } index($0, "] [correctness] ") || (rem && index($0, ": [correctness] ")) { print "PRIOR=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
 const BASE = fetched.output.match(/^BASE=([0-9a-f]{40})\s*$/m)?.[1]
-let first = fetched.exitCode === 0 && BASE && /^COUNT=/m.test(fetched.output) ? counted(fetched.output, 'fetch base') : null
+let first = fetched.exitCode === 0 && target && BASE && /^COUNT=/m.test(fetched.output) ? counted(fetched.output, 'fetch base') : null
 if (!first) return { ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` }
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
@@ -219,10 +224,10 @@ let risks = fetched.output.split('\n').flatMap((l) => {
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return { ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' }
-const identity = JSON.stringify([1, context, protectedPaths, PR, BASE, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots])
+const identity = JSON.stringify([1, context, protectedPaths, PR, BASE, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain)" && test -z "$changes"'
-const remote = `gh pr view ${q(PR)} --json headRefOid -q .headRefOid`
+const remote = `gh pr view ${q(PR)} --json headRefOid,baseRefName -q '[.headRefOid, .baseRefName] | join(" ")'`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save() {
   const data = JSON.stringify({ identity, saved, first, risks, roundsUsed, interrupted })
@@ -245,7 +250,7 @@ if (resume) {
     const start = saved.primary.head
     const local = saved['bot fixer']?.head || saved['fixer r1']?.head || start
     if (![start, local, saved.published || start].every(h => /^[a-f0-9]{40}$/.test(h))) throw new Error()
-    const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && test "$(${remote})" = ${saved.published || start}`, 'Review')
+    const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && test "$(${remote})" = ${q((saved.published || start) + ' ' + target)}`, 'Review')
     if (check.exitCode !== 0) throw new Error()
     log(`Resuming ${state.interrupted}`)
   } catch { return { ready: false, roundsUsed: prior, handBack: 'interrupted review needs the same worktree, head, base, request and settings' } }
@@ -403,7 +408,6 @@ Return the exact checked head and one result per claim. For a revert confirm the
     for (const f of claims) {
       const c = results.get(f.id)
       if (c?.closed !== true || !c.reason?.trim()) left.push({ ...f, mustFix: true, title: `${f.title.replace(/ \(verification failed: .*\)$/, '')} (verification failed: ${oneLine(c?.reason || 'not checked')})` })
-      else if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
     }
     disputed.forEach((f, i) => {
       const v = verdicts[i]
@@ -420,7 +424,8 @@ Return the exact checked head and one result per claim. For a revert confirm the
     const { by, head } = fx
     const claimed = open.some(f => ['fixed', 'reverted'].includes(by.get(f.id).action))
     if (claimed !== (head !== before)) return { handBack: `${label} claims do not match the commit` }
-    const published = r === 1 && saved.published === head
+    // A published bot commit also covers the first batch.
+    const published = saved.published && (r === 1 || saved.published === head)
     if (claimed && !published) {
       if (protectedPaths.length) {
         const paths = protectedPaths.map(p => q(`:(literal)${p}`)).join(' ')
@@ -433,20 +438,30 @@ Return the exact checked head and one result per claim. For a revert confirm the
     gatedHead = head
     const reopened = triage(open, by)
     carried = [...open, ...reopened]
-    carried = [...await verify(r, open, by, phase), ...reopened]
-    if (carried.length) return { handBack: 'findings still open after verification' }
-    if (claimed && !published) {
-      // Push only the verified object, never whatever happens to be HEAD at push time.
-      const push = await sh(`publish ${r}`, `set -o pipefail; ${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${head} && test "$(${remote})" = ${before} &&
-branch="$(gh pr view ${q(PR)} --json headRefName -q .headRefName)" && test -n "$branch" && test "$branch" != ${q(BASE_ARG)} && git check-ref-format "refs/heads/$branch" &&
-dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 &&
-repo="$(gh pr view ${q(PR)} --json headRepository -q .headRepository.id)" && test -n "$repo" && test "$(gh repo view "$dest" --json id -q .id)" = "$repo" &&
-test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} && git push "$dest" "${head}:refs/heads/$branch" && test "$(${remote})" = ${head} && echo PUBLISHED`, phase)
-      if (push.exitCode !== 0 || !/^PUBLISHED$/m.test(push.output)) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
-      saved.published = head
+    const left = [...await verify(r, open, by, phase), ...reopened]
+    if (left.length) {
+      carried = [...left, ...open.filter(f => by.get(f.id).action === 'fixed' && !left.some(l => l.id === f.id))]
+      return { handBack: 'findings still open after verification' }
     }
+    if (claimed && !published) {
+      // Git confirms the push. The PR can lag behind it, so check GitHub before reading or replying to bots.
+      const push = await sh(`publish ${r}`, `set -o pipefail; ${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${head} &&
+branch="$(gh pr view ${q(PR)} --json headRefName -q .headRefName)" && test -n "$branch" && test "$branch" != ${q(target)} && git check-ref-format "refs/heads/$branch" &&
+dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 &&
+repo="$(gh pr view ${q(PR)} --json headRepository -q .headRepository.id)" && test -n "$repo" &&
+gh repo view "$dest" --json id,defaultBranchRef | jq -e --arg repo "$repo" --arg branch "$branch" '.id == $repo and (.defaultBranchRef.name | length > 0 and . != $branch)' >/dev/null &&
+test "$(${remote})" = ${q(before + ' ' + target)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
+git push --no-follow-tags "$dest" "${head}:refs/heads/$branch" && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${head} &&
+${r === 'bots' ? `if test "$(${remote})" != ${q(head + ' ' + target)}; then echo PENDING; else echo PUBLISHED; fi` : 'echo PUBLISHED'}`, phase)
+      if (push.exitCode !== 0 || !/^(PUBLISHED|PENDING)$/m.test(push.output)) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
+      saved.published = head
+      if (/^PENDING$/m.test(push.output)) interrupted = 'confirm bot head'
+    }
+    for (const f of open) if (by.get(f.id).action === 'fixed') fixed.push({ ...f, test: by.get(f.id).test || 'none' })
+    carried = []
     reviewedHead = head
     history.push(`Verified ${head.slice(0, 12)}`)
+    if (interrupted) throw new Error('published the bot fix but could not confirm the PR head before replying')
     return { by }
   }
 
@@ -474,18 +489,21 @@ note: (if $h == null then "no result on the head yet" elif $h.pending then "stil
 | {id: "B\\(.key + 1)", thread: $t.id, file: $t.path, line: ($t.line // 0),
 severity: (if ($top | test("(\\\\*\\\\*|_)\\\\s*([^\\\\w*_\\\\s]+\\\\s+)?(Critical|Major)\\\\s*(\\\\*\\\\*|_)")) or ($sev | IN("Critical", "High")) then "P1" elif $top | test("(\\\\*\\\\*|_)\\\\s*([^\\\\w*_\\\\s]+\\\\s+)?(Nitpick|Trivial)\\\\s*(\\\\*\\\\*|_)") then "P3" else "P2" end),
 title: ([$b | splits("\\n") | select(test("^\\\\s*(\\\\*\\\\*[^*]+\\\\*\\\\*|#+ .+)\\\\s*$"))][0] // ($b | split("\\n")[0]) | gsub("[*#]"; "") | ltrimstr(" ")),
-scenario: "\\($b[:250]) [full comment: thread \\($t.id) in \\($f)]"})`
+scenario: $raw})`
   const BOT_M = 'mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}} resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
   // One snapshot of the PR, retried at once on a failed query or pages from different heads. Prints the PR head, the bots
   // with no review on it and why, the file of open bot threads, their count and the first PAGE.
   const botRead = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && f="$g/converge-bots.json" && t="$g/converge-bot-threads.json" && id="$(gh pr view ${q(PR)} --json id -q .id)" && s='' && for i in 1 2 3; do
-{ gh api graphql --paginate -f query=${q(BOT_Q)} -f id="$id" > "$f.pages" && jq -s '. as $p | if ([.[].data.node.headRefOid] | unique | length) != 1 then error("the head moved between pages") else . end | .[0] | .data.node.reviewThreads.nodes = [$p[].data.node.reviewThreads.nodes[]]' "$f.pages" > "$f" && s="$(jq -c ${q(BOT_STATE)} "$f")"; } 2> "$f.err" && break; s=''
-done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c --arg f "$f" ${q(BOT_JQ)} "$f" > "$t" && echo "THREADHASH=$(git hash-object "$t")" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")" && jq -c '.[:${PAGE}][] | {id, thread, severity, file, line, title: .title[:80]}' "$t"`
+{ gh api graphql --paginate -f query=${q(BOT_Q)} -f id="$id" > "$f.pages" && jq -s '. as $p | if any(.[]; .data.node.headRefOid != "${saved.published || gatedHead}") then error("the PR does not yet show the reviewed head") else . end | .[0] | .data.node.reviewThreads.nodes = [$p[].data.node.reviewThreads.nodes[]]' "$f.pages" > "$f" && s="$(jq -c ${q(BOT_STATE)} "$f")"; } 2> "$f.err" && break; s=''
+done; [ -n "$s" ] || { tail -c 500 "$f.err"; exit 1; }; jq -c ${q(BOT_JQ)} "$f" > "$t" && echo "THREADHASH=$(git hash-object "$t")" && echo "REMOTE=$(jq -r .data.node.headRefOid "$f")" && echo "SILENT=$(jq -c '[.[] | select(.note) | "\\(.name): \\(.note)"]' <<<"$s")" && echo "THREADS=$t" && echo "COUNT=$(jq length "$t")" && jq -c '.[:${PAGE}][] | {id, thread, severity, file, line, title: .title[:80]}' "$t"`
   const say = (d, sha) => `${{ fixed: `Fixed in ${sha}`, reverted: `Reverted in ${sha}`, 'follow-up': 'Follow-up, not in this PR' }[d.action] || 'Not changed'}: ${d.reason}`.replace(/\s+/g, ' ')
   const w = await sh('read bots', botRead, 'Bots')
   const m = w.output.match(/REMOTE=(\w+)\s+SILENT=(.*)\s+THREADS=(.+?)\s+COUNT=(\d+)(?:\s|$)/)
-  if (w.exitCode !== 0 || !m) throw new Error(`bot read failed\n${w.output.slice(-800)}`)
-  if (m[1] !== gatedHead) return result({ handBack: `the PR head is ${m[1]}, not the reviewed ${gatedHead}` })
+  if (w.exitCode !== 0 || !m) {
+    if (saved.published) interrupted = 'read bots'
+    throw new Error(`bot read failed\n${w.output.slice(-800)}`)
+  }
+  if (m[1] !== (saved.published || gatedHead)) return result({ handBack: `unexpected PR head ${m[1]}` })
   const silent = JSON.parse(m[2])
   const file = m[3].trim(), threads = await readAll('read bot threads', file, '.', w.output.split('\n').filter((l) => l.startsWith('{"id"')), Number(m[4]), '{id, thread, severity, file, line, title: .title[:80]}', 'Bots')
   if (threads.some((t, i) => t.id !== `B${i + 1}`)) throw new Error(`bot threads: read ${threads.map((t) => t.id).join(' ')} of ${m[4]}`)
