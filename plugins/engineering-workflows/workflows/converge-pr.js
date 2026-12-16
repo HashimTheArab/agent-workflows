@@ -339,11 +339,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       if (typeof d.correctness !== 'boolean') return { handBack: `${label} omitted correctness` }
       if (!FIXED.properties.dispositions.items.properties.action.enum.includes(d.action)) return { handBack: `${label} returned an invalid action` }
       if (d.action === 'reverted' && !fixed.some(f => f.id === d.causedBy)) {
-        if (!fixed.length) return { handBack: `${label} reverted ${d.id} without an earlier verified fix` }
-        const answer = await opus(`Read only. In ${WT} inspect git diff ${reviewedHead}..${fx.head}. Which verified fix, if any, did this edit fully undo? ${JSON.stringify(d)}
-Eligible fixes: ${JSON.stringify(fixed)}. Return its exact id or an empty string if none or ambiguous. Do not edit the code.`, `attribute ${d.id}`, obj({ causedBy: str }), phase)
-        if (!fixed.some(f => f.id === answer.causedBy)) return { handBack: `${label} reverted ${d.id} without naming a valid fix id` }
-        d.causedBy = answer.causedBy
+        return { handBack: `${label} reverted ${d.id} without naming a valid fix id` }
       }
       by.set(d.id, d)
     }

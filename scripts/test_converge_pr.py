@@ -72,7 +72,6 @@ async function agent(prompt, { label, agentType, schema }) {
     if (S.garble && /^read bot/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
     return r
   }
-  if (label.startsWith('attribute ')) return { causedBy: S.attribute || '' }
   if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
   if (fx) {
     if (fx.commit) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow || 1} >> a.go && git add a.go && git -c user.name=t -c user.email=t@t commit -qm grow`)
@@ -223,7 +222,7 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def run_workflow(self, threads: list, fixers: dict | None = None, deep: dict | None = None,
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
-                     contexts: list | None = None, older: list | None = None, preserved: bool = True, attribute: str = "",
+                     contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, gated_head: dict | None = None, retarget: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
@@ -233,7 +232,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      "deep": args.pop("deepReview", False), **args},
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts,
-            "older": older or [], "preserved": preserved, "attribute": attribute, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
+            "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
             "retarget": retarget, "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
@@ -1207,15 +1206,20 @@ exec {shutil.which("git")} "$@"
         for i in range(1, 26):
             self.assertIn(f'"id": "C1.{i}"', out["prompts"]["fixer r1"])
 
-    def test_invalid_revert_can_only_repair_metadata(self) -> None:
-        out = self.run_workflow([[thread(1, "**Undo**")]], attribute="D1.1",
+    def test_invalid_revert_stops_before_verification_or_publication(self) -> None:
+        out = self.run_workflow([[thread(1, "**Undo**")]], replyBots=True,
                                 deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
                                         "bot fixer": {"commit": True, "dispositions": [disp("B1", "reverted", causedBy="wrong")]}})
         self.assertEqual(out["calls"].count("bot fixer"), 1)
-        self.assertIn("attribute B1", out["calls"])
+        self.assertNotIn("attribute B1", out["calls"])
+        self.assertNotIn("closure rbots", out["calls"])
         self.assertNotIn("publish bots", out["calls"])
-        self.assertEqual([f["id"] for f in out["result"]["open"]], ["D1.1"])
+        self.assertIn("without naming a valid fix id", out["result"]["handBack"])
+        self.assertEqual([f["id"] for f in out["result"]["open"]], ["B1"])
+        self.assertEqual(self.mutations(), [])
         self.assertEqual(self.head("work"), self.head("HEAD~1"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -80,7 +80,7 @@ async function main() {
     try {
       const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
       fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
-      const readOnly = schema.properties.findings || schema.properties.causedBy
+      const readOnly = schema.properties.findings
       console.error(`${label} (${models[model]}, ${effort})`)
       child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', models[model],
         '-c', `model_reasoning_effort="${effort}"`, ...(readOnly ? ['--sandbox', 'read-only'] : []),

@@ -45,23 +45,16 @@ and Git directory. Node needs access to the gate, Git push, the network and `gh`
 not carry over. If a step lacks access, report the missing permission and leave the PR open. The runner prints JSON on
 stdout and exits with 0 when ready, 1 on handoff or 2 on a runner error.
 
-### Review rules
+See [delivery-loop](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#review) for arguments,
+review selection, finding dispositions and publication rules. The PR body records findings and the clean head.
 
-- Put the current request in the PR and in `done`, one outcome per line. Keep builder notes separate.
-  The independent reviewer checks the draft against each outcome. Risk, a prior correctness concern or
-  `deep: true` adds a second opinion. Size budgets and simplification suggestions are advisory.
-- One fixer handles blocking findings locally. Independent verification checks the full candidate against
-  the original outcomes, tests and draft. Pass `protectedPaths` as an array of repository-relative
-  files or directories to forbid any changes to frozen acceptance tests. Failed checks leave the
-  candidate local for inspection.
-  The runner pushes only a verified commit. It reads bot feedback once and applies the same safeguards.
-  The PR body records findings and `Clean head:` with the ready commit or `none yet`.
-- After an interrupted agent step, a `Resume:` marker identifies a private checkpoint in the worktree's Git
-  directory. Restore provider access and rerun with the same arguments. Changed inputs or unexpected
-  commits require reconciliation. Without a matching checkpoint, spent rounds stay spent.
-- [The detached reviewer](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
-  Codex uses `--opus-first`. Exit 75 means the worker is still active. Repeat the same command to collect it.
-  The cache includes the outcomes. Use the workflow for delivery, including small PRs.
+A `Resume:` marker identifies a private checkpoint in the worktree’s Git directory. Restore access and rerun
+with the same arguments and checkout once GitHub shows the pushed head. Changed inputs, base commits or
+unexpected head changes require reconciliation. Without a matching checkpoint, spent rounds stay spent.
+
+[The detached reviewer](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
+Codex uses `--opus-first`. Exit 75 means the worker is still active. Repeat the same command to collect it.
+The cache includes the outcomes. Use the workflow for delivery, including small PRs.
 
 Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`.
 The next review moves it into its own directory and switches to the requested commit, so unchanged files stay
@@ -80,8 +73,6 @@ requires a separate measurement.
 
 - Cut before code: at most five done lines and an optional size budget. Only the owner settles product decisions.
 - A PR under review takes no new behavior; new decisions become new PRs.
-- Review has one fix pass and independent verification. A P2 fix may only change, narrow or delete code.
-- Review bots are advisory. Repo rules add gates, device checks and rollout.
 - Skills stay short and do not restate what the host already does well.
 
 ## Install
