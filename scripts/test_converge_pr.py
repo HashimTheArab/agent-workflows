@@ -1555,12 +1555,68 @@ sys.exit(1)
         stale = self.snapshot([], [CODERABBIT])
         for n in (2, 3, 4):
             (self.fake / f"q{n}.json").write_text(stale)
-        out = self.run_workflow([[thread(1, "**Fix**")]], path=path,
+        out = self.run_workflow([[thread(1, "**Fix**")]], path=path, replyBots=True,
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertIn("check CI", out["calls"])
         self.assertFalse(out["result"]["ready"])
         self.assertIn("could not confirm CI status", out["result"]["handBack"])
         self.assertTrue(out["result"].get("resume"))
+        self.assertEqual(len(self.mutations()), 1)
+
+        # Resume after bot replies already resolved the threads: must jump to check CI without repeating bot replies.
+        for n in (2, 3, 4):
+            (self.fake / f"q{n}.json").unlink(missing_ok=True)
+        (self.fake / "n").unlink(missing_ok=True)
+        resumed = self.run_workflow([[]], path=path, replyBots=True, body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("read bots", resumed["calls"])
+        self.assertNotIn("reply to bot threads", resumed["calls"])
+        self.assertIn("check CI", resumed["calls"])
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_ci_guards_bound_metadata_handle_zsh_newlines_lagging_commits_and_rr_status_context(self) -> None:
+        # 1. 100 failed checks with 65-char names do not push THREADHASH out of the 6000-char tail.
+        many = [{"__typename": "CheckRun", "id": f"M{i}", "name": f"check-{i:03d}-" + "x" * 55,
+                 "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+                for i in range(100)]
+        bounded = self.run_workflow([[]], contexts=[CODERABBIT, *many])
+        self.assertFalse(bounded["result"]["ready"])
+        self.assertIn("and 80 more", bounded["result"]["handBack"])
+
+        # 2. Required StatusContext named "Review record" that failed is not hidden by a passing CheckRun named "Review record".
+        rr_status_fail = {"__typename": "StatusContext", "id": "RS1", "context": "Review record", "state": "FAILURE",
+                          "isRequired": True, "createdAt": "2026-12-16T01:00:00Z"}
+        rr_check_pass = {"__typename": "CheckRun", "id": "RC1", "name": "Review record", "status": "COMPLETED",
+                         "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2099-01-01T00:00:00Z"}
+        rr_ctx = self.run_workflow([[]], contexts=[CODERABBIT, rr_status_fail, rr_check_pass])
+        self.assertFalse(rr_ctx["result"]["ready"])
+        self.assertIn("required check(s) failed", rr_ctx["result"]["handBack"])
+        self.assertIn("Review record", rr_ctx["result"]["handBack"])
+
+        # 3. Multiline check name in zsh does not break CISTATE or silently pass.
+        if shutil.which("zsh"):
+            ml = {"__typename": "CheckRun", "id": "ML1", "name": "build\nmatrix", "status": "COMPLETED",
+                  "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+            zsh_out = self.run_workflow([[]], contexts=[CODERABBIT, ml], zsh=True)
+            self.assertFalse(zsh_out["result"]["ready"])
+            self.assertIn("build matrix", zsh_out["result"]["handBack"])
+
+        # 4. Lagging commits connection (headRefOid matches, but commits.nodes only has older commit) retries instead of assuming empty CI.
+        sleep_bin = self.tmp / "lagsleep"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+        lagging = json.dumps({"data": {"node": {"headRefOid": self.head(), "commits": {"nodes": [
+            {"commit": {"oid": "b" * 40, "statusCheckRollup": {"contexts": {"nodes": []}}}}
+        ]}, "reviewThreads": {"nodes": []}}}})
+        (self.fake / "n").unlink(missing_ok=True)
+        for n in (1, 2, 3):
+            (self.fake / f"q{n}.json").write_text(lagging)
+        lag_out = self.run_workflow([[]], path=path)
+        self.assertFalse(lag_out["result"]["ready"])
+        self.assertIn("bot read failed", lag_out["result"]["handBack"])
+        self.assertTrue(lag_out["result"].get("resume"))
 
     def test_review_record_check_waits_for_post_edit_pass_and_blocks_failure_or_pending(self) -> None:
         sleep_bin = self.tmp / "rrsleep"
