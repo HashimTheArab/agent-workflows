@@ -599,6 +599,13 @@ exec {real} "$@"
         saved = body.read_text()
         self.assertNotIn("Rounds used:", saved)
         start, end = "<!-- converge-pr:review:start -->", "<!-- converge-pr:review:end -->"
+        legacy = (saved[:saved.index(end)] +
+                  f"> Prior review — {CODEX_NAME} reviewed {previous} against {self.base}: 1 findings, 1 counted\n"
+                  f"> - P2 bug (a.go:3)\n{end}\n")
+        body.write_text(legacy)
+        retry = self.review("--pr", "1")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(body.read_text(), saved)
         record = "\nRounds used: 1 of 1. Ready.\nClean head: " + self.git("rev-parse", "HEAD") + "\n"
         replaced = saved[:saved.index(start)] + start + record + saved[saved.index(end):]
         body.write_text(replaced)
