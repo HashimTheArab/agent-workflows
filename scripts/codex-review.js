@@ -187,7 +187,7 @@ if (o['--pr']) {
     ...v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   ].join('\n')
   const summary = text => {
-    const title = text.match(/^(?:Codex|Claude).* reviewed [0-9a-f]{40} .*$/m)?.[0]
+    const title = text.match(/^(?:Codex|Claude).* reviewed [0-9a-f]{40} .*?\d+ findings, \d+ counted/m)?.[0]
     const rows = Array.from(text.matchAll(/^- \[(P[0-3])\] (.+)$/gm), ([, severity, finding]) => `> - ${severity} ${finding}`)
     return title && [`> Prior review — ${title}`, ...rows].join('\n')
   }

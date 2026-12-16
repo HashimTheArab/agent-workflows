@@ -450,7 +450,9 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         # The re-review needs a fixed head: on the reviewed one it would turn the same P2 into a clean head.
         first = (self.fake / "body.md").read_text()
-        self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        refused = self.review("--pr", "1", "--last")
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(json.loads(refused.stdout)["handoff"].count("P2 bug"), 1)
         self.assertEqual((self.fake / "body.md").read_text(), first)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -459,6 +461,9 @@ exec {real} "$@"
         handoff = json.loads(last.stdout)["handoff"]
         self.assertIn("| Prior 1 P2 bug (a.go:3) |", handoff)
         self.assertIn("| 1 P2 bug |", handoff)
+        retry = self.review("--pr", "1")
+        self.assertEqual(retry.returncode, 2)
+        self.assertEqual(json.loads(retry.stdout)["handoff"], handoff)
         body = (self.fake / "body.md").read_text()
         self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + " from ", body)
         # No third review follows.
