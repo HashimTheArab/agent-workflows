@@ -45,11 +45,11 @@ def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]
     if reviewed:
         # Ordinary target advances leave the reviewed diff unchanged. Retargeting can expose extra commits.
         def fork(base: str) -> list[str]:
-            return sorted(git(repo, "merge-base", "--all", commit, base, ok=(0, 1)).stdout.split())
+            return git(repo, "merge-base", "--all", commit, base, ok=(0, 1)).stdout.split()
 
         previous = fork(reviewed)
-        if not previous or previous != fork(bases[-1]):
-            return "the PR target changed the reviewed diff"
+        if len(previous) != 1 or previous != fork(bases[-1]):
+            return "the PR target does not share the unique reviewed merge base"
     return None
 
 

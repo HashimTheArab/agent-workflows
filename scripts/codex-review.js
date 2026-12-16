@@ -44,6 +44,8 @@ const head = o['--now'] ? sha(o['--now']) : git('rev-parse', 'HEAD')
 if (!o['--now'] && git('status', '--porcelain')) die(2, 'commit first: the checkout has uncommitted changes')
 if (!o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { encoding: 'utf8' }).stdout.trim() !== head) die(2, 'push first: HEAD is not its upstream')
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
+const mergeBase = git('merge-base', '--all', base, head)
+if (!/^[0-9a-f]{40}$/.test(mergeBase)) die(2, 'review requires a unique merge base')
 const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 const request = done.length ? require('node:crypto').createHash('sha256').update(JSON.stringify(done)).digest('hex') : ''
 const dir = path.join(common, o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
@@ -180,8 +182,8 @@ if (o['--pr']) {
   const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
   // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
-  const fork = (r) => spawnSync('git', ['merge-base', r, head], { encoding: 'utf8' }).stdout.trim()
-  if (!fork(pr.baseRefOid) || fork(pr.baseRefOid) !== fork(base)) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
+  if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), e = body.indexOf(END), old = s >= 0 && e > s ? body.slice(s, e + 1).join('\n') : ''
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
@@ -215,8 +217,9 @@ if (o['--pr']) {
   if (old !== section) write(next)
   const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
   if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) {
-    if (approved && current.body?.replace(/\r/g, '') === next) {
-      write(next.replace(section, section.replace(`Clean head: ${head}`, 'Clean head: none yet')))
+    // Do not consume a round or overwrite a newer review after a failed publication.
+    if (old !== section && current.body?.replace(/\r/g, '') === next) {
+      write(cleanBefore ? [...body.slice(0, s), ...body.slice(e + 1)].join('\n') : body.join('\n'))
     }
     die(2, 'PR moved while recording the review')
   }

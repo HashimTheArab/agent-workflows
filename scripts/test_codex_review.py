@@ -363,7 +363,11 @@ exec {real} "$@"
         written = (self.fake / "written").read_text()
         self.assertTrue(check(written, head, [original], str(self.wt))[0])
         self.assertFalse(check(written, head, [self.base], str(self.wt))[0])
-        self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+        gh.write_text(GH)
+        retry = self.review("--pr", "1", base=self.base)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue(check((self.fake / "body.md").read_text(), head, [self.base], str(self.wt))[0])
 
     def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
         self.answer([P2])

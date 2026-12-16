@@ -55,6 +55,14 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn(f"Clean head names {self.clean[:12]}", reason)
 
+    def test_criss_cross_history_has_no_unique_reviewed_diff(self) -> None:
+        left, right = self.clean, self.on_main("b.txt", "main\n")
+        tree = self.git("merge-tree", "--write-tree", left, right)
+        head = self.git("commit-tree", tree, "-p", left, "-p", right, "-m", "left")
+        target = self.git("commit-tree", tree, "-p", right, "-p", left, "-m", "right")
+        body = f"Clean head: {head}\nReviewed base: {target}\n"
+        self.assertFalse(self.run_check(body, head, (target,))[0])
+
     def test_plain_merge_of_main_passes(self) -> None:
         body = f"Clean head: {self.clean}\nReviewed base: {self.git('rev-parse', 'main')}\n"
         self.on_main("b.txt", "main\n")
