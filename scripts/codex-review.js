@@ -144,7 +144,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
   const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
-  const isApproachLimit = (raw) => {
+  const isClaudeUsageLimit = (raw) => {
     if (typeof raw !== 'string' || !raw.trim()) return false
     const trimmed = raw.trim()
     const message = trimmed.replace(/ · resets [^\r\n]+$/i, '')
@@ -166,7 +166,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (r.ok) t3Caps = r.data
     return t3Caps
   }
-  const runViaT3 = async ({ driverKinds, model, allowAnyDriver = false, name, strictApproachLimit = false }) => {
+  const runViaT3 = async ({ driverKinds, model, allowAnyDriver = false, name }) => {
     const caps = await getT3Caps()
     const target = caps && t3.resolveTarget(caps, { driverKinds, model, effort: 'high', allowAnyDriver })
     if (!target) return null
@@ -209,9 +209,9 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
       fs.writeFileSync(answer, JSON.stringify(res.result))
       return { result: res.result, timedOut: false, limited: false }
     }
-    const limited = strictApproachLimit
-      ? (!res.timedOut && res.status !== 'completed' && isApproachLimit(res.text || res.error))
-      : (!res.timedOut && res.status !== 'completed' && limit.test(res.text || res.error || ''))
+    const limited = !res.timedOut && res.status !== 'completed' && (model === OPUS
+      ? ['failed', 'error'].includes(res.status) && isClaudeUsageLimit(res.text || res.error)
+      : limit.test(res.text || res.error || ''))
     return { result: null, timedOut: Boolean(res.timedOut), limited }
   }
   const codex = async (model, name) => {
@@ -227,7 +227,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     return { result, timedOut: timedOut(c), limited: !result && limit.test(read(at(`${name}.log`))) }
   }
   const opus = async () => {
-    const viaT3 = await runViaT3({ driverKinds: ['claudeAgent'], model: OPUS, allowAnyDriver: true, name: 'claude', strictApproachLimit: Boolean(o.approach) })
+    const viaT3 = await runViaT3({ driverKinds: ['claudeAgent'], model: OPUS, allowAnyDriver: true, name: 'claude' })
     if (viaT3) return viaT3
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
     // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
@@ -239,19 +239,19 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     fs.closeSync(log)
     const response = parse(c.stdout)
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
-    if (o.approach) {
-      if (c.error || c.signal || response?.is_error !== true || typeof response.result !== 'string') return { result, timedOut: timedOut(c), limited: false }
-      return { result, limited: isApproachLimit(response.result) }
-    }
-    const error = response?.is_error ? response.result : response ? '' : c.stdout
-    return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
+    const limited = !c.error && !c.signal && response?.is_error === true && isClaudeUsageLimit(response.result)
+    return { result, timedOut: timedOut(c), limited }
   }
   const primary = o.opusFirst ? await opus() : await codex(MODEL, 'codex')
   let reviewer = o.opusFirst ? 'opus' : 'codex'
   let review = primary
-  if (primary.limited) {
+  if (primary.limited && treeClean()) {
     reviewer = o.opusFirst ? 'astra' : 'claude'
     review = o.opusFirst ? await codex(ASTRA, reviewer) : await opus()
+    if (reviewer === 'claude' && review.limited && treeClean()) {
+      reviewer = 'astra'
+      review = await codex(ASTRA, reviewer)
+    }
   }
   const r = review.result
   if (!r || !treeClean() || !moveTree(tree, idle)) removeTree()

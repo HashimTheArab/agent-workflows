@@ -87,7 +87,7 @@ Record the returned reviewer and recommendation when the check succeeds.
   `done` (current PR outcomes, one per line, including compatibility and acceptance checks). Put rationale
   in `notes`. Use `protectedPaths` for an array of repository-relative files or directories to freeze.
   A path inside a submodule freezes its entire pinned commit.
-- Use `deep: true` to request another opinion; unresolved prior correctness findings also trigger it.
+- Use `deep: true` for another opinion; unresolved prior correctness findings also trigger it. For Opus with automatic quota fallback to Astra, start with `opusFirst: true` in the Codex launcher.
   Record the actual reviewer, including usage-limit fallbacks. Use `simplify-diff` on request.
 - Verify the entire change since the draft, including assertions and fixtures. A revert must identify
   the verified fix and reopen its original finding.
