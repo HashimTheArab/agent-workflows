@@ -47,6 +47,9 @@ if tool == "delegate_task":
     calls = fake / "t3-calls.jsonl"
     with calls.open("a") as f:
         f.write(json.dumps(payload) + "\\n")
+    if (fake / "reject-worktree").exists() and payload.get("isolation") == "worktree":
+        emit("isolation: worktree requires a git repository", is_error=True)
+        sys.exit(0)
     seq_file = fake / "seq"
     n = int(seq_file.read_text()) + 1 if seq_file.exists() else 1
     seq_file.write_text(str(n))
@@ -700,6 +703,83 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
                 proc.communicate(timeout=5)
         cancels = self.t3_cancels()
         self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
+
+    def test_worktree_isolation_falls_back_in_non_git_parent_workspace(self) -> None:
+        (self.fake / "reject-worktree").write_text("1")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.t3_calls()
+        self.assertEqual([c.get("isolation") for c in calls], ["worktree", None])
+
+    def test_unfenced_final_null_does_not_reuse_fenced_draft(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+const clean = JSON.stringify({{ head: 'a', risky: false, risk: 'none', evidence: ['ok'], findings: [] }})
+const v1 = t3.extractJson('Draft:\\n```json\\n' + clean + '\\n```\\nnull')
+const v2 = t3.extractJson('Draft:\\n```json\\n' + clean + '\\n```\\nUpdated:\\nnull')
+const v3 = t3.extractJson('Final:\\n```json\\n' + clean + '\\n```\\nDone.')
+console.log(JSON.stringify({{ v1, v2, v3 }}))
+"""
+        r = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+        out = json.loads(r.stdout)
+        self.assertIsNone(out["v1"])
+        self.assertIsNone(out["v2"])
+        self.assertIsNotNone(out["v3"])
+
+    def test_retry_after_late_launch_timeout_runs_fresh_attempt(self) -> None:
+        (self.fake / "slow-review").write_text("1.5")
+        (self.fake / "answer-claude-opus-5-5.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        r1 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 3)
+        self.assertIn("timed out after 1s", r1.stderr)
+        (self.fake / "slow-review").unlink()
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(json.loads(r2.stdout)["approach"], "Keep it small.")
+
+    def test_sigterm_keeps_unmatched_standalone_reviewer_detached(self) -> None:
+        no_codex = {"providers": [p for p in DEFAULT_CAPS["providers"] if p["driverKind"] != "codex"]}
+        (self.fake / "caps.json").write_text(json.dumps(no_codex))
+        (self.bin / "codex").write_text("""#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
+touch "$FAKE/cli-started"
+sleep 1.5
+h="$(git -C "$c" rev-parse HEAD)"
+sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
+touch "$FAKE/cli-finished"
+""")
+        (self.bin / "codex").chmod(0o755)
+        proc = subprocess.Popen(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not (self.fake / "cli-started").exists():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue((self.fake / "cli-started").exists(), "standalone reviewer did not start")
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        deadline = time.time() + 10
+        while time.time() < deadline and not (self.fake / "cli-finished").exists():
+            time.sleep(0.05)
+        self.assertTrue((self.fake / "cli-finished").exists(), "standalone reviewer was killed instead of staying detached")
 
 
 if __name__ == "__main__":

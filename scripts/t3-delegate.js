@@ -189,11 +189,13 @@ function matchesSchema(value, schema) {
   }
 }
 
+const PARSE_FAILED = Symbol('parse_failed')
+
 function tryParseJson(text) {
   try {
     return JSON.parse(text)
   } catch {
-    return null
+    return PARSE_FAILED
   }
 }
 
@@ -230,11 +232,22 @@ function extractJson(text, validate = () => true) {
   if (typeof text !== 'string' || !text.trim()) return null
   const trimmed = text.trim()
   const direct = tryParseJson(trimmed)
-  if (direct !== null) return validate(direct) ? direct : null
+  if (direct !== PARSE_FAILED) return direct !== null && validate(direct) ? direct : null
   const fence = [...trimmed.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)```/gi)].at(-1)
   const tail = fence ? trimmed.slice(fence.index + fence[0].length) : trimmed
-  const final = tryParseJson(fence && !/[{\[]/.test(tail) ? fence[1] : lastJsonBlock(tail))
-  return final !== null && validate(final) ? final : null
+  const tailTrim = tail.trim()
+  const tailLastLine = tailTrim ? tailTrim.split(/\r?\n/).at(-1).trim() : ''
+  const tailDirect = tailTrim ? tryParseJson(tailTrim) : PARSE_FAILED
+  const tailLineParsed = tailLastLine ? tryParseJson(tailLastLine) : PARSE_FAILED
+  const hasTailJson = Boolean(tailTrim && (/[{\[]/.test(tailTrim) || tailDirect !== PARSE_FAILED || tailLineParsed !== PARSE_FAILED))
+  const final = fence && !hasTailJson
+    ? tryParseJson(fence[1])
+    : tailDirect !== PARSE_FAILED
+      ? tailDirect
+      : /[{\[]/.test(tailTrim)
+        ? tryParseJson(lastJsonBlock(tail))
+        : tailLineParsed
+  return final !== PARSE_FAILED && final !== null && validate(final) ? final : null
 }
 
 function buildTaskPrompt(prompt, schema, { cwd, readOnly } = {}) {
@@ -284,15 +297,24 @@ function evaluateCompletedTask(status, validate) {
 async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister }) {
   const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
   const deadline = Date.now() + timeoutMs
-  const starting = callToolAsync('delegate_task', {
-    task: buildTaskPrompt(prompt, schema, { cwd, readOnly }),
-    target: { providerInstanceId: target.providerInstanceId, model: target.model, options: target.options },
-    role,
-    ...(readOnly && { isolation: 'worktree' }),
-    title,
-    mode: 'async',
-    clientRequestId: crypto.randomUUID(),
-  }, { env, timeout: Math.min(30000, timeoutMs) })
+  const launch = (extra) => {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return Promise.resolve({ ok: false, timedOut: true, error: `timed out after ${Math.round(timeoutMs / 1000)}s` })
+    return callToolAsync('delegate_task', {
+      task: buildTaskPrompt(prompt, schema, { cwd, readOnly }),
+      target: { providerInstanceId: target.providerInstanceId, model: target.model, options: target.options },
+      role,
+      ...extra,
+      title,
+      mode: 'async',
+      clientRequestId: crypto.randomUUID(),
+    }, { env, timeout: Math.min(30000, remaining) })
+  }
+  const starting = (async () => {
+    const first = await launch(readOnly ? { isolation: 'worktree' } : {})
+    if (!readOnly || first.ok || first.timedOut || !/worktree|not a git|git repository|no git/i.test(String(first.error || ''))) return first
+    return launch({})
+  })()
   let cancelled = false
   const cancel = async (reason) => {
     if (cancelled) return

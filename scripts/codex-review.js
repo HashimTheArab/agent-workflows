@@ -172,21 +172,27 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (!target) return null
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
-    const res = await t3.runTaskAsync({
-      target,
-      prompt,
-      schema: REVIEW,
-      role: o.approach ? 'design' : 'review',
-      title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${model})`,
-      cwd: tree,
-      readOnly: true,
-      timeoutMs: processDeadline.timeout,
-      validate: (v) => Boolean(usable(v)),
-      onCancelRegister: (cancel) => {
-        activeCancels.add(cancel)
-        return () => activeCancels.delete(cancel)
-      },
-    })
+    fs.writeFileSync(at('t3.active'), '1')
+    let res
+    try {
+      res = await t3.runTaskAsync({
+        target,
+        prompt,
+        schema: REVIEW,
+        role: o.approach ? 'design' : 'review',
+        title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${model})`,
+        cwd: tree,
+        readOnly: true,
+        timeoutMs: processDeadline.timeout,
+        validate: (v) => Boolean(usable(v)),
+        onCancelRegister: (cancel) => {
+          activeCancels.add(cancel)
+          return () => activeCancels.delete(cancel)
+        },
+      })
+    } finally {
+      fs.rmSync(at('t3.active'), { force: true })
+    }
     const logLines = [
       `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)}`,
       `taskId=${res.taskId || ''} status=${res.status || ''} ok=${res.ok}`,
@@ -253,7 +259,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     // The caller can report failure while a late launcher still owes us a task id.
     process.exitCode = 3
     console.error(o.approach ? `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}` : `no usable review: ${dir}`)
-    if (t3.isAvailable()) fs.writeFileSync(at('exit.tmp'), '3')
+    if (t3.isAvailable()) fs.writeFileSync(at('timed_out'), '3')
     return
   }
   if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
@@ -275,7 +281,7 @@ const lock = acquire(at('lock'))
 const same = read(at('key')) === key
 if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
-  for (const f of ['exit', 'exit.tmp', 'seen', 'out']) fs.rmSync(at(f), { force: true })
+  for (const f of ['exit', 'exit.tmp', 'timed_out', 't3.active', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
   const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
@@ -286,13 +292,17 @@ fs.closeSync(lock)
 if (t3.isAvailable() && worker > 1) {
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.once(sig, () => {
-      if (!read(at('exit'))) try { process.kill(-worker, sig) } catch {}
+      if (!read(at('exit')) && fs.existsSync(at('t3.active'))) try { process.kill(-worker, sig) } catch {}
       process.exit(sig === 'SIGINT' ? 130 : 143)
     })
   }
 }
 for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exit')); await sleep(2000)) {
-  if (read(at('exit.tmp')) === '3') die(3, read(at('log')).trim())
+  if (read(at('timed_out')) === '3') {
+    fs.writeFileSync(at('seen'), 'yes')
+    fs.rmSync(at('timed_out'), { force: true })
+    die(3, read(at('log')).trim())
+  }
   if (!alive()) await sleep(1000) // the exit file lands just after the process ends
   if (!alive() && !read(at('exit'))) fs.writeFileSync(at('exit'), '70')
   else if (Date.now() > until) die(75, `still running; run the same command again to keep waiting (log: ${at('log')})`)
