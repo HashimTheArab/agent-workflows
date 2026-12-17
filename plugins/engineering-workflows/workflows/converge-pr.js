@@ -247,11 +247,11 @@ const result = async (extra) => {
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER_PATH} ] || { echo "reviewer script not found: ${REVIEWER_PATH}"; exit 1; }
-command -v codex > /dev/null || node -e '
+command -v codex > /dev/null || ${host ? (host.resolveT3Target('sonnet') ? 'true' : 'false') : `node -e '
   const t3 = require("node:module").createRequire(process.argv[1])("./t3-delegate.js")
   const caps = t3.isAvailable() && t3.callToolSync("orchestrator_capabilities", {}).data
   if (!t3.resolveTarget(caps, { driverKinds: ["codex"], model: t3.SOL })) process.exit(1)
-' ${REVIEWER_PATH} 2>/dev/null || { echo "codex is not installed"; exit 1; }
+' ${REVIEWER_PATH} 2>/dev/null`} || { echo "codex is not installed"; exit 1; }
 set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && u="$(gh pr view ${q(PR)} --json url -q .url)" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(gh pr view ${q(PR)} --json baseRefName -q .baseRefName)" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(gh pr view ${q(PR)} --json baseRefOid -q .baseRefOid)"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
@@ -273,6 +273,11 @@ let risks = fetched.output.split('\n').flatMap((l) => {
   const w = l.match(/^PRIOR=- \S+ (P[0-3]) (.+?): \[correctness\] (.+)$/)
   return w ? [{ severity: w[1], file: w[2], title: w[2] === 'prior review' || w[3].endsWith(` (${w[2]})`) ? w[3] : `${w[3]} (${w[2]})` }] : []
 })
+
+if (host && (A.deep === true || risks.length) && !host.resolveT3Target('opus')) {
+  const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
+  if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: 0, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
+}
 
 const seedRisks = () => {
   for (const k of [...rows.keys()]) if (k.startsWith('R')) rows.delete(k)

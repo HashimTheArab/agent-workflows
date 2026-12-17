@@ -56,6 +56,10 @@ if tool == "delegate_task":
     if (fake / "slow-start").exists() and payload["role"] == "implementation":
         (fake / "t3-started").write_text(tid)
         time.sleep(0.6)
+    if (fake / "slow-review").exists():
+        time.sleep(float((fake / "slow-review").read_text()))
+    if (fake / "mutate-parent").exists():
+        Path("a.go").write_text("formatted")
     if (fake / "mutate-tree").exists():
         m = re.search(r"Work ONLY in ([^\\n]+?)\\. Use ", payload["task"])
         if m:
@@ -296,6 +300,25 @@ console.log(JSON.stringify(caps.providers.filter(p => p.canRunChildTask).map(p =
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertEqual((self.fake / "body.md").read_text(), prior)
 
+    def test_invalid_final_review_supersedes_clean_draft(self) -> None:
+        draft = (self.fake / "answer.json").read_text()
+        invalid = json.loads(draft)
+        invalid["findings"] = [{"correctness": True, "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}]
+        (self.fake / "answer.json").write_text(f"Draft\n```json\n{draft}\n```\nFinal\n{json.dumps(invalid)}")
+        r = subprocess.run(["node", str(CODEX_REVIEW), self.base, "--done", "one", "--pr", "1"],
+                           cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+
+    def test_final_json_fence_cannot_reuse_a_draft(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+const draft = '```json\\n{{"ok":true}}\\n```\\n'
+console.log(JSON.stringify(['null', '[]', '{{"ok":false}}', '{{', 'invalid'].map(final =>
+  t3.extractJson(draft + '```json\\n' + final + '\\n```', v => v.ok === true))))
+"""
+        self.assertEqual(json.loads(subprocess.check_output(["node", "-e", script])), [None] * 5)
+
     def test_nested_schema_rejects_extra_keys_and_invalid_enum(self) -> None:
         script = f"""
 const t3 = require({json.dumps(str(T3_MOD))})
@@ -341,6 +364,41 @@ console.log(JSON.stringify([{{severity: 'P1'}}, {{severity: 'P1', extra: 1}}, {{
         v = json.loads(r.stdout)
         self.assertEqual(v["reviewer"], "Claude Opus 5.5 (high; Codex was over its usage limit)")
 
+    def test_one_second_approach_polls_with_default_interval(self) -> None:
+        del self.env["T3_DELEGATE_POLL_MS"]
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "ok"}))
+        r = subprocess.run(["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
+                           cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["approach"], "ok")
+        self.assertFalse(self.t3_cancels())
+
+    def test_slow_launch_deadline_cancels_late_task(self) -> None:
+        (self.fake / "slow-review").write_text("1.5")
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+const start = Date.now()
+t3.runTaskAsync({{ target: {{}}, prompt: 'check', schema: {{}}, timeoutMs: 1000 }}).then(r =>
+  console.log(JSON.stringify([r.status, Date.now() - start])))
+"""
+        r = subprocess.run(["node", "-e", script], cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        status, elapsed = json.loads(r.stdout)
+        self.assertEqual(status, "timed_out")
+        self.assertLess(elapsed, 1400)
+        self.assertEqual(self.t3_cancels(), [{"taskId": "task-1", "reason": "timed out"}])
+
+    def test_approach_returns_before_late_launch_cleanup(self) -> None:
+        (self.fake / "slow-review").write_text("4")
+        r = subprocess.run(["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
+                           cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=4)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("timed out after 1s", r.stderr)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not self.t3_cancels():
+            time.sleep(0.05)
+        self.assertEqual(self.t3_cancels(), [{"taskId": "task-1", "reason": "timed out"}])
+
     def test_approach_check_cancels_t3_task_on_timeout(self) -> None:
         (self.fake / "hang").write_text("1")
         r = subprocess.run(
@@ -382,6 +440,15 @@ console.log(JSON.stringify([{{severity: 'P1'}}, {{severity: 'P1', extra: 1}}, {{
         v = json.loads(r2.stdout)
         self.assertEqual(v["reviewer"], "Codex (gpt-6.3-astra, high, Opus was over its usage limit)")
         self.assertEqual(v["approach"], "Keep it small.")
+
+    def test_parent_edit_invalidates_review(self) -> None:
+        (self.fake / "mutate-parent").touch()
+        r = subprocess.run(["node", str(CODEX_REVIEW), self.base, "--done", "one", "--pr", "1"],
+                           cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+        self.assertEqual((self.wt / "a.go").read_text(), "formatted")
+        self.assertEqual(self.t3_calls()[0]["isolation"], "worktree")
 
     def test_mutated_detached_tree_is_not_reused_as_idle(self) -> None:
         (self.fake / "mutate-tree").write_text("1")
@@ -484,6 +551,47 @@ esac
         self.assertEqual((self.fake / "body.md").read_text(), prior)
         self.assertEqual(self.t3_calls(), [])
 
+    def test_sol_only_deep_preflight(self) -> None:
+        args = self.prepare_workflow()
+        self.without_clis()
+        caps = json.loads((self.fake / "caps.json").read_text())
+        caps["providers"] = [caps["providers"][1]]
+        caps["providers"][0]["models"].pop(0)
+        (self.fake / "caps.json").write_text(json.dumps(caps))
+        r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["roundsUsed"], 0)
+        self.assertIn("codex is not installed", json.loads(r.stdout)["handBack"])
+        self.assertEqual(self.t3_calls(), [])
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+
+    def test_missing_astra_runs_standalone_despite_t3_opus(self) -> None:
+        args = self.prepare_workflow()
+        caps = json.loads((self.fake / "caps.json").read_text())
+        caps["providers"][1]["models"].pop(0)
+        (self.fake / "caps.json").write_text(json.dumps(caps))
+        (self.bin / "codex").write_text("""#!/bin/sh
+echo "$*" > "$FAKE/cli-called"
+while [ "$1" != -o ]; do shift; done
+echo '{"findings":[]}' > "$2"
+""")
+        r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["gpt-6.2-sol"])
+        self.assertIn("-m gpt-6.3-astra", (self.fake / "cli-called").read_text())
+
+    def test_sigterm_during_primary_review(self) -> None:
+        args = self.prepare_workflow()
+        (self.fake / "hang").touch()
+        try:
+            self.interrupt_workflow(args)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and not self.t3_cancels():
+                time.sleep(0.05)
+            self.assertEqual(self.t3_cancels(), [{"taskId": "task-1", "reason": "interrupted by SIGTERM"}])
+        finally:
+            (self.fake / "hang").unlink(missing_ok=True)
+
     def test_sigterm_during_fixer_startup(self) -> None:
         args = self.require_fix()
         (self.fake / "slow-start").touch()
@@ -493,10 +601,11 @@ esac
 
     def test_converge_pr_routes_agent_steps_through_t3_and_cancels_on_sigterm(self) -> None:
         args = self.prepare_workflow()
-        no_codex = {"providers": [p for p in DEFAULT_CAPS["providers"] if p["driverKind"] != "codex"]}
-        (self.fake / "caps.json").write_text(json.dumps(no_codex))
+        caps = json.loads((self.fake / "caps.json").read_text())
+        caps["providers"][1]["models"].pop()
+        (self.fake / "caps.json").write_text(json.dumps(caps))
         (self.fake / "hang").write_text("1")
-        # First codex-review call succeeds via standalone stub (since codexProxy was removed above); put a working codex stub.
+        # Only Sol needs the standalone CLI. Interrupt the delegated Astra review.
         (self.bin / "codex").write_text("""#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
 h="$(git -C "$c" rev-parse HEAD)"
@@ -505,8 +614,8 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         (self.bin / "codex").chmod(0o755)
         self.interrupt_workflow(args)
         calls = self.t3_calls()
-        self.assertEqual(calls[0]["target"]["providerInstanceId"], "claudeProxy")
-        self.assertEqual(calls[0]["target"]["model"], "claude-opus-5-5")
+        self.assertEqual(calls[0]["target"]["providerInstanceId"], "codexProxy")
+        self.assertEqual(calls[0]["target"]["model"], "gpt-6.3-astra")
         cancels = self.t3_cancels()
         self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
 

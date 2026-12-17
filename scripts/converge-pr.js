@@ -7,7 +7,6 @@ const { once } = require('node:events')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
 const models = { opus: 'gpt-6.3-astra', sonnet: t3.SOL }
-const t3FallbackModels = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' }
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -74,13 +73,8 @@ async function main() {
     const res = await t3.callToolAsync('orchestrator_capabilities', {})
     if (res.ok) t3Caps = res.data
   }
-  const resolveT3Target = (model, effort) => {
-    if (!t3Caps) return null
-    return t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model], effort })
-      || t3.resolveTarget(t3Caps, { driverKinds: ['claudeAgent'], model: t3FallbackModels[model], effort, allowAnyDriver: true })
-  }
-  const deepTarget = resolveT3Target('opus', 'high')
-  const host = { reviewer: path.join(__dirname, 'codex-review.js'), deep: deepTarget ? deepTarget.model : models.opus, sh: runShell }
+  const resolveT3Target = (model, effort) => t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model], effort })
+  const host = { reviewer: path.join(__dirname, 'codex-review.js'), deep: models.opus, resolveT3Target, sh: runShell }
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
@@ -120,6 +114,7 @@ async function main() {
               return () => activeCleanups.delete(fn)
             },
           })
+          if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
           if (res.ok) return res.result
           errTail = res.text || res.error || ''
           throw new Error(`${label} failed (${res.status}: ${res.error})`)

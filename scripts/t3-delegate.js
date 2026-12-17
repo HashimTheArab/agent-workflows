@@ -89,8 +89,9 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000 }
       resolve(res)
     }
     const timer = setTimeout(() => {
-      try { child.kill('SIGTERM') } catch {}
-      finish({ ok: false, error: `${toolName} timed out after ${timeout}ms` })
+      // A late launcher reply is the only way to cancel an accepted task.
+      if (toolName !== 'delegate_task') try { child.kill('SIGTERM') } catch {}
+      finish({ ok: false, timedOut: true, error: `${toolName} timed out after ${timeout}ms` })
     }, timeout)
     timer.unref()
     child.stdout.setEncoding('utf8')
@@ -98,7 +99,13 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000 }
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
     child.on('error', (err) => finish({ ok: false, error: err.message }))
-    child.on('close', (code) => finish(parseMcpOutput(stdout, stderr, code ?? 1)))
+    child.on('close', (code) => {
+      const reply = parseMcpOutput(stdout, stderr, code ?? 1)
+      if (done && toolName === 'delegate_task' && reply.data?.taskId) {
+        callToolSync('task_cancel', { taskId: reply.data.taskId, reason: 'timed out' }, { env, timeout: 10000 })
+      }
+      finish(reply)
+    })
     if (spec.input !== undefined) {
       child.stdin.on('error', () => {})
       child.stdin.end(spec.input)
@@ -190,8 +197,8 @@ function tryParseJson(text) {
   }
 }
 
-function findBalancedObjects(text) {
-  const candidates = []
+function lastJsonBlock(text) {
+  let candidate = ''
   let depth = 0, start = -1, inString = false, escaped = false
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
@@ -201,22 +208,22 @@ function findBalancedObjects(text) {
       else if (ch === '"') inString = false
       continue
     }
-    if (ch === '"') {
+    if (depth && ch === '"') {
       inString = true
-    } else if (ch === '{') {
+    } else if (ch === '{' || ch === '[') {
       if (depth === 0) start = i
       depth++
-    } else if (ch === '}') {
+    } else if (ch === '}' || ch === ']') {
       if (depth > 0) {
         depth--
         if (depth === 0 && start >= 0) {
-          candidates.push(text.slice(start, i + 1))
+          candidate = text.slice(start, i + 1)
           start = -1
         }
       }
     }
   }
-  return candidates
+  return depth ? null : candidate
 }
 
 function extractJson(text, validate = () => true) {
@@ -224,18 +231,10 @@ function extractJson(text, validate = () => true) {
   const trimmed = text.trim()
   const direct = tryParseJson(trimmed)
   if (direct !== null) return validate(direct) ? direct : null
-  const fenced = []
-  for (const m of trimmed.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)```/gi)) fenced.push(m[1].trim())
-  for (let i = fenced.length - 1; i >= 0; i--) {
-    const v = tryParseJson(fenced[i])
-    if (v !== null && validate(v)) return v
-  }
-  const objects = findBalancedObjects(trimmed)
-  for (let i = objects.length - 1; i >= 0; i--) {
-    const v = tryParseJson(objects[i])
-    if (v !== null && validate(v)) return v
-  }
-  return null
+  const fence = [...trimmed.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)```/gi)].at(-1)
+  const tail = fence ? trimmed.slice(fence.index + fence[0].length) : trimmed
+  const final = tryParseJson(fence && !/[{\[]/.test(tail) ? fence[1] : lastJsonBlock(tail))
+  return final !== null && validate(final) ? final : null
 }
 
 function buildTaskPrompt(prompt, schema, { cwd, readOnly } = {}) {
@@ -289,10 +288,11 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
     task: buildTaskPrompt(prompt, schema, { cwd, readOnly }),
     target: { providerInstanceId: target.providerInstanceId, model: target.model, options: target.options },
     role,
+    ...(readOnly && { isolation: 'worktree' }),
     title,
     mode: 'async',
     clientRequestId: crypto.randomUUID(),
-  }, { env })
+  }, { env, timeout: Math.min(30000, timeoutMs) })
   let cancelled = false
   const cancel = async (reason) => {
     if (cancelled) return
@@ -305,6 +305,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
   let polls = 0
   try {
     const start = await starting
+    if (start.timedOut) return { ok: false, timedOut: true, status: 'timed_out', error: start.error, text: '' }
     if (!start.ok || !start.data?.taskId) {
       return { ok: false, timedOut: false, status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
     }
@@ -324,7 +325,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       if (isTaskDone(cur)) return { ...evaluateCompletedTask(cur, check), taskId }
       const envPoll = Number(env.T3_DELEGATE_POLL_MS)
       const step = pollMs ?? (envPoll > 0 ? envPoll : (polls < 5 ? 2000 : 5000))
-      await sleepAsync(Math.min(step, remaining))
+      await sleepAsync(Math.min(step, remaining / 10))
       if (cancelled) return { ok: false, timedOut: false, status: 'cancelled', error: 'cancelled', text: '', taskId }
       if (Date.now() >= deadline) continue
       polls++

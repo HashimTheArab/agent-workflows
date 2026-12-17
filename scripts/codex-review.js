@@ -28,7 +28,7 @@ const run = (cmd, args, opts = {}) => {
 }
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
-const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+const { setTimeout: sleep } = require('node:timers/promises')
 function acquire(file) {
   const lock = fs.openSync(file, 'a')
   const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
@@ -194,7 +194,11 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
       res.text ? `--- summary ---\n${res.text}` : '',
     ].filter(Boolean).join('\n') + '\n'
     fs.writeFileSync(at(`${name}.log`), logLines)
-    if (!treeClean()) return { result: null, timedOut: res.timedOut, limited: false }
+    // A T3 child can still reach the original checkout by absolute path.
+    const parent = spawnSync('git', ['-C', root, 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none'], { encoding: 'utf8' })
+    if (!treeClean() || parent.status !== 0 || !parent.stdout.startsWith(`# branch.oid ${head}\n`) || /^[^#]/m.test(parent.stdout)) {
+      return { result: null, timedOut: res.timedOut, limited: false }
+    }
     if (res.ok && res.result) {
       fs.writeFileSync(answer, JSON.stringify(res.result))
       return { result: res.result, timedOut: false, limited: false }
@@ -245,7 +249,13 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   const r = review.result
   if (!r || !treeClean() || !moveTree(tree, idle)) removeTree()
-  if (o.approach && review.timedOut) die(3, `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}`)
+  if (review.timedOut && (o.approach || t3.isAvailable())) {
+    // The caller can report failure while a late launcher still owes us a task id.
+    process.exitCode = 3
+    console.error(o.approach ? `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}` : `no usable review: ${dir}`)
+    if (t3.isAvailable()) fs.writeFileSync(at('exit.tmp'), '3')
+    return
+  }
   if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
@@ -254,7 +264,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {
-
+;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
 const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
@@ -265,15 +275,25 @@ const lock = acquire(at('lock'))
 const same = read(at('key')) === key
 if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
-  for (const f of ['exit', 'seen', 'out']) fs.rmSync(at(f), { force: true })
+  for (const f of ['exit', 'exit.tmp', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
+const worker = Number(read(at('pid')))
 fs.closeSync(lock)
-for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exit')); sleep(2000)) {
-  if (!alive()) sleep(1000) // the exit file lands just after the process ends
+if (t3.isAvailable() && worker > 1) {
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.once(sig, () => {
+      if (!read(at('exit'))) try { process.kill(-worker, sig) } catch {}
+      process.exit(sig === 'SIGINT' ? 130 : 143)
+    })
+  }
+}
+for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exit')); await sleep(2000)) {
+  if (read(at('exit.tmp')) === '3') die(3, read(at('log')).trim())
+  if (!alive()) await sleep(1000) // the exit file lands just after the process ends
   if (!alive() && !read(at('exit'))) fs.writeFileSync(at('exit'), '70')
   else if (Date.now() > until) die(75, `still running; run the same command again to keep waiting (log: ${at('log')})`)
 }
@@ -359,6 +379,7 @@ if (o['--pr']) {
   fs.closeSync(bodyLock)
 } else if (since) printReview(JSON.parse(out))
 else console.log(out)
+})().catch((err) => die(2, err?.message || String(err)))
 }
 
 function printReview(v, reviews = [], findings = []) {
