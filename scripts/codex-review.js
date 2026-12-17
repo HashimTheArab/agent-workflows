@@ -31,15 +31,19 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
-  if (['--since', '--pr', '--wait', '--now', '--done'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
+  if (['--since', '--pr', '--wait', '--now', '--done', '--approach-timeout'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
   else if (a[i] === '--approach') o.approach = true
   else if (a[i] === '--opus-first') o.opusFirst = true
   else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
-if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 
 const done = (o['--done'] || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+const approachTimeout = Number(o['--approach-timeout'] ?? 300)
+if ('--approach-timeout' in o && (!o.approach || !Number.isInteger(approachTimeout) || approachTimeout < 1 || approachTimeout > 10800)) {
+  die(2, '--approach-timeout requires --approach and a whole number of seconds from 1 to 10800')
+}
 if (o.approach) {
   if (!done.length || '--pr' in o || '--since' in o || o.last) die(2, '--approach requires --done and cannot record or re-review a PR')
   o.opusFirst = true
@@ -120,15 +124,19 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
   const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
+  const processDeadline = o.approach
+    ? { timeout: approachTimeout * 1000, killSignal: 'SIGKILL' }
+    : { timeout: 3 * 3600000 }
+  const timedOut = (child) => child.error?.code === 'ETIMEDOUT'
   const codex = (model, name) => {
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
     const log = fs.openSync(at(`${name}.log`), 'w')
     const c = spawnSync('codex', ['exec', '--ephemeral', '--sandbox', 'read-only', '-m', model, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', answer, '--', prompt],
-      { stdio: ['ignore', 'ignore', log], timeout: 3 * 3600000 })
+      { stdio: ['ignore', 'ignore', log], ...processDeadline })
     fs.closeSync(log)
     const result = c.status === 0 ? usable(parse(read(answer))) : null
-    return { result, limited: !result && limit.test(read(at(`${name}.log`))) }
+    return { result, timedOut: timedOut(c), limited: !result && limit.test(read(at(`${name}.log`))) }
   }
   const opus = () => {
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
@@ -137,12 +145,12 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const c = spawnSync('claude', ['-p', '--model', OPUS, '--effort', 'high', '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
       '--restricted', '--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob,Bash',
       '--allowedTools', 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(git status:*)', '--', prompt],
-    { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', log], timeout: 3 * 3600000 })
+    { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', log], ...processDeadline })
     fs.closeSync(log)
     const response = parse(c.stdout)
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
     if (o.approach) {
-      if (c.error || c.signal || response?.is_error !== true || typeof response.result !== 'string') return { result, limited: false }
+      if (c.error || c.signal || response?.is_error !== true || typeof response.result !== 'string') return { result, timedOut: timedOut(c), limited: false }
       const message = response.result.trim().replace(/ · resets [^\r\n]+$/i, '')
       const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
       const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
@@ -152,15 +160,17 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const error = response?.is_error ? response.result : response ? '' : c.stdout
     return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
   }
-  const { result, limited } = o.opusFirst ? opus() : codex(MODEL, 'codex')
+  const primary = o.opusFirst ? opus() : codex(MODEL, 'codex')
   let reviewer = o.opusFirst ? 'opus' : 'codex'
-  let r = result
-  if (limited) {
+  let review = primary
+  if (primary.limited) {
     reviewer = o.opusFirst ? 'astra' : 'claude'
-    r = o.opusFirst ? codex(ASTRA, reviewer).result : opus().result
+    review = o.opusFirst ? codex(ASTRA, reviewer) : opus()
   }
+  const r = review.result
   if (!r || !moveTree(tree, idle)) removeTree()
-  if (!r) die(3, `no usable review${limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
+  if (o.approach && review.timedOut) die(3, `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}`)
+  if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
@@ -169,7 +179,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 }
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ' approach-v3' : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -186,7 +196,7 @@ if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another re
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   for (const f of ['exit', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach'] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }

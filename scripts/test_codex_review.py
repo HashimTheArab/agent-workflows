@@ -329,6 +329,13 @@ echo "$c"'''))
         self.assertEqual(self.review("--approach", "--done", "goal").returncode, 3)
         self.assertEqual(self.calls(), [])
 
+    def test_approach_timeout_keeps_the_check_incomplete(self) -> None:
+        (self.tmp / "bin" / "claude").write_text("#!/bin/sh\nexec sleep 30\n")
+        result = self.review("--approach", "--approach-timeout", "1", "--wait", "6", "--done", "goal")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("Claude Opus 5.5 (high) timed out after 1s", result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_approach_recognizes_explicit_opus_limits(self) -> None:
         (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Reuse the API"}))
         for error in ("You've hit your weekly Opus usage limit", "API Error: 429 Opus usage limit reached",
