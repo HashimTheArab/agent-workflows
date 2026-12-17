@@ -12,7 +12,7 @@ const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-const MODEL = 'gpt-6.2-sol', ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
+const MODEL = t3.SOL, ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
 const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
 const SMALL_LINES = 50
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
@@ -89,8 +89,10 @@ if (o['--now']) {
   }
   function reuseTree() {
     if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE || !moveTree(idle, tree)) return false
+    return spawnSync('git', ['-C', tree, 'switch', '-q', '--detach', head]).status === 0 && treeClean()
+  }
+  function treeClean() {
     const inTree = (...args) => spawnSync('git', ['-C', tree, ...args], { encoding: 'utf8', maxBuffer: 1 << 28 })
-    if (inTree('switch', '-q', '--detach', head).status !== 0) return false
     const tracked = inTree('ls-files', '-v', '-z')
     if (tracked.status !== 0 || tracked.stdout.split('\0').some((entry) => entry && !entry.startsWith('H '))) return false
     const nonEmpty = (p) => { try { return fs.readdirSync(path.join(tree, p)).length > 0 } catch { return true } }
@@ -171,13 +173,14 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
       res.text ? `--- summary ---\n${res.text}` : '',
     ].filter(Boolean).join('\n') + '\n'
     fs.writeFileSync(at(`${name}.log`), logLines)
+    if (!treeClean()) return { result: null, timedOut: res.timedOut, limited: false }
     if (res.ok && res.result) {
       fs.writeFileSync(answer, JSON.stringify(res.result))
       return { result: res.result, timedOut: false, limited: false }
     }
     const limited = strictApproachLimit
       ? (!res.timedOut && res.status !== 'completed' && isApproachLimit(res.text || res.error))
-      : (!res.timedOut && limit.test(res.text || res.error || ''))
+      : (!res.timedOut && res.status !== 'completed' && limit.test(res.text || res.error || ''))
     return { result: null, timedOut: Boolean(res.timedOut), limited }
   }
   const codex = (model, name) => {
@@ -220,10 +223,6 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     review = o.opusFirst ? codex(ASTRA, reviewer) : opus()
   }
   const r = review.result
-  const treeClean = () => {
-    const state = spawnSync('git', ['-C', tree, '-c', 'status.showStash=false', 'status', '--porcelain=v2', '--branch', '--ignored', '--untracked-files=all', '--ignore-submodules=none'], { encoding: 'utf8', maxBuffer: 1 << 28 })
-    return state.status === 0 && state.stdout.trim() === `# branch.oid ${head}\n# branch.head (detached)`
-  }
   if (!r || !treeClean() || !moveTree(tree, idle)) removeTree()
   if (o.approach && review.timedOut) die(3, `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}`)
   if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)

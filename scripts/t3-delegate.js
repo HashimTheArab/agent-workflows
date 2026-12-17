@@ -6,6 +6,7 @@
 const crypto = require('node:crypto')
 const { spawn, spawnSync } = require('node:child_process')
 
+const SOL = 'gpt-6.2-sol'
 const EFFORT_OPTION_IDS = ['reasoningEffort', 'effort', 'reasoning_effort', 'thought_level']
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'interrupted', 'timed_out'])
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -76,6 +77,8 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000 }
   const spec = mcpCommand(toolName, payload, env)
   return new Promise((resolve) => {
     const child = spawn(spec.cmd, spec.args, {
+      // A group signal must let the launcher return the task id for cancellation.
+      detached: toolName === 'delegate_task',
       stdio: [spec.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env: spec.env,
     })
@@ -111,6 +114,7 @@ function pickEffortOption(modelEntry, driverKind, effort) {
       const opt = modelEntry.options.find((o) => o?.id === id && (!Array.isArray(o.values) || o.values.includes(effort)))
       if (opt) return { [opt.id]: effort }
     }
+    if (modelEntry.options.some((o) => EFFORT_OPTION_IDS.includes(o?.id))) return {}
   }
   if (driverKind === 'codex') return { reasoningEffort: effort }
   if (driverKind === 'claudeAgent') return { effort }
@@ -129,15 +133,6 @@ function resolveTarget(caps, { driverKinds = [], model, effort = 'high', allowAn
         driverKind: exact.driverKind,
         model,
         options: pickEffortOption(findModel(exact), exact.driverKind, effort),
-      }
-    }
-    const withCatalog = matching.find((p) => (p.omittedModels || 0) > 0)
-    if (withCatalog) {
-      return {
-        providerInstanceId: withCatalog.providerInstanceId,
-        driverKind: withCatalog.driverKind,
-        model,
-        options: pickEffortOption(null, withCatalog.driverKind, effort),
       }
     }
   }
@@ -175,6 +170,7 @@ function matchesSchema(value, schema) {
       for (const k of req) {
         if (!Object.prototype.hasOwnProperty.call(value, k)) return false
       }
+      if (schema.additionalProperties === false && Object.keys(value).some(k => !Object.hasOwn(schema.properties || {}, k))) return false
       if (schema.properties) {
         for (const [k, propSchema] of Object.entries(schema.properties)) {
           if (Object.prototype.hasOwnProperty.call(value, k) && !matchesSchema(value[k], propSchema)) return false
@@ -228,7 +224,7 @@ function extractJson(text, validate = () => true) {
   if (typeof text !== 'string' || !text.trim()) return null
   const trimmed = text.trim()
   const direct = tryParseJson(trimmed)
-  if (direct !== null && validate(direct)) return direct
+  if (direct !== null) return validate(direct) ? direct : null
   const fenced = []
   for (const m of trimmed.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)```/gi)) fenced.push(m[1].trim())
   for (let i = fenced.length - 1; i >= 0; i--) {
@@ -245,8 +241,13 @@ function extractJson(text, validate = () => true) {
 
 function buildTaskPrompt(prompt, schema, { cwd, readOnly } = {}) {
   const header = []
-  if (cwd) {
+  if (cwd && !readOnly && schema?.properties?.results) {
+    header.push(`Verify ${cwd} without changing it. Create, modify and remove only the temporary detached worktree requested below. Use git -C with the appropriate worktree.`)
+  } else if (cwd) {
     header.push(`Work ONLY in ${cwd}. Use \`git -C ${JSON.stringify(cwd)}\` for git commands and do not inspect or modify files outside ${cwd}.`)
+  }
+  if (cwd && (schema?.properties?.results || schema?.properties?.dispositions || schema?.properties?.verdict)) {
+    header.push('You may also read the referenced finding reports in the Git directory, even when it is outside this checkout.')
   }
   if (readOnly) {
     header.push('Read-only step: never edit, create, or delete any file, never commit or push, and never start another workflow or delegate.')
@@ -283,7 +284,8 @@ function evaluateCompletedTask(status, validate) {
 }
 
 function runTaskSync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs }) {
-  const check = validate || ((v) => matchesSchema(v, schema))
+  const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
+  const deadline = Date.now() + timeoutMs
   const start = callToolSync('delegate_task', {
     task: buildTaskPrompt(prompt, schema, { cwd, readOnly }),
     target: { providerInstanceId: target.providerInstanceId, model: target.model, options: target.options },
@@ -300,11 +302,10 @@ function runTaskSync({ target, prompt, schema, role = 'review', title = 'Agent w
   const onSig = (sig) => { cancel(`interrupted by ${sig}`); process.exit(sig === 'SIGINT' ? 130 : 143) }
   process.once('SIGINT', onSig)
   process.once('SIGTERM', onSig)
-  const deadline = Date.now() + timeoutMs
   let polls = 0
   try {
     let cur = start.data
-    while (!isTaskDone(cur)) {
+    for (;;) {
       if (cur?.hasPendingQuestion || cur?.pendingApproval) {
         cancel('blocked on interactive prompt')
         return { ok: false, timedOut: false, status: 'blocked', error: 'delegated task blocked on question or approval', text: '', taskId }
@@ -314,18 +315,20 @@ function runTaskSync({ target, prompt, schema, role = 'review', title = 'Agent w
         cancel('timed out')
         return { ok: false, timedOut: true, status: 'timed_out', error: `timed out after ${Math.round(timeoutMs / 1000)}s`, text: '', taskId }
       }
+      if (isTaskDone(cur)) return { ...evaluateCompletedTask(cur, check), taskId }
       const envPoll = Number(env.T3_DELEGATE_POLL_MS)
       const step = pollMs ?? (envPoll > 0 ? envPoll : (polls < 5 ? 2000 : 5000))
       sleepSync(Math.min(step, remaining))
+      if (Date.now() >= deadline) continue
       polls++
-      const polled = callToolSync('task_status', { taskId }, { env })
+      const polled = callToolSync('task_status', { taskId }, { env, timeout: Math.max(1, Math.min(30000, deadline - Date.now())) })
+      if (Date.now() >= deadline) continue
       if (!polled.ok) {
         cancel('task_status failed')
         return { ok: false, timedOut: false, status: 'status_error', error: polled.error, text: polled.error, taskId }
       }
       cur = polled.data
     }
-    return { ...evaluateCompletedTask(cur, check), taskId }
   } finally {
     process.removeListener('SIGINT', onSig)
     process.removeListener('SIGTERM', onSig)
@@ -333,8 +336,9 @@ function runTaskSync({ target, prompt, schema, role = 'review', title = 'Agent w
 }
 
 async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister }) {
-  const check = validate || ((v) => matchesSchema(v, schema))
-  const start = await callToolAsync('delegate_task', {
+  const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
+  const deadline = Date.now() + timeoutMs
+  const starting = callToolAsync('delegate_task', {
     task: buildTaskPrompt(prompt, schema, { cwd, readOnly }),
     target: { providerInstanceId: target.providerInstanceId, model: target.model, options: target.options },
     role,
@@ -342,51 +346,56 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
     mode: 'async',
     clientRequestId: crypto.randomUUID(),
   }, { env })
-  if (!start.ok || !start.data?.taskId) {
-    return { ok: false, timedOut: false, status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
-  }
-  const taskId = start.data.taskId
   let cancelled = false
-  const cancel = (reason) => {
+  const cancel = async (reason) => {
     if (cancelled) return
     cancelled = true
-    callToolSync('task_cancel', { taskId, reason }, { env, timeout: 10000 })
+    // A signal can arrive after T3 accepted the request but before it returned the id.
+    const { data } = await starting
+    if (data?.taskId) callToolSync('task_cancel', { taskId: data.taskId, reason }, { env, timeout: 10000 })
   }
-  const unregister = onCancelRegister ? onCancelRegister(cancel) : null
-  const deadline = Date.now() + timeoutMs
+  const unregister = onCancelRegister?.(cancel)
   let polls = 0
   try {
+    const start = await starting
+    if (!start.ok || !start.data?.taskId) {
+      return { ok: false, timedOut: false, status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
+    }
+    const taskId = start.data.taskId
     let cur = start.data
-    while (!isTaskDone(cur)) {
+    for (;;) {
       if (cancelled) return { ok: false, timedOut: false, status: 'cancelled', error: 'cancelled', text: '', taskId }
       if (cur?.hasPendingQuestion || cur?.pendingApproval) {
-        cancel('blocked on interactive prompt')
+        await cancel('blocked on interactive prompt')
         return { ok: false, timedOut: false, status: 'blocked', error: 'delegated task blocked on question or approval', text: '', taskId }
       }
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
-        cancel('timed out')
+        await cancel('timed out')
         return { ok: false, timedOut: true, status: 'timed_out', error: `timed out after ${Math.round(timeoutMs / 1000)}s`, text: '', taskId }
       }
+      if (isTaskDone(cur)) return { ...evaluateCompletedTask(cur, check), taskId }
       const envPoll = Number(env.T3_DELEGATE_POLL_MS)
       const step = pollMs ?? (envPoll > 0 ? envPoll : (polls < 5 ? 2000 : 5000))
       await sleepAsync(Math.min(step, remaining))
       if (cancelled) return { ok: false, timedOut: false, status: 'cancelled', error: 'cancelled', text: '', taskId }
+      if (Date.now() >= deadline) continue
       polls++
-      const polled = await callToolAsync('task_status', { taskId }, { env })
+      const polled = await callToolAsync('task_status', { taskId }, { env, timeout: Math.max(1, Math.min(30000, deadline - Date.now())) })
+      if (Date.now() >= deadline) continue
       if (!polled.ok) {
-        cancel('task_status failed')
+        await cancel('task_status failed')
         return { ok: false, timedOut: false, status: 'status_error', error: polled.error, text: polled.error, taskId }
       }
       cur = polled.data
     }
-    return { ...evaluateCompletedTask(cur, check), taskId }
   } finally {
     if (unregister) unregister()
   }
 }
 
 module.exports = {
+  SOL,
   isAvailable,
   callToolSync,
   callToolAsync,

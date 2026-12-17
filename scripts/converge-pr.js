@@ -6,7 +6,7 @@ const { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-const models = { opus: 'gpt-6.3-astra', sonnet: 'gpt-6.2-sol' }
+const models = { opus: 'gpt-6.3-astra', sonnet: t3.SOL }
 const t3FallbackModels = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' }
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
@@ -18,8 +18,8 @@ function strictSchema(key, value) {
 
 const activeCleanups = new Set()
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.once(sig, () => {
-    for (const cleanup of activeCleanups) cleanup(sig)
+  process.once(sig, async () => {
+    await Promise.allSettled([...activeCleanups].map(cleanup => cleanup(sig)))
     process.exit(sig === 'SIGINT' ? 130 : 143)
   })
 }
@@ -115,7 +115,7 @@ async function main() {
             readOnly,
             timeoutMs: 3 * 3600000,
             onCancelRegister: (cancel) => {
-              const fn = (sig) => { signaled = true; cancel(`interrupted by ${sig}`) }
+              const fn = (sig) => { signaled = true; return cancel(`interrupted by ${sig}`) }
               activeCleanups.add(fn)
               return () => activeCleanups.delete(fn)
             },
