@@ -252,9 +252,10 @@ class ConvergeBotsTest(unittest.TestCase):
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
         (self.tmp / "harness.cjs").write_text(HARNESS)
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
         out = subprocess.run(["node", str(self.tmp / "harness.cjs"), str(WORKFLOW), str(self.tmp / "scen.json")],
                              check=True, capture_output=True, text=True,
-                             env={**os.environ, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
+                             env={**base_env, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
                                   "GIT_TERMINAL_PROMPT": "0"})
         return json.loads(out.stdout)
 
@@ -344,7 +345,8 @@ Path(arg("-o")).write_text(json.dumps(answer))
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
         args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="original outcome", deep=True)
-        env = {**os.environ, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
                              env=env, capture_output=True)
@@ -389,7 +391,8 @@ signal.pause()
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
         args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", deep=True)
-        env = {**os.environ, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        env = {**base_env, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         proc = subprocess.Popen(["node", ROOT / "scripts/converge-pr.js"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -1540,7 +1543,8 @@ sys.exit(1)
 """)
         codex.chmod(0o755)
         args = dict(wt=str(wt2), base="main", pr=1, gate="true", done="x")
-        env = {**os.environ, "WT": str(wt2), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        env = {**base_env, "WT": str(wt2), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
                              env=env, capture_output=True)

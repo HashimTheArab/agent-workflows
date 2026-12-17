@@ -10,6 +10,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
+const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
 const MODEL = 'gpt-6.2-sol', ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
 const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
@@ -124,11 +125,64 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
   const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
+  const isApproachLimit = (raw) => {
+    if (typeof raw !== 'string' || !raw.trim()) return false
+    const trimmed = raw.trim()
+    const message = trimmed.replace(/ · resets [^\r\n]+$/i, '')
+    const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
+    const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
+    const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
+    return usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(trimmed)
+  }
   const processDeadline = o.approach
     ? { timeout: approachTimeout * 1000, killSignal: 'SIGKILL' }
     : { timeout: 3 * 3600000 }
   const timedOut = (child) => child.error?.code === 'ETIMEDOUT'
+  let t3CapsLoaded = false, t3Caps = null
+  const getT3Caps = () => {
+    if (t3CapsLoaded) return t3Caps
+    t3CapsLoaded = true
+    if (!t3.isAvailable()) return null
+    const r = t3.callToolSync('orchestrator_capabilities', {})
+    if (r.ok) t3Caps = r.data
+    return t3Caps
+  }
+  const runViaT3 = ({ driverKinds, model, allowAnyDriver = false, name, strictApproachLimit = false }) => {
+    const caps = getT3Caps()
+    const target = caps && t3.resolveTarget(caps, { driverKinds, model, effort: 'high', allowAnyDriver })
+    if (!target) return null
+    const answer = at(`${name}.json`)
+    fs.rmSync(answer, { force: true })
+    const res = t3.runTaskSync({
+      target,
+      prompt,
+      schema: REVIEW,
+      role: o.approach ? 'design' : 'review',
+      title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${model})`,
+      cwd: tree,
+      readOnly: true,
+      timeoutMs: processDeadline.timeout,
+      validate: (v) => Boolean(usable(v)),
+    })
+    const logLines = [
+      `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)}`,
+      `taskId=${res.taskId || ''} status=${res.status || ''} ok=${res.ok}`,
+      res.error ? `error=${res.error}` : '',
+      res.text ? `--- summary ---\n${res.text}` : '',
+    ].filter(Boolean).join('\n') + '\n'
+    fs.writeFileSync(at(`${name}.log`), logLines)
+    if (res.ok && res.result) {
+      fs.writeFileSync(answer, JSON.stringify(res.result))
+      return { result: res.result, timedOut: false, limited: false }
+    }
+    const limited = strictApproachLimit
+      ? (!res.timedOut && res.status !== 'completed' && isApproachLimit(res.text || res.error))
+      : (!res.timedOut && limit.test(res.text || res.error || ''))
+    return { result: null, timedOut: Boolean(res.timedOut), limited }
+  }
   const codex = (model, name) => {
+    const viaT3 = runViaT3({ driverKinds: ['codex'], model, name })
+    if (viaT3) return viaT3
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
     const log = fs.openSync(at(`${name}.log`), 'w')
@@ -139,6 +193,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     return { result, timedOut: timedOut(c), limited: !result && limit.test(read(at(`${name}.log`))) }
   }
   const opus = () => {
+    const viaT3 = runViaT3({ driverKinds: ['claudeAgent'], model: OPUS, allowAnyDriver: true, name: 'claude', strictApproachLimit: Boolean(o.approach) })
+    if (viaT3) return viaT3
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
     // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
     const log = fs.openSync(at('claude.log'), 'w')
@@ -151,11 +207,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
     if (o.approach) {
       if (c.error || c.signal || response?.is_error !== true || typeof response.result !== 'string') return { result, timedOut: timedOut(c), limited: false }
-      const message = response.result.trim().replace(/ · resets [^\r\n]+$/i, '')
-      const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
-      const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
-      const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
-      return { result, limited: usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(response.result.trim()) }
+      return { result, limited: isApproachLimit(response.result) }
     }
     const error = response?.is_error ? response.result : response ? '' : c.stdout
     return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
@@ -168,7 +220,11 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     review = o.opusFirst ? codex(ASTRA, reviewer) : opus()
   }
   const r = review.result
-  if (!r || !moveTree(tree, idle)) removeTree()
+  const treeClean = () => {
+    const state = spawnSync('git', ['-C', tree, '-c', 'status.showStash=false', 'status', '--porcelain=v2', '--branch', '--ignored', '--untracked-files=all', '--ignore-submodules=none'], { encoding: 'utf8', maxBuffer: 1 << 28 })
+    return state.status === 0 && state.stdout.trim() === `# branch.oid ${head}\n# branch.head (detached)`
+  }
+  if (!r || !treeClean() || !moveTree(tree, idle)) removeTree()
   if (o.approach && review.timedOut) die(3, `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}`)
   if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {

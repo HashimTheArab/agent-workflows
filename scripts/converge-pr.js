@@ -4,8 +4,10 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events')
+const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
 const models = { opus: 'gpt-6.3-astra', sonnet: 'gpt-6.2-sol' }
+const t3FallbackModels = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' }
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -58,8 +60,6 @@ async function runShell(label, cmd) {
   }
 }
 
-const host = { reviewer: path.join(__dirname, 'codex-review.js'), deep: models.opus, sh: runShell }
-
 async function main() {
   const args = JSON.parse(fs.readFileSync(0, 'utf8'))
   const source = fs.readFileSync(workflow, 'utf8').replace(/^export const meta =/, 'const meta =')
@@ -69,6 +69,18 @@ async function main() {
     const settled = await Promise.allSettled(steps.map((step) => Promise.resolve().then(step)))
     return settled.map((r) => (r.status === 'fulfilled' ? r.value : null))
   }
+  let t3Caps = null
+  if (t3.isAvailable()) {
+    const res = await t3.callToolAsync('orchestrator_capabilities', {})
+    if (res.ok) t3Caps = res.data
+  }
+  const resolveT3Target = (model, effort) => {
+    if (!t3Caps) return null
+    return t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model], effort })
+      || t3.resolveTarget(t3Caps, { driverKinds: ['claudeAgent'], model: t3FallbackModels[model], effort, allowAnyDriver: true })
+  }
+  const deepTarget = resolveT3Target('opus', 'high')
+  const host = { reviewer: path.join(__dirname, 'codex-review.js'), deep: deepTarget ? deepTarget.model : models.opus, sh: runShell }
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
@@ -80,11 +92,50 @@ async function main() {
     const readOnly = Boolean(schema.properties.findings || schema.properties.verdict)
     // workspace-write protects .git, blocking git commit (fixer) and git worktree add (closure).
     const sandboxArgs = readOnly ? ['--sandbox', 'read-only'] : ['--sandbox', 'danger-full-access']
+    const t3Target = resolveT3Target(model, effort)
     const initial = wtState()
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0 && (initial === null || wtState() !== initial)) {
         console.error(`${label}: worktree changed before rate-limit retry; aborting retry`)
         throw new Error(`${label} returned no usable result\nworktree changed before rate-limit retry`)
+      }
+      if (t3Target) {
+        let retryTimer = null, signaled = false, errTail = ''
+        const sigCleanup = () => { signaled = true; if (retryTimer) clearTimeout(retryTimer) }
+        activeCleanups.add(sigCleanup)
+        try {
+          console.error(`${label} (t3:${t3Target.providerInstanceId}/${t3Target.model}, ${effort})${attempt ? ' [retry]' : ''}`)
+          const res = await t3.runTaskAsync({
+            target: t3Target,
+            prompt: `You are one step inside converge-pr. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`,
+            schema,
+            role: readOnly ? 'review' : 'implementation',
+            title: `converge-pr: ${label}`,
+            cwd: args.wt,
+            readOnly,
+            timeoutMs: 3 * 3600000,
+            onCancelRegister: (cancel) => {
+              const fn = (sig) => { signaled = true; cancel(`interrupted by ${sig}`) }
+              activeCleanups.add(fn)
+              return () => activeCleanups.delete(fn)
+            },
+          })
+          if (res.ok) return res.result
+          errTail = res.text || res.error || ''
+          throw new Error(`${label} failed (${res.status}: ${res.error})`)
+        } catch (error) {
+          const untouched = initial !== null && wtState() === initial
+          if (attempt === 0 && !signaled && untouched && LIMIT.test(errTail)) {
+            const m = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
+            const delayMs = Math.min(30, Math.max(1, Number(m?.[1] || 2))) * 1000
+            console.error(`${label} hit rate limit; retrying once in ${delayMs / 1000}s`)
+            await new Promise((resolve) => { retryTimer = setTimeout(resolve, delayMs) })
+            continue
+          }
+          throw new Error(`${label} returned no usable result\n${error.message}`)
+        } finally {
+          activeCleanups.delete(sigCleanup)
+        }
       }
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
       let child = null, retryTimer = null, signaled = false
