@@ -10,8 +10,9 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
+const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-const MODEL = 'gpt-6.2-sol', ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
+const MODEL = t3.SOL, ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
 const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
 const SMALL_LINES = 50
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
@@ -28,6 +29,12 @@ const run = (cmd, args, opts = {}) => {
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+function acquire(file) {
+  const lock = fs.openSync(file, 'a')
+  const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
+  if (held.status !== 0) die(2, `could not lock ${file}${held.error ? `: ${held.error.message}` : ''}`)
+  return lock
+}
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
@@ -74,10 +81,21 @@ if (!o.approach && done.length) {
   REVIEW.properties.evidence = { type: 'array', items: str }
 }
 if (o['--now']) {
+  (async () => {
   // A detached checkout of that head, so edits made while the review runs never reach it.
   const tree = at('tree')
   const idle = path.join(common, 'codex-review-idle')
   const removeTree = () => spawnSync('git', ['worktree', 'remove', '--force', tree])
+  const activeCancels = new Set()
+  let exiting = false
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.once(sig, () => {
+      if (exiting) return
+      exiting = true
+      Promise.allSettled([...activeCancels].map((fn) => fn(`interrupted by ${sig}`)))
+        .finally(() => { removeTree(); process.exit(sig === 'SIGINT' ? 130 : 143) })
+    })
+  }
   function moveTree(from, to) {
     const lock = acquire(`${idle}.lock`)
     try {
@@ -88,8 +106,10 @@ if (o['--now']) {
   }
   function reuseTree() {
     if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE || !moveTree(idle, tree)) return false
+    return spawnSync('git', ['-C', tree, 'switch', '-q', '--detach', head]).status === 0 && treeClean()
+  }
+  function treeClean() {
     const inTree = (...args) => spawnSync('git', ['-C', tree, ...args], { encoding: 'utf8', maxBuffer: 1 << 28 })
-    if (inTree('switch', '-q', '--detach', head).status !== 0) return false
     const tracked = inTree('ls-files', '-v', '-z')
     if (tracked.status !== 0 || tracked.stdout.split('\0').some((entry) => entry && !entry.startsWith('H '))) return false
     const nonEmpty = (p) => { try { return fs.readdirSync(path.join(tree, p)).length > 0 } catch { return true } }
@@ -124,11 +144,69 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
   const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
+  const isApproachLimit = (raw) => {
+    if (typeof raw !== 'string' || !raw.trim()) return false
+    const trimmed = raw.trim()
+    const message = trimmed.replace(/ · resets [^\r\n]+$/i, '')
+    const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
+    const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
+    const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
+    return usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(trimmed)
+  }
   const processDeadline = o.approach
     ? { timeout: approachTimeout * 1000, killSignal: 'SIGKILL' }
     : { timeout: 3 * 3600000 }
   const timedOut = (child) => child.error?.code === 'ETIMEDOUT'
-  const codex = (model, name) => {
+  let t3CapsLoaded = false, t3Caps = null
+  const getT3Caps = async () => {
+    if (t3CapsLoaded) return t3Caps
+    t3CapsLoaded = true
+    if (!t3.isAvailable()) return null
+    const r = await t3.callToolAsync('orchestrator_capabilities', {})
+    if (r.ok) t3Caps = r.data
+    return t3Caps
+  }
+  const runViaT3 = async ({ driverKinds, model, allowAnyDriver = false, name, strictApproachLimit = false }) => {
+    const caps = await getT3Caps()
+    const target = caps && t3.resolveTarget(caps, { driverKinds, model, effort: 'high', allowAnyDriver })
+    if (!target) return null
+    const answer = at(`${name}.json`)
+    fs.rmSync(answer, { force: true })
+    const res = await t3.runTaskAsync({
+      target,
+      prompt,
+      schema: REVIEW,
+      role: o.approach ? 'design' : 'review',
+      title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${model})`,
+      cwd: tree,
+      readOnly: true,
+      timeoutMs: processDeadline.timeout,
+      validate: (v) => Boolean(usable(v)),
+      onCancelRegister: (cancel) => {
+        activeCancels.add(cancel)
+        return () => activeCancels.delete(cancel)
+      },
+    })
+    const logLines = [
+      `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)}`,
+      `taskId=${res.taskId || ''} status=${res.status || ''} ok=${res.ok}`,
+      res.error ? `error=${res.error}` : '',
+      res.text ? `--- summary ---\n${res.text}` : '',
+    ].filter(Boolean).join('\n') + '\n'
+    fs.writeFileSync(at(`${name}.log`), logLines)
+    if (!treeClean()) return { result: null, timedOut: res.timedOut, limited: false }
+    if (res.ok && res.result) {
+      fs.writeFileSync(answer, JSON.stringify(res.result))
+      return { result: res.result, timedOut: false, limited: false }
+    }
+    const limited = strictApproachLimit
+      ? (!res.timedOut && res.status !== 'completed' && isApproachLimit(res.text || res.error))
+      : (!res.timedOut && res.status !== 'completed' && limit.test(res.text || res.error || ''))
+    return { result: null, timedOut: Boolean(res.timedOut), limited }
+  }
+  const codex = async (model, name) => {
+    const viaT3 = await runViaT3({ driverKinds: ['codex'], model, name })
+    if (viaT3) return viaT3
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
     const log = fs.openSync(at(`${name}.log`), 'w')
@@ -138,7 +216,9 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const result = c.status === 0 ? usable(parse(read(answer))) : null
     return { result, timedOut: timedOut(c), limited: !result && limit.test(read(at(`${name}.log`))) }
   }
-  const opus = () => {
+  const opus = async () => {
+    const viaT3 = await runViaT3({ driverKinds: ['claudeAgent'], model: OPUS, allowAnyDriver: true, name: 'claude', strictApproachLimit: Boolean(o.approach) })
+    if (viaT3) return viaT3
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
     // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
     const log = fs.openSync(at('claude.log'), 'w')
@@ -151,24 +231,20 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const result = c.status === 0 && !response?.is_error && usable(response?.structured_output)
     if (o.approach) {
       if (c.error || c.signal || response?.is_error !== true || typeof response.result !== 'string') return { result, timedOut: timedOut(c), limited: false }
-      const message = response.result.trim().replace(/ · resets [^\r\n]+$/i, '')
-      const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
-      const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
-      const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
-      return { result, limited: usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(response.result.trim()) }
+      return { result, limited: isApproachLimit(response.result) }
     }
     const error = response?.is_error ? response.result : response ? '' : c.stdout
     return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
   }
-  const primary = o.opusFirst ? opus() : codex(MODEL, 'codex')
+  const primary = o.opusFirst ? await opus() : await codex(MODEL, 'codex')
   let reviewer = o.opusFirst ? 'opus' : 'codex'
   let review = primary
   if (primary.limited) {
     reviewer = o.opusFirst ? 'astra' : 'claude'
-    review = o.opusFirst ? codex(ASTRA, reviewer) : opus()
+    review = o.opusFirst ? await codex(ASTRA, reviewer) : await opus()
   }
   const r = review.result
-  if (!r || !moveTree(tree, idle)) removeTree()
+  if (!r || !treeClean() || !moveTree(tree, idle)) removeTree()
   if (o.approach && review.timedOut) die(3, `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}`)
   if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {
@@ -176,7 +252,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
   } else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
-}
+  })().catch((err) => die(3, err?.message || String(err)))
+} else {
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
 const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
@@ -184,12 +261,6 @@ const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
 fs.mkdirSync(dir, { recursive: true })
-function acquire(file) {
-  const lock = fs.openSync(file, 'a')
-  const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
-  if (held.status !== 0) die(2, `could not lock ${file}${held.error ? `: ${held.error.message}` : ''}`)
-  return lock
-}
 const lock = acquire(at('lock'))
 const same = read(at('key')) === key
 if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
@@ -288,6 +359,7 @@ if (o['--pr']) {
   fs.closeSync(bodyLock)
 } else if (since) printReview(JSON.parse(out))
 else console.log(out)
+}
 
 function printReview(v, reviews = [], findings = []) {
   const scope = since ? `Changes since ${since.slice(0, 12)}` : 'Whole PR'

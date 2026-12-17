@@ -107,6 +107,7 @@ The check fails unless the PR body's `Clean head:` line covers the current head,
 
 - Codex runs shell steps directly in Node and starts fresh `codex exec` sessions for AI steps with explicit sandbox modes: `read-only` for review and arbitration, `danger-full-access` for fixes and closure (so `git commit` and throwaway worktrees can write to `.git`), with one retry on untouched rate limits.
 - Independent reviews run through [`scripts/codex-review.js`](scripts/codex-review.js) (GPT-6.2 Sol primary, Claude Opus 5.5 fallback on usage limit).
+- Inside T3 Code (`T3_ACP_MCP_NODE` or `T3_ACP_MCP_CALL`), [`scripts/t3-delegate.js`](scripts/t3-delegate.js) queries `orchestrator_capabilities` and routes `codex-review.js` and `converge-pr.js` model steps through T3 Code's enabled providers (such as `codexProxy` and `claudeProxy`) via `delegate_task`, falling back to the standalone CLIs outside T3 Code or when `AGENT_WORKFLOWS_NO_T3=1`.
 - Verify that standalone `codex exec` sessions can write to the worktree and `.git`, and that Node has access to the gate command, `git push`, network, and `gh`. Permissions granted only to the parent session do not carry over. If a step lacks access, report the missing permission and leave the PR open.
 - [`scripts/converge-pr.js`](scripts/converge-pr.js) prints JSON on stdout and exits `0` when ready, `1` on handoff, or `2` on a runner error.
 

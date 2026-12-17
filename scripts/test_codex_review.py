@@ -58,7 +58,8 @@ class CodexReviewTest(unittest.TestCase):
         for name, text in (("codex", CODEX), ("claude", CLAUDE), ("gh", GH)):
             (bin_ / name).write_text(text)
             (bin_ / name).chmod(0o755)
-        self.env = {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "FAKE": str(self.fake),
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        self.env = {**base_env, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "FAKE": str(self.fake),
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         self.wt = self.tmp / "wt"

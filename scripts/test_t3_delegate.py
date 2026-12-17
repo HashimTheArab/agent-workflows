@@ -1,0 +1,597 @@
+"""Tests T3 Code provider delegation for scripts/t3-delegate.js, codex-review.js, and converge-pr.js."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+SCRIPTS = Path(__file__).resolve().parent
+T3_MOD = SCRIPTS / "t3-delegate.js"
+CODEX_REVIEW = SCRIPTS / "codex-review.js"
+CONVERGE_PR = SCRIPTS / "converge-pr.js"
+
+# Fake T3 acp-mcp-call dispatcher driven by JSON files in $FAKE.
+FAKE_T3_NODE = """#!/usr/bin/env python3
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+fake = Path(os.environ["FAKE"])
+# argv: [entrypoint?, "acp-mcp-call", tool_name, json_arg_or_dash]
+args = sys.argv[1:]
+idx = args.index("acp-mcp-call")
+tool = args[idx + 1]
+raw_arg = args[idx + 2]
+payload = json.loads(sys.stdin.read() if raw_arg == "-" else raw_arg)
+
+def emit(structured, is_error=False):
+    out = {"content": [], "structuredContent": structured}
+    if is_error:
+        out["isError"] = True
+        out["content"] = [{"type": "text", "text": str(structured)}]
+    print(json.dumps(out))
+
+if tool == "orchestrator_capabilities":
+    caps = json.loads((fake / "caps.json").read_text())
+    emit(caps)
+    sys.exit(0)
+
+if tool == "delegate_task":
+    calls = fake / "t3-calls.jsonl"
+    with calls.open("a") as f:
+        f.write(json.dumps(payload) + "\\n")
+    seq_file = fake / "seq"
+    n = int(seq_file.read_text()) + 1 if seq_file.exists() else 1
+    seq_file.write_text(str(n))
+    tid = f"task-{n}"
+    (fake / f"{tid}.req.json").write_text(json.dumps(payload))
+    (fake / f"{tid}.polls").write_text("0")
+    if (fake / "slow-start").exists() and payload["role"] == "implementation":
+        (fake / "t3-started").write_text(tid)
+        time.sleep(0.6)
+    if (fake / "mutate-tree").exists():
+        m = re.search(r"Work ONLY in ([^\\n]+?)\\. Use ", payload["task"])
+        if m:
+            Path(m.group(1), "stray.txt").write_text("dirty\\n")
+    emit({"taskId": tid, "status": "starting", "workState": "working", "hasPendingChildRuns": False})
+    sys.exit(0)
+
+if tool == "task_status":
+    tid = payload["taskId"]
+    polls_file = fake / f"{tid}.polls"
+    polls = int(polls_file.read_text()) + 1
+    polls_file.write_text(str(polls))
+    req = json.loads((fake / f"{tid}.req.json").read_text())
+    model = req["target"]["model"]
+    provider = req["target"]["providerInstanceId"]
+    if (fake / "hang").exists():
+        (fake / "t3-started").write_text(tid)
+        emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
+        sys.exit(0)
+    if polls < 2:
+        emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
+        sys.exit(0)
+    if (fake / "slow-status").exists():
+        time.sleep(1.2)
+    if (fake / f"limit-{model}").exists():
+        msg = (fake / f"limit-{model}").read_text().strip()
+        if (fake / "limit-once").exists():
+            (fake / f"limit-{model}").unlink()
+        emit({
+            "taskId": tid, "status": "failed", "latestTerminalStatus": "failed",
+            "workState": "result_available", "hasPendingChildRuns": False,
+            "providerInstanceId": provider, "model": model, "summary": msg,
+        })
+        sys.exit(0)
+    # Determine head SHA from the directory referenced in task prompt.
+    m = re.search(r"Work ONLY in ([^\\n]+?)\\. Use ", req["task"])
+    cwd = m.group(1) if m else os.getcwd()
+    if req["title"] == "converge-pr: fixer r1" and (fake / "fix").exists():
+        subprocess.run(["git", "-C", cwd, "commit", "-q", "--allow-empty", "-m", "fix"], check=True)
+    head = subprocess.check_output(["git", "-C", cwd, "rev-parse", "HEAD"], text=True).strip()
+    if (fake / f"answer-{tid}.json").exists():
+        body = (fake / f"answer-{tid}.json").read_text().replace("HEAD_SHA", head)
+    elif (fake / f"answer-{model}.json").exists():
+        body = (fake / f"answer-{model}.json").read_text().replace("HEAD_SHA", head)
+    else:
+        body = (fake / "answer.json").read_text().replace("HEAD_SHA", head)
+    if (fake / "wrap-markdown").exists():
+        body = f"Here is the JSON result:\\n```json\\n{body}\\n```\\nDone."
+    emit({
+        "taskId": tid, "status": "completed", "latestTerminalStatus": "completed",
+        "workState": "result_available", "hasPendingChildRuns": False,
+        "providerInstanceId": provider, "model": model, "summary": body,
+    })
+    sys.exit(0)
+
+if tool == "task_cancel":
+    with (fake / "t3-cancels.jsonl").open("a") as f:
+        f.write(json.dumps(payload) + "\\n")
+    emit({"taskId": payload["taskId"], "cancelled": True})
+    sys.exit(0)
+
+emit(f"unknown tool {tool}", is_error=True)
+sys.exit(1)
+"""
+
+DEFAULT_CAPS = {
+    "providers": [
+        {
+            "providerInstanceId": "codex",
+            "driverKind": "codex",
+            "canRunChildTask": False,
+            "models": [],
+            "constraints": ["Provider instance is disabled."],
+        },
+        {
+            "providerInstanceId": "codexProxy",
+            "driverKind": "codex",
+            "canRunChildTask": True,
+            "models": [
+                {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
+                {"id": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
+            ],
+        },
+        {
+            "providerInstanceId": "claudeAgent",
+            "driverKind": "claudeAgent",
+            "canRunChildTask": False,
+            "models": [],
+            "constraints": ["Provider instance is disabled."],
+        },
+        {
+            "providerInstanceId": "claudeProxy",
+            "driverKind": "claudeAgent",
+            "canRunChildTask": True,
+            "models": [
+                {"id": "claude-opus-5-5", "options": [{"id": "effort", "values": ["low", "medium", "high"]}]},
+                {"id": "claude-sonnet-5-5", "options": [{"id": "effort", "values": ["low", "medium", "high"]}]},
+            ],
+        },
+        {
+            "providerInstanceId": "antigravity",
+            "driverKind": "antigravity",
+            "canRunChildTask": True,
+            "models": [
+                {"id": "claude-opus-5-5", "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]},
+            ],
+        },
+    ]
+}
+
+FAIL_IF_CALLED_CLI = """#!/bin/sh
+echo "standalone CLI should not have been called: $0 $*" >> "$FAKE/cli-called"
+exit 99
+"""
+
+GH = """#!/bin/sh
+case "$*" in
+  *"pr view"*) jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" '{body: $b, headRefOid: $h, baseRefOid: $o}' ;;
+  *"pr edit"*) cp "$5" "$FAKE/body.md" ;;
+esac
+"""
+
+
+@unittest.skipUnless(shutil.which("node") and shutil.which("jq") and shutil.which("git"), "needs node, jq and git")
+class T3DelegateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.fake_t3 = self.bin / "fake-t3-node"
+        self.fake_t3.write_text(FAKE_T3_NODE)
+        self.fake_t3.chmod(0o755)
+        for name, text in (("codex", FAIL_IF_CALLED_CLI), ("claude", FAIL_IF_CALLED_CLI), ("gh", GH)):
+            p = self.bin / name
+            p.write_text(text)
+            p.chmod(0o755)
+        (self.fake / "caps.json").write_text(json.dumps(DEFAULT_CAPS))
+        (self.fake / "body.md").write_text("Intro\n")
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        self.env = {
+            **base_env,
+            "AGENT_WORKFLOWS_NO_T3": "0",
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "FAKE": str(self.fake),
+            "T3_ACP_MCP_NODE": str(self.fake_t3),
+            "T3_ACP_MCP_ENDPOINT": "http://127.0.0.1:1",
+            "T3_ACP_MCP_AUTHORIZATION": "test-token",
+            "T3_DELEGATE_POLL_MS": "20",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+        self.wt = self.tmp / "wt"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.tmp / "up.git")], check=True, env=self.env)
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "up.git"), str(self.wt)], check=True, env=self.env, capture_output=True)
+        self.git("commit", "-q", "--allow-empty", "-m", "base")
+        self.git("push", "-q", "origin", "main")
+        self.base = self.git("rev-parse", "HEAD")
+        (self.fake / "prbase").write_text(self.base)
+        (self.wt / "a.go").write_text("a\n")
+        self.head = self.commit("change")
+        (self.fake / "answer.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "risky": False, "risk": "none", "evidence": ["checked a.go"], "findings": [],
+        }))
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.wt), *args], check=True, env=self.env, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, msg: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", msg)
+        self.git("push", "-q", "origin", "main")
+        head = self.git("rev-parse", "HEAD")
+        (self.fake / "prhead").write_text(head)
+        return head
+
+    def t3_calls(self) -> list[dict]:
+        p = self.fake / "t3-calls.jsonl"
+        return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+    def t3_cancels(self) -> list[dict]:
+        p = self.fake / "t3-cancels.jsonl"
+        return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+    def test_resolve_target_and_extract_json(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+const caps = {json.dumps(DEFAULT_CAPS)}
+const sol = t3.resolveTarget(caps, {{ driverKinds: ['codex'], model: 'gpt-6.2-sol', effort: 'high' }})
+const opus = t3.resolveTarget(caps, {{ driverKinds: ['claudeAgent'], model: 'claude-opus-5-5', effort: 'high', allowAnyDriver: true }})
+const noClaude = {{ providers: caps.providers.filter(p => p.providerInstanceId !== 'claudeProxy') }}
+const opusFallback = t3.resolveTarget(noClaude, {{ driverKinds: ['claudeAgent'], model: 'claude-opus-5-5', effort: 'high', allowAnyDriver: true }})
+const extracted = t3.extractJson('Note {{bad}}\\n```json\\n{{"ok":true,"n":2}}\\n```', v => v.ok === true)
+console.log(JSON.stringify({{ sol, opus, opusFallback, extracted }}))
+"""
+        r = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["sol"], {"providerInstanceId": "codexProxy", "driverKind": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "high"}})
+        self.assertEqual(out["opus"], {"providerInstanceId": "claudeProxy", "driverKind": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "high"}})
+        self.assertEqual(out["opusFallback"], {"providerInstanceId": "antigravity", "driverKind": "antigravity", "model": "claude-opus-5-5", "options": {"thought_level": "high"}})
+        self.assertEqual(out["extracted"], {"ok": True, "n": 2})
+
+    def test_omitted_models_do_not_claim_an_unlisted_model(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+const caps = {json.dumps(DEFAULT_CAPS)}
+caps.providers[1].omittedModels = 10
+caps.providers[3].omittedModels = 10
+caps.providers[3].models = []
+const missing = t3.resolveTarget(caps, {{ driverKinds: ['codex'], model: 'missing' }})
+const opus = t3.resolveTarget(caps, {{ driverKinds: ['claudeAgent'], model: 'claude-opus-5-5', allowAnyDriver: true }})
+console.log(JSON.stringify([missing, opus.providerInstanceId]))
+"""
+        self.assertEqual(json.loads(subprocess.check_output(["node", "-e", script])), [None, "antigravity"])
+
+    def test_effort_respects_explicit_choices(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+const caps = {json.dumps(DEFAULT_CAPS)}
+console.log(JSON.stringify(caps.providers.filter(p => p.canRunChildTask).map(p =>
+  t3.resolveTarget(caps, {{ driverKinds: [p.driverKind], model: p.models[0].id, effort: 'xhigh' }}).options)))
+"""
+        self.assertEqual(json.loads(subprocess.check_output(["node", "-e", script])), [{}, {}, {}])
+
+    def test_invalid_finding_cannot_clear_last_review(self) -> None:
+        prior = f"<!-- converge-pr:review:start -->\nCodex reviewed {self.base} against {self.base}: 1 findings, 1 counted.\nRounds used: 1 of 3.\n<!-- converge-pr:review:end -->\n"
+        (self.fake / "body.md").write_text(prior)
+        answer = json.loads((self.fake / "answer.json").read_text())
+        answer["findings"] = [{"correctness": False, "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}]
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        r = subprocess.run(["node", str(CODEX_REVIEW), self.base, "--done", "one", "--pr", "1", "--last"],
+                           cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), prior)
+
+    def test_nested_schema_rejects_extra_keys_and_invalid_enum(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+const schema = {{type: 'array', items: {{type: 'object', additionalProperties: false,
+  required: ['severity'], properties: {{severity: {{type: 'string', enum: ['P1']}}}}}}}}
+console.log(JSON.stringify([{{severity: 'P1'}}, {{severity: 'P1', extra: 1}}, {{severity: 'P4'}}, {{}}]
+  .map(v => t3.matchesSchema([v], schema))))
+"""
+        self.assertEqual(json.loads(subprocess.check_output(["node", "-e", script])), [True, False, False, False])
+
+    def test_codex_review_routes_sol_through_codex_proxy_and_records_pr(self) -> None:
+        (self.fake / "wrap-markdown").write_text("1")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one", "--pr", "1"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.fake / "cli-called").exists())
+        calls = self.t3_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["target"], {
+            "providerInstanceId": "codexProxy",
+            "model": "gpt-6.2-sol",
+            "options": {"reasoningEffort": "high"},
+        })
+        self.assertEqual(calls[0]["role"], "review")
+        v = json.loads(r.stdout)
+        self.assertEqual(v["reviewer"], "Codex (gpt-6.2-sol, high)")
+        self.assertEqual(v["head"], self.head)
+        self.assertIn(f"Clean head: {self.head} from {self.base}", (self.fake / "body.md").read_text())
+
+    def test_codex_review_falls_back_from_codex_proxy_to_claude_proxy_on_usage_limit(self) -> None:
+        (self.fake / "limit-gpt-6.2-sol").write_text("You've hit your usage limit.")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.fake / "cli-called").exists())
+        calls = self.t3_calls()
+        self.assertEqual([c["target"]["providerInstanceId"] for c in calls], ["codexProxy", "claudeProxy"])
+        self.assertEqual([c["target"]["model"] for c in calls], ["gpt-6.2-sol", "claude-opus-5-5"])
+        v = json.loads(r.stdout)
+        self.assertEqual(v["reviewer"], "Claude Opus 5.5 (high; Codex was over its usage limit)")
+
+    def test_approach_check_cancels_t3_task_on_timeout(self) -> None:
+        (self.fake / "hang").write_text("1")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("timed out after 1s", r.stderr)
+        cancels = self.t3_cancels()
+        self.assertEqual(len(cancels), 1)
+        self.assertEqual(cancels[0]["reason"], "timed out")
+
+    def test_late_completed_approach_is_cancelled(self) -> None:
+        (self.fake / "slow-status").touch()
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "too late"}))
+        r = subprocess.run(["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
+                           cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("timed out after 1s", r.stderr)
+        self.assertEqual(self.t3_cancels(), [{"taskId": "task-1", "reason": "timed out"}])
+
+    def test_approach_check_uses_strict_usage_limit_fallback_under_t3(self) -> None:
+        (self.fake / "answer-gpt-6.3-astra.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        # Generic 429 must NOT trigger Astra fallback under --approach.
+        (self.fake / "limit-claude-opus-5-5").write_text("API Error: 429 Too Many Requests")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["claude-opus-5-5"])
+        # Strict usage-limit notice DOES fall back to Astra.
+        (self.fake / "limit-claude-opus-5-5").write_text("You've hit your limit · resets 7pm (UTC)")
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--done", "brief 2"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        v = json.loads(r2.stdout)
+        self.assertEqual(v["reviewer"], "Codex (gpt-6.3-astra, high, Opus was over its usage limit)")
+        self.assertEqual(v["approach"], "Keep it small.")
+
+    def test_mutated_detached_tree_is_not_reused_as_idle(self) -> None:
+        (self.fake / "mutate-tree").write_text("1")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one", "--pr", "1"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+        self.assertFalse((self.wt / ".git" / "codex-review-idle").exists())
+
+    def prepare_workflow(self) -> dict:
+        self.git("checkout", "-q", "-b", "work", self.base)
+        (self.wt / "b.go").write_text("b\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "pr change")
+        self.git("push", "-q", "-u", "origin", "work")
+        self.git("push", "-q", "--force", "origin", f"{self.base}:refs/heads/main")
+        self.git("fetch", "-q", "origin", "main")
+        pr_head = self.git("rev-parse", "HEAD")
+        # Fake gh matching converge-pr's pr view / repo view / graphql calls.
+        (self.fake / "threads.json").write_text(json.dumps({
+            "data": {"node": {"headRefOid": pr_head, "commits": {"nodes": [{"commit": {"oid": pr_head, "statusCheckRollup": {"contexts": {"nodes": []}}}}]}, "reviewThreads": {"nodes": []}}}
+        }))
+        (self.bin / "gh").write_text(f"""#!/bin/sh
+case "$1 $2" in
+  "pr view")
+    case "$*" in
+      *url*) echo file://{self.tmp}/up.git/pull/1 ;;
+      *headRefName*) echo work ;;
+      *isCrossRepository*) echo false ;;
+      *headRepository*) echo REPO_ID ;;
+      *headRefOid*baseRefOid*) echo "{pr_head} main {self.base}" ;;
+      *headRefOid*baseRefName*) echo "{pr_head} main" ;;
+      *headRefOid*) echo "{pr_head}" ;;
+      *baseRefName*) echo main ;;
+      *baseRefOid*) echo "{self.base}" ;;
+      *body*) cat "$FAKE/body.md" ;;
+      *) echo PR_ID ;;
+    esac ;;
+  "repo view")
+    case "$*" in
+      *defaultBranchRef*) echo '{{"id":"REPO_ID","defaultBranchRef":{{"name":"main"}}}}' ;;
+      *) echo REPO_ID ;;
+    esac ;;
+  "pr edit") cp "$5" "$FAKE/body.md" ;;
+  "api graphql") cat "$FAKE/threads.json" ;;
+esac
+""")
+        (self.bin / "gh").chmod(0o755)
+        return {"wt": str(self.wt), "base": "main", "pr": 1, "gate": "true", "done": "outcome one", "deep": True}
+
+    def without_clis(self) -> None:
+        for name in ("codex", "claude"):
+            (self.bin / name).unlink()
+        for name in ("node", "jq", "git", "python3", "perl", "bash", "sh", "awk", "cat", "cmp", "cp", "cut", "date",
+                     "find", "grep", "head", "mktemp", "mv", "paste", "rm", "sed", "sort", "tail", "touch", "tr", "wc", "sleep"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.env["PATH"] = str(self.bin)
+        self.assertIsNone(shutil.which("codex", path=self.env["PATH"]))
+
+    def require_fix(self) -> dict:
+        args = self.prepare_workflow()
+        args["deep"] = False
+        answer = json.loads((self.fake / "answer.json").read_text())
+        answer["findings"] = [{"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"}]
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        return args
+
+    def test_closure_can_use_a_throwaway_worktree(self) -> None:
+        args = self.require_fix()
+        (self.fake / "fix").touch()
+        (self.fake / "answer-task-2.json").write_text(json.dumps({
+            "outcome": "done", "reason": "", "head": "HEAD_SHA",
+            "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed"}],
+        }))
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "preserved": False, "evidence": ["stop before publishing"], "results": [],
+        }))
+        r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertIn("stop before publishing", r.stdout, r.stderr)
+        review, fixer, closure = self.t3_calls()
+        self.assertIn("Work ONLY in", review["task"])
+        self.assertIn("Work ONLY in", fixer["task"])
+        self.assertNotIn("Work ONLY in", closure["task"])
+        self.assertIn("Never edit, commit or push there", closure["task"])
+        self.assertIn("worktree add --detach", closure["task"])
+
+    def test_missing_sol_fails_preflight_without_writing_body(self) -> None:
+        args = self.prepare_workflow()
+        self.without_clis()
+        caps = json.loads((self.fake / "caps.json").read_text())
+        caps["providers"][1]["models"].pop()
+        (self.fake / "caps.json").write_text(json.dumps(caps))
+        prior = "Intro\n<!-- converge-pr:review:start -->\nPrevious report\n<!-- converge-pr:review:end -->\n"
+        (self.fake / "body.md").write_text(prior)
+        r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("codex is not installed", json.loads(r.stdout)["handBack"])
+        self.assertEqual((self.fake / "body.md").read_text(), prior)
+        self.assertEqual(self.t3_calls(), [])
+
+    def test_sigterm_during_fixer_startup(self) -> None:
+        args = self.require_fix()
+        (self.fake / "slow-start").touch()
+        self.interrupt_workflow(args, group=True)
+        self.assertEqual(self.t3_calls()[-1]["title"], "converge-pr: fixer r1")
+        self.assertEqual(self.t3_cancels(), [{"taskId": "task-2", "reason": "interrupted by SIGTERM"}])
+
+    def test_converge_pr_routes_agent_steps_through_t3_and_cancels_on_sigterm(self) -> None:
+        args = self.prepare_workflow()
+        no_codex = {"providers": [p for p in DEFAULT_CAPS["providers"] if p["driverKind"] != "codex"]}
+        (self.fake / "caps.json").write_text(json.dumps(no_codex))
+        (self.fake / "hang").write_text("1")
+        # First codex-review call succeeds via standalone stub (since codexProxy was removed above); put a working codex stub.
+        (self.bin / "codex").write_text("""#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
+h="$(git -C "$c" rev-parse HEAD)"
+sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
+""")
+        (self.bin / "codex").chmod(0o755)
+        self.interrupt_workflow(args)
+        calls = self.t3_calls()
+        self.assertEqual(calls[0]["target"]["providerInstanceId"], "claudeProxy")
+        self.assertEqual(calls[0]["target"]["model"], "claude-opus-5-5")
+        cancels = self.t3_cancels()
+        self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
+
+    def interrupt_workflow(self, args: dict, group: bool = False) -> None:
+        proc = subprocess.Popen(
+            ["node", str(CONVERGE_PR)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=self.wt, env=self.env, text=True, start_new_session=True,
+        )
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(args))
+            proc.stdin.close()
+            proc.stdin = None
+            deadline = time.time() + 15
+            while time.time() < deadline and not (self.fake / "t3-started").exists():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if not (self.fake / "t3-started").exists():
+                proc.kill()
+                out, err = proc.communicate(timeout=5)
+                self.fail(f"workflow task did not start via T3\nstdout={out}\nstderr={err}")
+            if group:
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+
+    def test_converge_pr_completes_end_to_end_via_t3_proxies(self) -> None:
+        args = self.prepare_workflow()
+        pr_head = self.git("rev-parse", "HEAD")
+        self.without_clis()
+        (self.fake / "limit-once").touch()
+        (self.fake / "limit-gpt-6.3-astra").write_text("HTTP 429 rate limit exceeded, retry-after 1s")
+        (self.fake / "answer-gpt-6.3-astra.json").write_text(json.dumps({"findings": []}))
+        r = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse((self.fake / "cli-called").exists())
+        out = json.loads(r.stdout)
+        self.assertTrue(out["ready"])
+        self.assertEqual(out["reviewedHead"], pr_head)
+        calls = self.t3_calls()
+        self.assertEqual([c["target"]["model"] for c in calls], ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-astra"])
+        self.assertIn("retrying once in 1s", r.stderr)
+        self.assertEqual({(c["target"]["providerInstanceId"], c["target"]["model"]) for c in calls}, {
+            ("codexProxy", "gpt-6.2-sol"),
+            ("codexProxy", "gpt-6.3-astra"),
+        })
+        self.assertIn(f"Clean head: {pr_head} from {self.base}", (self.fake / "body.md").read_text())
+
+    def test_codex_review_worker_cancels_t3_task_on_sigterm(self) -> None:
+        (self.fake / "hang").write_text("1")
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        review_dir = common / "codex-review" / f"{self.head[:12]}-{self.base[:12]}"
+        review_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            ["node", str(CODEX_REVIEW), self.base, "--now", self.head],
+            cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 15
+            while time.time() < deadline and not (self.fake / "t3-started").exists():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue((self.fake / "t3-started").exists(), "review worker did not start T3 task")
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        cancels = self.t3_cancels()
+        self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
+
+
+if __name__ == "__main__":
+    unittest.main()
