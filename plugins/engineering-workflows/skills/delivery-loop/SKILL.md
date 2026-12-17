@@ -58,6 +58,15 @@ concurrency, persistence, protocols, security, dependencies, shared data or publ
   Each author may place the change in any repo or service the workspace has, not only the one where the symptom showed.
 - Build the smaller one that meets the done lines. No revision round. A real product trade-off goes to the owner.
 
+## Pre-PR approach review
+
+If the repository requires an approach review and the host permits standalone reviewers, start with
+`node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/codex-review.js <base> --approach --done "<brief>"` on a clean checkout.
+The runner owns the quota-only Opus-to-Astra fallback. Direct provider tasks follow their host's policy.
+Each standalone reviewer has five minutes by default, adjustable with `--approach-timeout <seconds>`.
+On exit 75, use the same command to retrieve the running review. A timeout leaves the check incomplete.
+Record the returned reviewer and recommendation when the check succeeds.
+
 ## Build
 
 - Reproduce a bug before editing and find the cause. Test one idea at a time; after a few failed tries, stop
