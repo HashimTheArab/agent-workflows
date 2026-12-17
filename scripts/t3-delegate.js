@@ -9,7 +9,6 @@ const { spawn, spawnSync } = require('node:child_process')
 const SOL = 'gpt-6.2-sol'
 const EFFORT_OPTION_IDS = ['reasoningEffort', 'effort', 'reasoning_effort', 'thought_level']
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'interrupted', 'timed_out'])
-const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function isAvailable(env = process.env) {
@@ -28,9 +27,9 @@ function mcpCommand(toolName, payload, env = process.env) {
     ...(env.T3_ACP_MCP_ENTRYPOINT ? [env.T3_ACP_MCP_ENTRYPOINT] : []),
     'acp-mcp-call',
     toolName,
-    json,
+    '-',
   ]
-  return { cmd: env.T3_ACP_MCP_NODE, args, input: undefined, env: { ...env, ELECTRON_RUN_AS_NODE: '1' } }
+  return { cmd: env.T3_ACP_MCP_NODE, args, input: json, env: { ...env, ELECTRON_RUN_AS_NODE: '1' } }
 }
 
 function parseMcpOutput(stdout, stderr, status) {
@@ -283,58 +282,6 @@ function evaluateCompletedTask(status, validate) {
   return { ok: true, result, timedOut: false, status: st, error: '', text, raw: status }
 }
 
-function runTaskSync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs }) {
-  const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
-  const deadline = Date.now() + timeoutMs
-  const start = callToolSync('delegate_task', {
-    task: buildTaskPrompt(prompt, schema, { cwd, readOnly }),
-    target: { providerInstanceId: target.providerInstanceId, model: target.model, options: target.options },
-    role,
-    title,
-    mode: 'async',
-    clientRequestId: crypto.randomUUID(),
-  }, { env })
-  if (!start.ok || !start.data?.taskId) {
-    return { ok: false, timedOut: false, status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
-  }
-  const taskId = start.data.taskId
-  const cancel = (reason) => callToolSync('task_cancel', { taskId, reason }, { env, timeout: 10000 })
-  const onSig = (sig) => { cancel(`interrupted by ${sig}`); process.exit(sig === 'SIGINT' ? 130 : 143) }
-  process.once('SIGINT', onSig)
-  process.once('SIGTERM', onSig)
-  let polls = 0
-  try {
-    let cur = start.data
-    for (;;) {
-      if (cur?.hasPendingQuestion || cur?.pendingApproval) {
-        cancel('blocked on interactive prompt')
-        return { ok: false, timedOut: false, status: 'blocked', error: 'delegated task blocked on question or approval', text: '', taskId }
-      }
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) {
-        cancel('timed out')
-        return { ok: false, timedOut: true, status: 'timed_out', error: `timed out after ${Math.round(timeoutMs / 1000)}s`, text: '', taskId }
-      }
-      if (isTaskDone(cur)) return { ...evaluateCompletedTask(cur, check), taskId }
-      const envPoll = Number(env.T3_DELEGATE_POLL_MS)
-      const step = pollMs ?? (envPoll > 0 ? envPoll : (polls < 5 ? 2000 : 5000))
-      sleepSync(Math.min(step, remaining))
-      if (Date.now() >= deadline) continue
-      polls++
-      const polled = callToolSync('task_status', { taskId }, { env, timeout: Math.max(1, Math.min(30000, deadline - Date.now())) })
-      if (Date.now() >= deadline) continue
-      if (!polled.ok) {
-        cancel('task_status failed')
-        return { ok: false, timedOut: false, status: 'status_error', error: polled.error, text: polled.error, taskId }
-      }
-      cur = polled.data
-    }
-  } finally {
-    process.removeListener('SIGINT', onSig)
-    process.removeListener('SIGTERM', onSig)
-  }
-}
-
 async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister }) {
   const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
   const deadline = Date.now() + timeoutMs
@@ -403,6 +350,5 @@ module.exports = {
   matchesSchema,
   extractJson,
   buildTaskPrompt,
-  runTaskSync,
   runTaskAsync,
 }

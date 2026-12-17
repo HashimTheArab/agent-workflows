@@ -24,11 +24,12 @@ import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 fake = Path(os.environ["FAKE"])
-# argv: [entrypoint?, "acp-mcp-call", tool_name, json_arg]
+# argv: [entrypoint?, "acp-mcp-call", tool_name, json_arg_or_dash]
 args = sys.argv[1:]
 idx = args.index("acp-mcp-call")
 tool = args[idx + 1]
-payload = json.loads(args[idx + 2])
+raw_arg = args[idx + 2]
+payload = json.loads(sys.stdin.read() if raw_arg == "-" else raw_arg)
 
 def emit(structured, is_error=False):
     out = {"content": [], "structuredContent": structured}
@@ -564,6 +565,32 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
             ("codexProxy", "gpt-6.3-astra"),
         })
         self.assertIn(f"Clean head: {pr_head} from {self.base}", (self.fake / "body.md").read_text())
+
+    def test_codex_review_worker_cancels_t3_task_on_sigterm(self) -> None:
+        (self.fake / "hang").write_text("1")
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        review_dir = common / "codex-review" / f"{self.head[:12]}-{self.base[:12]}"
+        review_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            ["node", str(CODEX_REVIEW), self.base, "--now", self.head],
+            cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 15
+            while time.time() < deadline and not (self.fake / "t3-started").exists():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue((self.fake / "t3-started").exists(), "review worker did not start T3 task")
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        cancels = self.t3_cancels()
+        self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
 
 
 if __name__ == "__main__":

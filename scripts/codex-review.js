@@ -29,6 +29,12 @@ const run = (cmd, args, opts = {}) => {
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+function acquire(file) {
+  const lock = fs.openSync(file, 'a')
+  const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
+  if (held.status !== 0) die(2, `could not lock ${file}${held.error ? `: ${held.error.message}` : ''}`)
+  return lock
+}
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
@@ -75,10 +81,21 @@ if (!o.approach && done.length) {
   REVIEW.properties.evidence = { type: 'array', items: str }
 }
 if (o['--now']) {
+  (async () => {
   // A detached checkout of that head, so edits made while the review runs never reach it.
   const tree = at('tree')
   const idle = path.join(common, 'codex-review-idle')
   const removeTree = () => spawnSync('git', ['worktree', 'remove', '--force', tree])
+  const activeCancels = new Set()
+  let exiting = false
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.once(sig, () => {
+      if (exiting) return
+      exiting = true
+      Promise.allSettled([...activeCancels].map((fn) => fn(`interrupted by ${sig}`)))
+        .finally(() => { removeTree(); process.exit(sig === 'SIGINT' ? 130 : 143) })
+    })
+  }
   function moveTree(from, to) {
     const lock = acquire(`${idle}.lock`)
     try {
@@ -141,21 +158,21 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     : { timeout: 3 * 3600000 }
   const timedOut = (child) => child.error?.code === 'ETIMEDOUT'
   let t3CapsLoaded = false, t3Caps = null
-  const getT3Caps = () => {
+  const getT3Caps = async () => {
     if (t3CapsLoaded) return t3Caps
     t3CapsLoaded = true
     if (!t3.isAvailable()) return null
-    const r = t3.callToolSync('orchestrator_capabilities', {})
+    const r = await t3.callToolAsync('orchestrator_capabilities', {})
     if (r.ok) t3Caps = r.data
     return t3Caps
   }
-  const runViaT3 = ({ driverKinds, model, allowAnyDriver = false, name, strictApproachLimit = false }) => {
-    const caps = getT3Caps()
+  const runViaT3 = async ({ driverKinds, model, allowAnyDriver = false, name, strictApproachLimit = false }) => {
+    const caps = await getT3Caps()
     const target = caps && t3.resolveTarget(caps, { driverKinds, model, effort: 'high', allowAnyDriver })
     if (!target) return null
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
-    const res = t3.runTaskSync({
+    const res = await t3.runTaskAsync({
       target,
       prompt,
       schema: REVIEW,
@@ -165,6 +182,10 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
       readOnly: true,
       timeoutMs: processDeadline.timeout,
       validate: (v) => Boolean(usable(v)),
+      onCancelRegister: (cancel) => {
+        activeCancels.add(cancel)
+        return () => activeCancels.delete(cancel)
+      },
     })
     const logLines = [
       `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)}`,
@@ -183,8 +204,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
       : (!res.timedOut && res.status !== 'completed' && limit.test(res.text || res.error || ''))
     return { result: null, timedOut: Boolean(res.timedOut), limited }
   }
-  const codex = (model, name) => {
-    const viaT3 = runViaT3({ driverKinds: ['codex'], model, name })
+  const codex = async (model, name) => {
+    const viaT3 = await runViaT3({ driverKinds: ['codex'], model, name })
     if (viaT3) return viaT3
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
@@ -195,8 +216,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const result = c.status === 0 ? usable(parse(read(answer))) : null
     return { result, timedOut: timedOut(c), limited: !result && limit.test(read(at(`${name}.log`))) }
   }
-  const opus = () => {
-    const viaT3 = runViaT3({ driverKinds: ['claudeAgent'], model: OPUS, allowAnyDriver: true, name: 'claude', strictApproachLimit: Boolean(o.approach) })
+  const opus = async () => {
+    const viaT3 = await runViaT3({ driverKinds: ['claudeAgent'], model: OPUS, allowAnyDriver: true, name: 'claude', strictApproachLimit: Boolean(o.approach) })
     if (viaT3) return viaT3
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
     // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
@@ -215,12 +236,12 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const error = response?.is_error ? response.result : response ? '' : c.stdout
     return { result, limited: !result && (limit.test(error) || limit.test(read(at('claude.log')))) }
   }
-  const primary = o.opusFirst ? opus() : codex(MODEL, 'codex')
+  const primary = o.opusFirst ? await opus() : await codex(MODEL, 'codex')
   let reviewer = o.opusFirst ? 'opus' : 'codex'
   let review = primary
   if (primary.limited) {
     reviewer = o.opusFirst ? 'astra' : 'claude'
-    review = o.opusFirst ? codex(ASTRA, reviewer) : opus()
+    review = o.opusFirst ? await codex(ASTRA, reviewer) : await opus()
   }
   const r = review.result
   if (!r || !treeClean() || !moveTree(tree, idle)) removeTree()
@@ -231,7 +252,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
   } else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
-}
+  })().catch((err) => die(3, err?.message || String(err)))
+} else {
 
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
 const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
@@ -239,12 +261,6 @@ const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
 fs.mkdirSync(dir, { recursive: true })
-function acquire(file) {
-  const lock = fs.openSync(file, 'a')
-  const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
-  if (held.status !== 0) die(2, `could not lock ${file}${held.error ? `: ${held.error.message}` : ''}`)
-  return lock
-}
 const lock = acquire(at('lock'))
 const same = read(at('key')) === key
 if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
@@ -343,6 +359,7 @@ if (o['--pr']) {
   fs.closeSync(bodyLock)
 } else if (since) printReview(JSON.parse(out))
 else console.log(out)
+}
 
 function printReview(v, reviews = [], findings = []) {
   const scope = since ? `Changes since ${since.slice(0, 12)}` : 'Whole PR'
