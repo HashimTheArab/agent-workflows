@@ -33,7 +33,10 @@ jobs:
           # Merged-in commits must be on the default branch too: a stacked PR's parent branch is unreviewed.
           BASE: refs/remotes/origin/${{ github.event.repository.default_branch }} refs/remotes/origin/${{ github.event.pull_request.base.ref }}
           GH_TOKEN: ${{ github.token }}
-          GIT_CONFIG_COUNT: 1
-          GIT_CONFIG_KEY_0: credential.${{ github.server_url }}.helper
-          GIT_CONFIG_VALUE_0: '!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$GH_TOKEN"; fi; }; f'
+          # Clear inherited helpers before Git can save the token.
+          GIT_CONFIG_COUNT: 2
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.${{ github.server_url }}.helper
+          GIT_CONFIG_VALUE_1: '!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$GH_TOKEN"; fi; }; f'
         run: python3 -I checker/scripts/review_record.py --remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"

@@ -76,6 +76,19 @@ class ReviewRecordTest(unittest.TestCase):
         self.commit("extra", "unreviewed")
         self.assertIn("has no review", self.remote_check(body, remote).stdout)
 
+    def test_remote_merge_honors_pr_attributes(self) -> None:
+        self.git("config", "uploadpack.allowFilter", "true")
+        clean = self.commit(".gitattributes", "a.txt -merge\n")
+        self.on_main("a.txt", "1\n2\n3\nmain\n")
+        self.git("merge", "-q", "--no-commit", "-s", "ours", "main")
+        # This resolution matches the automatic text merge if Git ignores -merge.
+        self.commit("a.txt", "1\n2 feat\n3\nmain\n")
+        body = f"Clean head: {clean}"
+        self.assertIn("resolved conflicts", self.run_check(body)[1])
+        run = self.remote_check(body, Path(self.repo).as_uri())
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("resolved conflicts", run.stdout)
+
     def test_exact_match_passes(self) -> None:
         self.assertTrue(self.run_check(f"x\r\nClean head: {self.clean}\r\n")[0])
 
@@ -180,11 +193,28 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertRegex(run.stdout, r"^::error title=Review record::git rev-list .*\n$")
 
-    def test_checker_is_not_checked_out_inside_the_pr(self) -> None:
+    def test_workflow_token_is_not_saved_by_inherited_helpers(self) -> None:
         wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
-        paths = [p.rstrip("/") + "/" for p in re.findall(r"^\s+path: (\S+)", wf, re.M)]
-        self.assertEqual(len(paths), wf.count("uses: actions/checkout@"), "every checkout names its own directory")
-        self.assertFalse(any(a != b and b.startswith(a) for a in paths for b in paths), paths)
+        server = "https://example.invalid"
+        env = {**ENV, "HOME": self.repo, "XDG_CONFIG_HOME": self.repo, "GH_TOKEN": "dummy", "GIT_TERMINAL_PROMPT": "0"}
+        for key, value in re.findall(r"^\s+(GIT_CONFIG_\w+): (.*)$", wf, re.M):
+            env[key] = value.strip("'").replace("${{ github.server_url }}", server)
+        self.git("config", "credential.helper", "store")
+
+        def credential(action: str, data: str) -> str:
+            return subprocess.run(["git", "credential", action], input=data, cwd=self.repo, env=env,
+                                  text=True, capture_output=True, check=True).stdout
+
+        filled = credential("fill", f"url={server}/org/repo.git\n\n")
+        self.assertIn("password=dummy", filled)
+        credential("approve", filled)
+        self.assertFalse((Path(self.repo) / ".git-credentials").exists())
+
+    def test_workflow_checks_out_only_the_pinned_checker(self) -> None:
+        wf = (Path(__file__).resolve().parents[1] / ".github/workflows/review-record.yml").read_text()
+        self.assertEqual(wf.count("uses: actions/checkout@"), 1)
+        self.assertEqual(re.findall(r"^\s+path: (\S+)", wf, re.M), ["checker"])
+        self.assertEqual(re.findall(r"^\s+ref: (.*)$", wf, re.M), ["${{ job.workflow_sha }}"])
 
     def test_workflow_bases_are_the_remote_default_branch_and_target(self) -> None:
         # A tag named like the remote branch must not stand in for it.
