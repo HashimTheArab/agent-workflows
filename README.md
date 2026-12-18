@@ -40,7 +40,7 @@ Both hosts run [the same workflow](plugins/engineering-workflows/workflows/conve
 | Extra review, fixes, closure, arbitration | Opus, high | GPT-6.3 Astra, high |
 | Shell steps | Sonnet, low | Direct bash (Node) |
 | Independent review | GPT-6.2 Sol, high | GPT-6.2 Sol, high |
-| Independent review (usage-limit fallback) | Opus 5.5, high | Opus 5.5, high |
+| Independent review (usage-limit fallback) | Opus 5.5, then GPT-6.3 Astra if Opus also runs out | Opus 5.5, then GPT-6.3 Astra if Opus also runs out |
 
 In Codex, pass the workflow arguments as JSON on stdin from a clean, pushed PR worktree with a trusted gate command (replace the sample values for your change):
 
@@ -49,6 +49,8 @@ jq -n --arg wt "$PWD" \
   '{wt: $wt, base: "main", pr: 123, gate: "npm test", done: "Empty searches show all results."}' |
   node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
 ```
+
+When the extra review should use Opus if available, run the Codex launcher with `"opusFirst": true`. It adds an independent Opus 5.5 review and automatically uses GPT-6.3 Astra at high effort if Claude reports an exhausted usage limit. The review record names the model that answered. Use the Codex launcher from the start for this fallback, since Claude Code's native workflow can pause outside the script when its usage runs out.
 
 See [`delivery-loop/SKILL.md#review`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#review) for arguments, review selection, finding dispositions, and publication rules.
 

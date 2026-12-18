@@ -390,6 +390,15 @@ echo "$c"'''))
         self.assertIn("gpt-6.3-astra", json.loads(r.stdout)["reviewer"])
         self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.3-astra"])
 
+    def test_review_uses_astra_after_both_usage_limits(self) -> None:
+        (self.fake / "limit").write_text("You've hit your usage limit.")
+        (self.fake / "claude-fails").write_text("You've hit your weekly Opus usage limit")
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("gpt-6.3-astra", json.loads(r.stdout)["reviewer"])
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.2-sol", "gpt-6.3-astra"])
+
     def test_a_long_review_exits_75_and_a_rerun_collects_it(self) -> None:
         (self.fake / "sleep").write_text("3")
         r = self.review("--wait", "1")

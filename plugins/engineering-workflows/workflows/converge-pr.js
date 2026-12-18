@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Review a PR against the current request, verify one batch of fixes locally and publish only checked commits',
-  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), replyBots?}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
+  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), opusFirst? (Codex-hosted extra review with Astra on Claude usage exhaustion), replyBots?}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
   phases: [
     { title: 'Review', detail: 'one independent review, a second opinion on explicit request or prior correctness risks, then one fix batch and independent verification' },
     { title: 'Bots', detail: 'read the review bots once on the final head; fix (P2 only), reject or list each open bot thread, and hand back a P0/P1; reply and resolve it when replyBots is set' },
@@ -27,6 +27,9 @@ const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The detached reviewer ships beside the plugin in the marketplace checkout.
 const host = typeof codexHost === 'undefined' ? null : codexHost
+const opusFirst = A.opusFirst === true
+if (opusFirst && !host) throw new Error('opusFirst requires the Codex workflow launcher')
+const requestExtra = A.deep === true || opusFirst
 const DEEP = host ? host.deep : 'Opus'
 const REVIEWER_PATH = host ? q(host.reviewer) : '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"'
 const REVIEWER = REVIEWER_PATH
@@ -142,6 +145,7 @@ const said = (c) => `${c.lines} non-test lines (${c.added} added, ${c.deleted} d
 
 let roundsUsed = 0, reviewedHead = null, carried = []
 let gatedHead = null, primaryReview = null, extraRequested = false, deepReviewCount = null, candidate = null
+let deepReviewer = opusFirst ? 'Claude Opus 5.5' : DEEP
 const fixed = [], rejected = [], followUps = [], history = [], bots = [], publishedCommits = [], rows = new Map()
 const cell = (v) => oneLine(v)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -163,7 +167,7 @@ const renderHandoff = (out, meta = {}) => {
   const status = []
   if (primaryReview) status.push(`Primary review: ${cell(primaryReview.reviewer)} at \`${primaryReview.head}\`, ${primaryReview.count} finding(s).`)
   else status.push('No independent review completed in this run.')
-  if (extraRequested) status.push(deepReviewCount == null ? `Extra review: ${cell(DEEP)} did not complete.` : `Extra review: ${cell(DEEP)} at \`${primaryReview.head}\`, ${deepReviewCount} finding(s).`)
+  if (extraRequested) status.push(deepReviewCount == null ? `Extra review: ${cell(deepReviewer)} did not complete.` : `Extra review: ${cell(deepReviewer)} at \`${primaryReview.head}\`, ${deepReviewCount} finding(s).`)
   for (const c of publishedCommits) status.push(`Published ${c.what}: \`${c.head}\` (verified by ${c.verifier}).`)
   if (candidate) status.push(candidate.uncertain ? `Local candidate: \`${candidate.head}\` (publication could not be confirmed; check local and remote heads).` : `Local unpushed candidate: \`${candidate.head}\` (not published to the PR).`)
   const head = meta.sha || out.reviewedHead
@@ -274,7 +278,7 @@ let risks = fetched.output.split('\n').flatMap((l) => {
   return w ? [{ severity: w[1], file: w[2], title: w[2] === 'prior review' || w[3].endsWith(` (${w[2]})`) ? w[3] : `${w[3]} (${w[2]})` }] : []
 })
 
-if (host && (A.deep === true || risks.length) && !host.resolveT3Target('opus')) {
+if (host && (requestExtra || risks.length) && !host.resolveT3Target('opus')) {
   const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
   if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: 0, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
 }
@@ -287,7 +291,7 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([2, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots])
+const identity = JSON.stringify([2, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : [])])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 const remote = `gh pr view ${q(PR)} --json headRefOid,baseRefName,baseRefOid -q '[.headRefOid, .baseRefName, .baseRefOid] | join(" ")'`
@@ -341,10 +345,10 @@ try {
   // The review waits what is left of 540 s after the gate, under the 600 s Bash timeout; exit 75 reruns the step, and the gate's marker skips it.
   // A finding's full text stays in the step's file; the step prints a short form of the first PAGE, then the header, which the
   // tail kept by the step's output limit always holds.
-  const codex = async (label) => {
+  const codex = async (label, preferOpus = false) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
     const fields = '{severity, correctness, file, line, title: .title[:120]}'
-    const out = await gated(label, `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`)
+    const out = await gated(label, `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE}${preferOpus ? ' --opus-first' : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`)
     const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))
     const v = i >= 0 && JSON.parse(lines[i])
     if (!v || !/^[0-9a-f]{40}$/.test(v.head) || !(v.n >= 0)) throw new Error(`${label} printed no review\n${out.slice(-800)}`)
@@ -373,7 +377,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   if (!resume && cx.head !== DRAFT) throw new Error('the draft moved before review')
   primaryReview = { reviewer: cx.reviewer, head: cx.head, count: cx.findings.length }
   gatedHead = reviewedHead = cx.head
-  const extra = A.deep === true || risks.length > 0
+  const extra = requestExtra || risks.length > 0
   extraRequested = extra
   const B = A.budget, planned = [[B?.lines, 'lines'], [B?.files, 'files'], [B?.concepts, 'new concepts']].filter(([v]) => v != null).map(([v, u]) => `${v} ${u}`).join(', ')
   history.push(`Draft: ${said(first)}${planned ? `, budget ${planned}` : ''}. Risk: ${cx.risk}`)
@@ -398,14 +402,27 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   const c1 = reports(1)
   for (const f of [...priorRisks, ...c1]) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.', { repeat: repeatedIds.has(f.id) })
   if (extra) carried = [...priorRisks, ...c1.filter(mandatory)]
-  const dp = extra ? await deepReview() : []
+  let dp = []
+  if (extra) {
+    if (opusFirst && !/Claude Opus|gpt-6\.3-astra/.test(cx.reviewer)) {
+      interrupted = 'Opus-first review'
+      const second = saved.extra ||= await codex(interrupted, true)
+      interrupted = ''
+      if (second.head !== cx.head) throw new Error('the extra reviewer saw a different head')
+      deepReviewer = second.reviewer
+      dp = second.findings.map((f, i) => ({ ...f, scenario: `The full finding is .findings[${i}] in ${second.out}` }))
+    } else {
+      deepReviewer = DEEP
+      dp = await deepReview()
+    }
+  }
   if (extra) deepReviewCount = dp.length
   const d1 = reports(1, dp).slice(c1.length)
   for (const f of d1) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.')
   const found = [...priorRisks, ...c1, ...d1]
   carried = found.filter(mandatory)
   followUps.push(...found.filter(f => !mandatory(f)).map(brief))
-  history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${extra ? `, ${DEEP} ${dp.length}` : ''}, ${carried.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
+  history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${extra ? `, ${deepReviewer} ${dp.length}` : ''}, ${carried.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)
   const arbiter = (f, reason, phase = 'Review') => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
 The implementer rejected it: ${reason}${NOTES}
