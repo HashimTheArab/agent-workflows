@@ -131,9 +131,9 @@ case "$1 $2" in
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
-       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h' "$FAKE/threads.json"; exit; fi
+       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h | [.]' "$FAKE/threads.json"; exit; fi
        q="$FAKE/q$n.json"; [ -f "$q" ] || q="$FAKE/threads.json"; [ -s "$q" ] || exit 1
-       case "$*" in *--paginate*'$endCursor'*pageInfo*) cat "$q" ;; *) jq -c -n input "$q" ;; esac ;;
+       case "$*" in *--paginate*--slurp*'$endCursor'*pageInfo*) jq -s . "$q" ;; *) jq -c -n input "$q" ;; esac ;;
   esac ;;
 esac
 """
@@ -205,6 +205,7 @@ class ConvergeBotsTest(unittest.TestCase):
         reviewer = self.home / ".claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"
         reviewer.parent.mkdir(parents=True)
         reviewer.write_text(REVIEWER)
+        shutil.copy(ROOT / "scripts/converge-ops.js", reviewer.parent)
         self.wt = self.tmp / "wt"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
@@ -348,7 +349,9 @@ Path(arg("-o")).write_text(json.dumps(answer))
         base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
         env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
-        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+        env["AGENT_WORKFLOWS_BIN"] = str(self.bin)
+        subprocess.run([ROOT / "install.sh"], env=env, check=True, capture_output=True)
+        run = subprocess.run(["converge-pr"], input=json.dumps(args), text=True,
                              env=env, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
         self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"review", "deep", "fixer", "closure", "arbiter"})
@@ -689,13 +692,25 @@ signal.pause()
         self.assertEqual(self.mutations(), [])
 
     def test_a_failed_gate_hands_back_before_any_round(self) -> None:
-        out = self.run_workflow([[]], gate="echo secret-dsn; false")
-        r = out["result"]
-        self.assertEqual(r["roundsUsed"], 0)
-        self.assertIn("codex r1 failed (exit 1): gate failed", r["handBack"])
-        self.assertIn("secret-dsn", r["handBack"])
+        logs = []
+        for code in (2, 75):
+            gate = f"printf '%09000d' 1; echo secret-dsn; exit {code}"
+            r = self.run_workflow([[]], gate=gate)["result"]
+            self.assertEqual(r["roundsUsed"], 0)
+            self.assertIn(f"codex r1 failed (exit {code}): gate failed", r["handBack"])
+            failure = r["failure"]
+            self.assertEqual(failure["exitCode"], code)
+            self.assertIn("secret-dsn", failure["diagnostic"])
+            self.assertLess(len(failure["diagnostic"]), 2000)
+            logs.append(Path(failure["logPath"]))
+            self.assertIn(str(logs[-1]), r["handBack"])
+            self.assertNotIn(str(logs[-1]), (self.fake / "body.md").read_text())
+            self.assertNotIn("secret-dsn", (self.fake / "body.md").read_text())
+        self.assertEqual(len(set(logs)), 2)
+        for log in logs:
+            self.assertGreater(log.stat().st_size, 9000)
+            self.assertEqual(log.stat().st_mode & 0o077, 0)
         self.assertEqual(self.reviews(), [])
-        self.assertNotIn("secret-dsn", (self.fake / "body.md").read_text())
 
     def test_a_failed_body_read_or_write_hands_back_and_keeps_the_body(self) -> None:
         for fail in ("view.fail", "edit.fail"):

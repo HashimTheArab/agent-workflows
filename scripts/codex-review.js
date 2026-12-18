@@ -14,7 +14,7 @@ const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-const MODEL = t3.SOL, ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
+const { SOL: MODEL, ASTRA, OPUS } = t3
 const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
 const SMALL_LINES = 50, FOLLOWUP_MAX_LINES = 200, FOLLOWUP_MAX_ROUNDS = 2
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
@@ -269,13 +269,13 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
-  } else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+  } else console.log(JSON.stringify({ head, base, since, model: { codex: MODEL, astra: ASTRA, opus: OPUS, claude: OPUS }[reviewer], evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {
 ;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
+const key = `${MODEL} ${ASTRA} ${OPUS} ${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -445,7 +445,7 @@ if (o['--pr']) {
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const why = v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
-  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)
+  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 2.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)
   const approved = !blocks && !since && small
   const active = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`]
   const section = [...active, END].join('\n')

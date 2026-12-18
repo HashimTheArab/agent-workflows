@@ -74,6 +74,28 @@ class CodexReviewTest(unittest.TestCase):
         self.answer([])
         (self.fake / "body.md").write_text("Intro\n")
 
+    def test_standalone_install_respects_existing_commands(self) -> None:
+        install = SCRIPT.parents[1] / "install.sh"
+        directory = self.tmp / "custom bin"
+        directory.mkdir()
+        self.env.update(AGENT_WORKFLOWS_BIN=str(directory), PATH=f"{directory}:{self.env['PATH']}")
+        review, workflow = directory / "codex-review", directory / "converge-pr"
+        review.write_text("mine")
+        self.assertNotEqual(subprocess.run([install], env=self.env, capture_output=True).returncode, 0)
+        self.assertFalse(workflow.is_symlink())
+        self.assertEqual(review.read_text(), "mine")
+        review.unlink()
+        for _ in range(2):
+            subprocess.run([install], env=self.env, capture_output=True, check=True)
+        run = subprocess.run(["codex-review", self.base, "--done", "check a.go"], cwd=self.wt,
+                             env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(run.stdout)["head"], self.git("rev-parse", "HEAD"))
+        workflow.unlink()
+        workflow.symlink_to("another checkout")
+        subprocess.run([install, "--uninstall"], env=self.env, check=True)
+        self.assertEqual(os.readlink(workflow), "another checkout")
+        self.assertFalse(review.is_symlink())
+
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.wt), *args], check=True, env=self.env, capture_output=True, text=True).stdout.strip()
 
@@ -534,7 +556,7 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet from ", body)
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet from ", body)
         # The fix's review replaces the section; a P3 alone leaves the head clean.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -565,7 +587,7 @@ exec {real} "$@"
         self.assertEqual(retry.returncode, 2)
         self.assertEqual(json.loads(retry.stdout)["handoff"], handoff)
         body = (self.fake / "body.md").read_text()
-        self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: " + head + " from ", body)
+        self.assertIn("so these remain.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 2 of 2.\nClean head: " + head + " from ", body)
         # No third review follows.
         (self.wt / "a.go").write_text("again\n")
         self.commit("again")
@@ -622,7 +644,7 @@ exec {real} "$@"
         self.assertIn(f"Clean head: {self.git('rev-parse', 'HEAD')}", (self.fake / "body.md").read_text())
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
-        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_late_blocker_can_revoke_a_clean_last_review(self) -> None:
         self.answer([P2])
@@ -640,7 +662,7 @@ exec {real} "$@"
         shutil.rmtree(Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "opus-review")
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--opus-first", "--pr", "1").returncode, 0)
-        self.assertIn("[P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 2 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_target_advance_does_not_erase_a_late_blocker(self) -> None:
         self.assertEqual(self.review("--pr", "1").returncode, 0)
@@ -648,7 +670,7 @@ exec {real} "$@"
         tip = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}"), "-p", self.base, "-m", "advance")
         (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5" "$FAKE/body.md"', f'cp "$5" "$FAKE/body.md"; echo {tip} > "$FAKE/prbase"'))
         self.assertIn("PR moved", self.review("--opus-first", "--pr", "1").stderr)
-        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_concurrent_hosts_preserve_a_blocking_review(self) -> None:
         self.answer([{**P2, "severity": "P1"}])
@@ -663,7 +685,7 @@ exec {real} "$@"
             run.communicate(timeout=15)
         self.assertEqual(runs[0].returncode, 0)
         self.assertIn(runs[1].returncode, [0, 2])
-        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 3.\nClean head: none yet", (self.fake / "body.md").read_text())
+        self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
         self.answer([P2])
@@ -672,7 +694,7 @@ exec {real} "$@"
         again = self.review("--pr", "1")
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(json.loads(again.stdout)["handoff"], json.loads(first.stdout)["handoff"])
-        self.assertIn("Rounds used: 1 of 3.\n", (self.fake / "body.md").read_text())
+        self.assertIn("Rounds used: 1 of 2.\n", (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("fixed\n")
         self.commit("fix")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
@@ -746,7 +768,7 @@ exec {real} "$@"
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("grow")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet from ",
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 2.\nClean head: none yet from ",
                       (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n")
         self.commit("trim")
@@ -811,7 +833,7 @@ exec {real} "$@"
         self.commit("fix")
         self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 3.\nClean head: none yet from ", (self.fake / "body.md").read_text())
+        self.assertIn("- [P1] bug (a.go:3)\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_risky_or_large_change_gets_no_clean_head(self) -> None:
         head = self.git("rev-parse", "HEAD")
@@ -835,7 +857,7 @@ exec {real} "$@"
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("large")
         self.review("--pr", "1")
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 3.\nClean head: none yet from ", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
         # A local base with an unpublished commit that is part of the PR would hide it from the review.

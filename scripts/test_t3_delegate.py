@@ -498,7 +498,7 @@ case "$1 $2" in
       *) echo REPO_ID ;;
     esac ;;
   "pr edit") cp "$5" "$FAKE/body.md" ;;
-  "api graphql") cat "$FAKE/threads.json" ;;
+  "api graphql") jq -s . "$FAKE/threads.json" ;;
 esac
 """)
         (self.bin / "gh").chmod(0o755)

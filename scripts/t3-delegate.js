@@ -6,7 +6,7 @@
 const crypto = require('node:crypto')
 const { spawn, spawnSync } = require('node:child_process')
 
-const SOL = 'gpt-6.2-sol'
+const SOL = 'gpt-6.2-sol', ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
 const EFFORT_OPTION_IDS = ['reasoningEffort', 'effort', 'reasoning_effort', 'thought_level']
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'interrupted', 'timed_out'])
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -365,7 +365,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
 }
 
 module.exports = {
-  SOL,
+  SOL, ASTRA, OPUS,
   isAvailable,
   callToolSync,
   callToolAsync,
