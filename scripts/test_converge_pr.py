@@ -1084,11 +1084,16 @@ exec {shutil.which("git")} "$@"
         self.assertNotIn("arbiter B1", out["calls"])
 
     def test_p1_bot_thread_is_handed_back_without_a_fix(self) -> None:
+        saved = self.wt / ".git" / "converge-bot-threads.json"
+        saved.touch()
+        saved.chmod(0o644)
         body = '<!-- x -->\n\n**<picture><img alt=""></picture> Major** · **Correctness**\n\n**Race**'
         out = self.run_workflow([[thread(1, body)]], fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertFalse(out["result"]["ready"])
         self.assertNotIn("bot fixer", out["calls"])
         self.assertEqual([f["title"] for f in out["result"]["open"]], ["Race"])
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(saved.read_text())[0]["scenario"], body)
 
     def test_review_threads_are_read_across_pages(self) -> None:
         (self.fake / "q1.json").write_text(self.snapshot([thread(1, "**A**")], [CODERABBIT])

@@ -301,6 +301,12 @@ echo "$c"'''))
         self.assertEqual(r.returncode, 0, r.stderr)
         v = json.loads(r.stdout)
         self.assertEqual((v["reviewer"], v["findings"], v["counted"]), (CLAUDE_NAME, [P2], 1))
+        cached = next((self.wt / ".git" / "codex-review").glob("*/out"))
+        legacy = json.loads(cached.read_text())
+        del legacy["model"]
+        cached.write_text(json.dumps(legacy))
+        replay = self.review("--done", "show the requested value")
+        self.assertEqual(json.loads(replay.stdout).get("model"), "claude-opus-5-5")
         self.assertEqual(len(self.calls()), 1)  # no second Codex try against a limit
         self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
         # The caller's settings, hooks and MCP servers never widen what the fallback may run.

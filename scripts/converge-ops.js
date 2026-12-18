@@ -144,7 +144,10 @@ function readBots(nodes) {
     const hash = createHash('sha256').update(JSON.stringify([t.id, t.path, severity, title, body])).digest('hex').slice(0, 12)
     threads.push({ id: `B${threads.length + 1}`, thread: t.id, file: t.path, line: t.line || 0, severity, title, scenario: body, hash })
   }
-  fs.writeFileSync(file, JSON.stringify(threads), { mode: 0o600 })
+  // Older snapshots may be readable by other users. Never reuse their inode.
+  const temp = `${file}.${randomUUID()}`
+  fs.writeFileSync(temp, JSON.stringify(threads), { flag: 'wx', mode: 0o600 })
+  fs.renameSync(temp, file)
   for (const { scenario, title, ...t } of threads.slice(0, Number(pageSize))) print({ ...t, title: short(title, 80) })
   const content = JSON.stringify(threads.map(({ line, ...t }) => t)) + '\n'
   const threadHash = execFileSync('git', ['hash-object', '--stdin'], { input: content, encoding: 'utf8' }).trim()

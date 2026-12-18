@@ -16,6 +16,7 @@ const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
 const { SOL: MODEL, ASTRA, OPUS } = t3
 const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
+const models = new Map([[NAMES.codex, MODEL], [NAMES.astra, ASTRA], [NAMES.opus, OPUS], [NAMES.claude, OPUS]])
 const SMALL_LINES = 50, FOLLOWUP_MAX_LINES = 200, FOLLOWUP_MAX_ROUNDS = 2
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
@@ -269,7 +270,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
-  } else console.log(JSON.stringify({ head, base, since, model: { codex: MODEL, astra: ASTRA, opus: OPUS, claude: OPUS }[reviewer], evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+  } else console.log(JSON.stringify({ head, base, since, model: models.get(NAMES[reviewer]), evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {
@@ -312,10 +313,11 @@ for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exi
 }
 const code = Number(read(at('exit')))
 if (code !== 0) { fs.writeFileSync(at('seen'), 'yes'); die(code, `${read(at('out')).slice(-1500)}\n${read(at('log')).slice(-2500)}`) }
-const out = read(at('out')).trim()
+const v = JSON.parse(read(at('out')))
+if (!o.approach) v.model ??= models.get(v.reviewer)
+const out = JSON.stringify(v)
 if (o['--pr']) {
   const bodyLock = acquire(path.join(common, 'codex-review-body.lock'))
-  const v = JSON.parse(out)
   let handoff = [v]
   process.once('exit', () => printReview(...handoff))
   const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
@@ -471,7 +473,7 @@ if (o['--pr']) {
   if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
   fs.closeSync(bodyLock)
   }
-} else if (since) printReview(JSON.parse(out))
+} else if (since) printReview(v)
 else console.log(out)
 })().catch((err) => die(2, err?.message || String(err)))
 }
