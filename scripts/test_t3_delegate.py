@@ -779,7 +779,6 @@ touch "$FAKE/cli-started"
 sleep 1.5
 h="$(git -C "$c" rev-parse HEAD)"
 sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
-touch "$FAKE/cli-finished"
 """)
         (self.bin / "codex").chmod(0o755)
         proc = subprocess.Popen(
@@ -800,10 +799,13 @@ touch "$FAKE/cli-finished"
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate(timeout=5)
+        # The detached worker still moves its checkout after the CLI returns.
+        review = next((self.wt / ".git" / "codex-review").glob("*/pid")).parent
         deadline = time.time() + 10
-        while time.time() < deadline and not (self.fake / "cli-finished").exists():
+        while time.time() < deadline and not (review / "exit").exists():
             time.sleep(0.05)
-        self.assertTrue((self.fake / "cli-finished").exists(), "standalone reviewer was killed instead of staying detached")
+        self.assertEqual((review / "exit").read_text().strip(), "0", (review / "log").read_text())
+        self.assertEqual(json.loads((review / "out").read_text())["head"], self.head)
 
 
 if __name__ == "__main__":
