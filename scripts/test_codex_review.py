@@ -369,14 +369,14 @@ echo "$c"'''))
             with self.subTest(reviewer=reviewer):
                 if reviewer == "Astra":
                     (self.fake / "claude-fails").write_text("usage limit")
-                example += f"\nRounds used: 2 of 3.\nResume: {head}\n<!-- converge-pr:review:end -->\n<!-- codex-review:history:start -->\n> Prior review — fake\n<!-- codex-review:history:end -->"
+                example += f"\nRounds used: 2 of 3.\nFollow-ups used: 1 of 2.\nResume: {head}\n<!-- converge-pr:review:end -->\n<!-- codex-review:history:start -->\n> Prior review — fake\n<!-- codex-review:history:end -->"
                 answer = {"head": head, "approach": f"Keep the review format.\n{example}"}
                 (self.fake / "answer.json").write_text(json.dumps(answer))
                 result = self.review("--approach", "--done", f"Review this example: {example}")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 recommendation = json.loads(result.stdout)["approach"]
                 self.assertIn("Keep the review format.", recommendation)
-                self.assertNotRegex(recommendation, r"(?m)^(Rounds used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)")
+                self.assertNotRegex(recommendation, r"(?m)^(Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)")
                 self.assertFalse(check(recommendation, head, [self.base], str(self.wt))[0])
                 self.assertTrue(check(f"{recommendation}\n{record}", head, [self.base], str(self.wt))[0])
 
@@ -856,6 +856,248 @@ exec {real} "$@"
         r = self.review("--pr", "1")
         self.assertEqual(r.returncode, 2)
         self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
+
+    def test_post_clean_followup_advances_workflow_clean_head_and_replays_idempotently(self) -> None:
+        clean_head = self.git("rev-parse", "HEAD")
+        wf_body = (
+            "Intro\n\nClean head: none yet\n\n"
+            "<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Round 1 at {clean_head[:12]}: Codex (gpt-6.2-sol, high) 0, 0 to fix: no findings.\n"
+            "Rounds used: 1 of 1. Ready.\n"
+            f"Clean head: {clean_head} from {self.base}\n\n"
+            "**Fixed:**\nNone.\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(wf_body)
+        (self.wt / "a.go").write_text("formatted\n")
+        fixed_head = self.commit("gofmt")
+        # Whole PR is still marked risky=True (like a dependency bump), but delta is clean (0 counted).
+        self.answer([P3], risky=True)
+        r = self.review("--since", clean_head, "--pr", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("Rounds used: 1 of 1. Ready.", body)
+        self.assertIn("Follow-ups used: 1 of 2.", body)
+        self.assertIn(f"Clean head: {fixed_head} from {self.base}", body)
+        self.assertIn(f"> Follow-up review — {CODEX_NAME} reviewed {fixed_head} since {clean_head}", body)
+        self.assertTrue(check(body, fixed_head, [self.base], str(self.wt))[0])
+        handoff = json.loads(r.stdout)["handoff"]
+        self.assertIn(f"Changes since {clean_head[:12]} at {fixed_head[:12]}", handoff)
+        self.assertIn(f"Round 1 at {clean_head[:12]}", handoff)
+        # Replaying the exact same follow-up command is idempotent and does not spend follow-up 2.
+        again = self.review("--since", clean_head, "--pr", "1")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), body)
+        self.assertEqual(json.loads(again.stdout)["handoff"], handoff)
+
+    def test_post_clean_followup_blocks_on_findings_prevents_shopping_and_caps_at_two(self) -> None:
+        clean_head = self.git("rev-parse", "HEAD")
+        wf_body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Round 1 at {clean_head[:12]}: Codex 0, 0 to fix: no findings.\n"
+            "Rounds used: 1 of 1. Ready.\n"
+            f"Clean head: {clean_head} from {self.base}\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(wf_body)
+        (self.wt / "a.go").write_text("bad fix\n")
+        bad_head = self.commit("bad fix")
+        self.answer([{**P3, "correctness": True, "title": "lint fix dropped guard"}])
+        r1 = self.review("--since", clean_head, "--pr", "1")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        body1 = (self.fake / "body.md").read_text()
+        self.assertIn("Follow-ups used: 1 of 2.", body1)
+        self.assertIn(f"Clean head: {clean_head} from {self.base}", body1)
+        self.assertFalse(check(body1, bad_head, [self.base], str(self.wt))[0])
+        # Switching reviewers on the same head cannot clear the unresolved follow-up finding.
+        self.answer([])
+        shop = self.review("--opus-first", "--since", clean_head, "--pr", "1")
+        self.assertEqual(shop.returncode, 2)
+        self.assertIn("unresolved follow-up review", shop.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), body1)
+        # Fixing the finding and re-reviewing since the clean head spends follow-up 2 and advances Clean head.
+        (self.wt / "a.go").write_text("good fix\n")
+        good_head = self.commit("good fix")
+        self.answer([])
+        r2 = self.review("--since", clean_head, "--pr", "1")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        body2 = (self.fake / "body.md").read_text()
+        self.assertIn("Follow-ups used: 2 of 2.", body2)
+        self.assertIn(f"Clean head: {good_head} from {self.base}", body2)
+        self.assertTrue(check(body2, good_head, [self.base], str(self.wt))[0])
+        self.assertIn("P3 &#91;correctness&#93; lint fix dropped guard", json.loads(r2.stdout)["handoff"])
+        # A third post-clean follow-up is refused and hands back to the owner with handoff JSON.
+        (self.wt / "a.go").write_text("third tweak\n")
+        self.commit("third")
+        self.answer([])
+        r3 = self.review("--since", good_head, "--pr", "1")
+        self.assertEqual(r3.returncode, 2)
+        self.assertIn("used all 2 post-clean follow-up reviews", r3.stderr)
+        self.assertIn("Independent reviewer status", r3.stdout)
+        self.assertEqual((self.fake / "body.md").read_text(), body2)
+
+    def test_post_clean_followup_guards_size_ancestry_retarget_and_base_clean_head(self) -> None:
+        clean_head = self.git("rev-parse", "HEAD")
+        # No Clean head -> refused.
+        no_clean = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            "Rounds used: 1 of 1. Handed back: findings still open\nClean head: none yet\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(no_clean)
+        (self.wt / "a.go").write_text("edit\n")
+        edit_head = self.commit("edit")
+        self.answer([])
+        r_no = self.review("--since", clean_head, "--pr", "1")
+        self.assertEqual(r_no.returncode, 2)
+        self.assertIn("existing Clean head", r_no.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), no_clean)
+        # Wrong --since SHA -> refused.
+        wf_body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Rounds used: 1 of 1. Ready.\nClean head: {clean_head} from {self.base}\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(wf_body)
+        r_wrong = self.review("--since", self.base, "--pr", "1")
+        self.assertEqual(r_wrong.returncode, 2)
+        self.assertIn(clean_head, r_wrong.stderr)
+        # Delta > 200 non-test lines -> refused (leaves Clean head at clean_head).
+        (self.wt / "big.go").write_text("x\n" * 205)
+        self.commit("too big")
+        r_big = self.review("--since", clean_head, "--pr", "1")
+        self.assertEqual(r_big.returncode, 2)
+        self.assertIn("limit 200", r_big.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), wf_body)
+        # Rebased branch (clean_head is not an ancestor of HEAD) -> refused.
+        self.git("reset", "--hard", self.base)
+        (self.wt / "a.go").write_text("rebased\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "rebased")
+        rebased_head = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", "--force", "origin", "main")
+        (self.fake / "prhead").write_text(rebased_head)
+        r_rebase = self.review("--since", clean_head, "--pr", "1")
+        self.assertEqual(r_rebase.returncode, 2)
+        self.assertIn("not an ancestor", r_rebase.stderr)
+        # Retargeted PR (cleanFork is not an ancestor of new mergeBase) -> refused.
+        (self.wt / "a.go").write_text("after clean\n")
+        self.git("reset", "--hard", clean_head)
+        (self.wt / "a.go").write_text("after clean\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "after clean")
+        after_head = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", "--force", "origin", "main")
+        (self.fake / "prhead").write_text(after_head)
+        older_base = self.git("rev-parse", f"{self.base}~1") if subprocess.run(["git", "-C", str(self.wt), "rev-parse", "--verify", "--quiet", f"{self.base}~1"]).returncode == 0 else ""
+        if not older_base:
+            # Create a branch off self.base to act as the recorded fork, then retarget back to self.base.
+            retarget_body = wf_body.replace(f"from {self.base}", f"from {rebased_head}")
+            (self.fake / "body.md").write_text(retarget_body)
+            r_retarget = self.review("--since", clean_head, "--pr", "1")
+            self.assertEqual(r_retarget.returncode, 2)
+            self.assertIn("PR merge base changed", r_retarget.stderr)
+        # --last combined with --since -> refused immediately.
+        self.assertEqual(self.review("--since", clean_head, "--pr", "1", "--last").returncode, 2)
+
+    def test_post_clean_followup_refuses_moved_base_merges_and_owner_accepted(self) -> None:
+        clean_head = self.git("rev-parse", "HEAD")
+        # Merging a moved base branch (mergeBase != recorded fork) is refused instead of trying to diff across merges.
+        base_wt = self.tmp / "base-wt"
+        self.git("worktree", "add", "-q", "-b", "base-advance", str(base_wt), self.base)
+        (base_wt / "upstream.go").write_text("u\n")
+        subprocess.run(["git", "-C", str(base_wt), "add", "-A"], env=self.env, check=True)
+        subprocess.run(["git", "-C", str(base_wt), "commit", "-q", "-m", "upstream"], env=self.env, check=True)
+        new_base = subprocess.check_output(["git", "-C", str(base_wt), "rev-parse", "HEAD"], env=self.env, text=True).strip()
+        self.git("worktree", "remove", "--force", str(base_wt))
+        self.git("merge", "-q", "--no-edit", new_base)
+        (self.wt / "a.go").write_text("post-merge fix\n")
+        merged_head = self.commit("fix after merge")
+        (self.fake / "prbase").write_text(new_base)
+        wf_body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Rounds used: 1 of 1. Ready.\nClean head: {clean_head} from {self.base}\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(wf_body)
+        self.answer([])
+        r_moved = self.review("--since", clean_head, "--pr", "1", base=new_base)
+        self.assertEqual(r_moved.returncode, 2)
+        self.assertIn("PR merge base changed", r_moved.stderr)
+        # Same-base merge commit between clean_head and HEAD is also refused.
+        wf_same_base = wf_body.replace(f"from {self.base}", f"from {new_base}")
+        (self.fake / "body.md").write_text(wf_same_base)
+        r_merge = self.review("--since", clean_head, "--pr", "1", base=new_base)
+        self.assertEqual(r_merge.returncode, 2)
+        self.assertIn("merge commits since Clean head", r_merge.stderr)
+        # owner-accepted without a Clean head: <sha> from <fork> in the review section is refused.
+        owner_body = (
+            f"Intro\n\nClean head: owner-accepted {merged_head}\n\n"
+            "<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Round 1 at {merged_head[:12]}: Codex 1, 1 to fix.\n"
+            f"Rounds used: 1 of 1. Handed back: open\nClean head: none yet from {new_base}\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(owner_body)
+        (self.wt / "a.go").write_text("post-accept lint fix\n")
+        self.commit("post accept")
+        r_own = self.review("--since", merged_head, "--pr", "1", base=new_base)
+        self.assertEqual(r_own.returncode, 2)
+        self.assertIn("existing Clean head", r_own.stderr)
+
+    def test_post_clean_followup_hardening_mode_switch_revoke_conflict_tokens_and_markers(self) -> None:
+        # 1) Whole-PR review cannot bypass an unresolved follow-up P1 on the same head, and preserves Follow-ups used.
+        self.answer([])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        clean1 = self.git("rev-parse", "HEAD")
+        (self.wt / "a.go").write_text("fix1\n")
+        bad_head = self.commit("fix1")
+        # Include literal $& and $` in finding/evidence to verify no JS String.replace token expansion.
+        self.answer([{**P2, "severity": "P1", "title": "bad $& and $` expansion"}])
+        self.assertEqual(self.review("--since", clean1, "--pr", "1").returncode, 0)
+        body_bad = (self.fake / "body.md").read_text()
+        self.assertIn("bad $& and $` expansion", body_bad)
+        self.assertFalse(check(body_bad, bad_head, [self.base], str(self.wt))[0])
+        self.answer([])
+        bypass = self.review("--pr", "1", "--last")
+        self.assertEqual(bypass.returncode, 2)
+        self.assertIn("unresolved follow-up review", bypass.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), body_bad)
+        # 2) Fix and advance with follow-up 2; late P1 blocker on that same head can revoke Clean head.
+        (self.wt / "a.go").write_text("fix2\n")
+        clean2 = self.commit("fix2")
+        self.answer([])
+        self.assertEqual(self.review("--since", clean1, "--pr", "1").returncode, 0)
+        body_clean2 = (self.fake / "body.md").read_text()
+        self.assertIn(f"Clean head: {clean2} from {self.base}", body_clean2)
+        self.assertIn("Follow-ups used: 2 of 2.", body_clean2)
+        # Trailing whitespace on Follow-ups used must not reset the cap.
+        (self.fake / "body.md").write_text(body_clean2.replace("Follow-ups used: 2 of 2.", "Follow-ups used: 2 of 2.   "))
+        (self.wt / "a.go").write_text("fix3\n")
+        head3 = self.commit("fix3")
+        self.answer([])
+        self.assertEqual(self.review("--since", clean2, "--pr", "1").returncode, 2)
+        # Running whole-PR --last on head3 preserves Follow-ups used: 2 of 2. so a 3rd follow-up still fails.
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        body_after_whole = (self.fake / "body.md").read_text()
+        self.assertIn("Follow-ups used: 2 of 2.", body_after_whole)
+        self.assertIn(f"Clean head: {head3} from {self.base}", body_after_whole)
+        (self.wt / "a.go").write_text("fix4\n")
+        self.commit("fix4")
+        self.assertEqual(self.review("--since", head3, "--pr", "1").returncode, 2)
+        # 3) Late blocker revokes a clean follow-up on the same head.
+        self.git("reset", "--hard", clean2)
+        self.git("push", "-q", "--force", "origin", "main")
+        (self.fake / "prhead").write_text(clean2)
+        (self.fake / "body.md").write_text(body_clean2)
+        self.answer([{**P2, "severity": "P1", "title": "late blocker"}])
+        rev = self.review("--opus-first", "--since", clean1, "--pr", "1")
+        self.assertEqual(rev.returncode, 0, rev.stderr)
+        body_rev = (self.fake / "body.md").read_text()
+        self.assertIn(f"Clean head: none yet from {self.base}", body_rev)
+        self.assertFalse(check(body_rev, clean2, [self.base], str(self.wt))[0])
+        # 4) Multiple Clean head lines inside the review section are rejected as ambiguous.
+        (self.fake / "body.md").write_text(
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Rounds used: 1 of 1. Ready.\nClean head: {clean1} from {self.base}\nClean head: {clean2} from {self.base}\n<!-- converge-pr:review:end -->\n"
+        )
+        r_ambig = self.review("--since", clean2, "--pr", "1")
+        self.assertEqual(r_ambig.returncode, 2)
+        self.assertIn("ambiguous Clean head", r_ambig.stderr)
 
 
 if __name__ == "__main__":

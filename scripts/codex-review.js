@@ -6,7 +6,9 @@
 // reviewer names the one that ran, and counted leaves out only non-correctness P3s. --since reviews only what changed after that commit.
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
 // Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
-// P0, P1 or correctness finding is left. Exit 75: still running, run the same command again; 3: no usable review; 2: refused.
+// P0, P1 or correctness finding is left. With --since <clean head> --pr <n> on a PR that already has a Clean head
+// with a recorded merge base, up to 2 small (<=200 non-test lines) clean linear follow-ups advance Clean head in place.
+// Exit 75: still running, run the same command again; 3: no usable review; 2: refused.
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
@@ -14,7 +16,7 @@ const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
 const MODEL = t3.SOL, ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
 const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
-const SMALL_LINES = 50
+const SMALL_LINES = 50, FOLLOWUP_MAX_LINES = 200, FOLLOWUP_MAX_ROUNDS = 2
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
   ['*_test.*', '*.test.*', '*.spec.*', 'test_*.py', '*Test.*', '*Tests.*', '*.snap', '*.lock', '*.lockb', 'package-lock.json', 'pnpm-lock.yaml', 'go.sum', '*.pb.go', '*_pb2.py', '*.gen.*', '*.generated.*', '*_generated.*', '*.min.js'].map((f) => `**/${f}`))
@@ -55,6 +57,7 @@ if (o.approach) {
   if (!done.length || '--pr' in o || '--since' in o || o.last) die(2, '--approach requires --done and cannot record or re-review a PR')
   o.opusFirst = true
 }
+if (o.last && o['--since']) die(2, '--last cannot be combined with --since')
 if ((o['--pr'] || '--done' in o) && !done.length) die(2, 'supply the current request with --done before recording a review')
 const root = git('rev-parse', '--show-toplevel')
 const sha = (r) => git('rev-parse', '--verify', '--end-of-options', `${r}^{commit}`)
@@ -264,7 +267,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {
-    const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
+    const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
   } else console.log(JSON.stringify({ head, base, since, evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
@@ -340,19 +343,92 @@ if (o['--pr']) {
   if (previous) earlier.add(previous)
   earlier.delete(summary(report))
   const history = [...earlier].join('\n')
+  const followUpBlock = since ? [
+    `> Follow-up review — ${v.reviewer} reviewed ${head} since ${since} against ${base}: ${v.findings.length} findings, ${v.counted} counted.`,
+    ...v.evidence.map((e, i) => `> Outcome ${i + 1}: ${e.replace(/\s+/g, ' ')}`),
+    ...v.findings.map((f) => `> - [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
+  ].join('\n') : ''
+  const priorFollowUpBlocks = Array.from(old.matchAll(/^> Follow-up review — .+(?:\n> (?:Outcome \d+:|-) .+)*/gm), m => m[0])
+    .filter(b => b !== followUpBlock)
   const remaining = old.split(/^\*\*Remaining, not fixed here:\*\*$/m)[1]?.split(/^\*\*/m)[0] || ''
   const reviews = [
     ...(old.match(/^Round \d+ at [0-9a-f]{12}: .*? to fix/gm) || []),
-    ...Array.from(history.matchAll(/^> Prior review — (.+)$/gm), m => m[1])
+    ...Array.from(history.matchAll(/^> Prior review — (.+)$/gm), m => m[1]),
+    ...priorFollowUpBlocks.map(b => b.split('\n')[0].replace(/^> Follow-up review — /, ''))
   ]
   const findings = [
     ...Array.from(history.matchAll(/^> - (.+)$/gm), m => m[1]),
+    ...priorFollowUpBlocks.flatMap(b => Array.from(b.matchAll(/^> - \[(P[0-3])\] (.+)$/gm), ([, sev, text]) => `${sev} ${text}`)),
     ...Array.from(remaining.matchAll(/^- (\S+ P[0-3] .+)$/gm), m => m[1])
   ]
   handoff = [v, reviews, findings]
+  const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: root }).status === 0
+  const countLines = (spec) => run('git', ['diff', '--numstat', '-M', spec, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
+  const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0)
+  const followUpCounts = Array.from(old.matchAll(/^Follow-ups used:[ \t]*(\d+) of \d+\.?[ \t]*$/gm), m => Number(m[1]))
+  const usedFollowUps = followUpCounts.length ? Math.max(...followUpCounts) : 0
+  const cleanLineRe = /^Clean head:[ \t]*(none yet|[0-9a-f]{40})(?: from ([0-9a-f]{40}))?[ \t]*$/gm
+  const cleanLines = Array.from(old.matchAll(cleanLineRe))
+  const activeClean = cleanLines.length === 1 && cleanLines[0][1] !== 'none yet' ? cleanLines[0][1] : ''
+  const activeFork = cleanLines.length === 1 ? (cleanLines[0][2] || '') : ''
+  const hasUnresolvedFollowUpOnHead = activeClean !== head && new RegExp(`^> Follow-up review — .* reviewed ${head} since `, 'm').test(old)
+  if (since) {
+    // Post-clean follow-up path: advance an existing Clean head (same merge base, linear commits) on small, clean deltas.
+    if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
+    if (cleanLines.length > 1) die(2, 'ambiguous Clean head lines in the PR review section')
+    const hasExactReplay = old.includes(followUpBlock)
+    if (hasExactReplay && (activeClean === head ? activeFork === mergeBase : v.counted > 0)) {
+      // Idempotent replay of an already-recorded follow-up review.
+    } else {
+      const revokeFollowUp = Boolean(activeClean === head && v.counted > 0 && new RegExp(`^> Follow-up review — .* reviewed ${head} since ${since} `, 'm').test(old))
+      if (!revokeFollowUp) {
+        if (!activeClean || !activeFork) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
+        if (activeClean === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
+        if (since !== activeClean) die(2, `--since must match the PR's Clean head (${activeClean}), not ${since}`)
+        if (!isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
+        if (activeFork !== mergeBase) die(2, `PR merge base changed since Clean head ${since}; a moved or retargeted base needs a full review or owner acceptance`)
+        if (run('git', ['rev-list', '--merges', `${since}..${head}`], { cwd: root })) {
+          die(2, `merge commits since Clean head ${since} need a full review or owner acceptance`)
+        }
+        if (hasUnresolvedFollowUpOnHead) {
+          die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
+        }
+        if (usedFollowUps >= FOLLOWUP_MAX_ROUNDS) {
+          die(2, `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews; the owner decides what runs next`)
+        }
+        const deltaN = countLines(`${since}..${head}`)
+        if (deltaN > FOLLOWUP_MAX_LINES) {
+          die(2, `follow-up delta is ${deltaN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); the owner decides what runs next`)
+        }
+      }
+      const approved = !revokeFollowUp && v.counted === 0
+      const nextFollowUps = revokeFollowUp ? Math.max(usedFollowUps, 1) : usedFollowUps + 1
+      const nextCount = `Follow-ups used: ${nextFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`
+      const endSuffix = `\n${END}`
+      let inner = old.endsWith(endSuffix) ? old.slice(0, -endSuffix.length) : old
+      if (approved || revokeFollowUp) {
+        const replacement = `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`
+        inner = inner.replace(cleanLineRe, () => replacement)
+      }
+      const followUpCountRe = /^Follow-ups used:[ \t]*\d+ of \d+\.?[ \t]*$/gm
+      if (followUpCountRe.test(inner)) {
+        inner = inner.replace(followUpCountRe, () => nextCount)
+      } else {
+        inner = `${inner}\n\n${nextCount}`
+      }
+      const section = `${inner}\n${followUpBlock}\n${END}`
+      const next = [...body.slice(0, s), section, ...body.slice(end + 1)].join('\n')
+      fs.writeFileSync(at('body.md'), next)
+      run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
+      const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
+      if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
+    }
+    fs.closeSync(bodyLock)
+  } else {
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
   // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
-  const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^.* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
+  const prev = old.match(/^(?!> ).* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
+  if (hasUnresolvedFollowUpOnHead) die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
   if (!used && /^- (?:\[P[0-3]\] \[correctness\] |\S+ P[0-3] .+: \[correctness\] )/m.test(old)) die(2, 'an earlier correctness finding needs converge-pr on this PR')
   if (used && !prev) die(2, 'this PR already has a workflow review; the owner decides what runs next')
   const again = !o.last && used === 1 && prev === head
@@ -361,7 +437,7 @@ if (o['--pr']) {
   const changedDiff = prev === head && !since && prior?.[2] && prior[2] !== mergeBase
   const revoke = used >= 2 && prev === head && (cleanBefore || changedDiff)
   if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
-  const n = run('git', ['diff', '--numstat', '-M', `${base}...${head}`, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
+  const n = countLines(`${base}...${head}`)
   const needsClosure = v.findings.some((f) => f.correctness)
   const small = n <= SMALL_LINES && !v.risky && !needsClosure
   // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
@@ -369,7 +445,7 @@ if (o['--pr']) {
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const why = v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
-  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
+  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)
   const approved = !blocks && !since && small
   const active = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`]
   const section = [...active, END].join('\n')
@@ -377,8 +453,15 @@ if (o['--pr']) {
   if (prev === head && !replay && !cleanBefore && !changedDiff) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
+  const archivedFollowUps = priorFollowUpBlocks.map((b) => {
+    const title = b.split('\n')[0].replace(/^> Follow-up review — /, '')
+    const rows = Array.from(b.matchAll(/^> - \[(P[0-3])\] (.+)$/gm), ([, sev, text]) => `> - ${sev} ${text}`)
+    return [`> Prior review — ${title}`, ...rows].join('\n')
+  })
+  for (const af of archivedFollowUps) earlier.add(af)
+  const mergedHistory = [...earlier].join('\n')
   if (old !== section) {
-    const next = old ? [...body.slice(0, s), section, ...(history ? [HISTORY, history, HISTORY_END] : []),
+    const next = old ? [...body.slice(0, s), section, ...(mergedHistory ? [HISTORY, mergedHistory, HISTORY_END] : []),
       ...body.slice(Math.max(end, historyEnd) + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
     fs.writeFileSync(at('body.md'), next)
     run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
@@ -387,6 +470,7 @@ if (o['--pr']) {
   const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
   if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
   fs.closeSync(bodyLock)
+  }
 } else if (since) printReview(JSON.parse(out))
 else console.log(out)
 })().catch((err) => die(2, err?.message || String(err)))
