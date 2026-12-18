@@ -993,9 +993,9 @@ exec {real} "$@"
         base_wt = self.tmp / "base-wt"
         self.git("worktree", "add", "-q", "-b", "base-advance", str(base_wt), self.base)
         (base_wt / "upstream.go").write_text("u\n")
-        subprocess.run(["git", "-C", str(base_wt), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(base_wt), "commit", "-q", "-m", "upstream"], check=True)
-        new_base = subprocess.check_output(["git", "-C", str(base_wt), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(base_wt), "add", "-A"], env=self.env, check=True)
+        subprocess.run(["git", "-C", str(base_wt), "commit", "-q", "-m", "upstream"], env=self.env, check=True)
+        new_base = subprocess.check_output(["git", "-C", str(base_wt), "rev-parse", "HEAD"], env=self.env, text=True).strip()
         self.git("worktree", "remove", "--force", str(base_wt))
         self.git("merge", "-q", "--no-edit", new_base)
         (self.wt / "a.go").write_text("post-merge fix\n")
