@@ -58,8 +58,11 @@ function snapshot() {
   const pages = JSON.parse(run(['api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`, '-f', `id=${id}`]))
   if (!pages.length) throw new Error('empty PR response')
   const nodes = pages.map(p => p.data.node)
-  if (nodes.some(n => n.headRefOid !== head || (n.baseRefName && n.baseRefName !== target) ||
-    (n.baseRefOid && n.baseRefOid !== base))) throw new Error('PR moved')
+  if (nodes.some(n => (n.baseRefName && n.baseRefName !== target) || (n.baseRefOid && n.baseRefOid !== base))) return null
+  if (nodes.some(n => n.headRefOid !== head)) {
+    if (op === 'record') return null
+    throw new Error('PR has not reached the reviewed head')
+  }
   const contexts = nodes.map(n => {
     const commit = n.commits.nodes.find(c => c.commit.oid === head)?.commit
     if (!commit) throw new Error('expected commit missing from PR')
@@ -156,12 +159,12 @@ function checks() {
     if (i) execFileSync('sleep', [String(wait ? 5 : i * 2)])
     let data
     try { data = snapshot() } catch (e) {
-      if (wait && e.message === 'PR moved') return print({ status: 'MOVED' })
       if (i + 1 < attempts) continue
       const log = join(dir, `converge-${op}-${randomUUID()}.log`)
-      fs.writeFileSync(log, e.stderr || e.message, { flag: 'wx', mode: 0o600 })
+      fs.writeFileSync(log, e.stderr || (e.status ? 'GitHub read failed' : e.message), { flag: 'wx', mode: 0o600 })
       return failure(e.status || 1, log)
     }
+    if (!data) return print({ status: 'MOVED' })
     const ci = summary(data)
     if (!wait) {
       fs.writeFileSync(ids, JSON.stringify(data.checks.filter(record).map(c => c.id).filter(Boolean)))

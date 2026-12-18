@@ -1051,6 +1051,21 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(self.polls(), 2)
 
+    def test_moved_base_during_check_reads_leaves_the_prior_body_intact(self) -> None:
+        moved = json.loads(self.snapshot([], []))
+        moved["data"]["node"]["baseRefOid"] = "f" * 40
+        for page in (1, 2):
+            (self.fake / "n").unlink(missing_ok=True)
+            for n in range(page, page + 3):
+                (self.fake / f"q{n}.json").write_text(json.dumps(moved))
+            if page == 2:
+                (self.fake / "q1.json").unlink()
+            result = self.run_workflow([[]], more_contexts=True, body="original")["result"]
+            self.assertFalse(result["ready"])
+            self.assertEqual((self.fake / "body.md").read_text(), "original")
+            self.assertFalse(result.get("resume"))
+            self.assertIn("base moved", result["handBack"])
+
     def test_bot_without_a_result_on_head_is_listed_silent(self) -> None:
         out = self.run_workflow([[]], contexts=[], older=[CODERABBIT])
         self.assertTrue(out["result"]["ready"])

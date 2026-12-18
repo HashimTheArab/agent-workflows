@@ -102,7 +102,8 @@ sed -n '/^<!-- agents-block:start -->$/,/^<!-- agents-block:end -->$/p' AGENTS.m
 
 Compare the output against the recorded hash. To keep a repo's copy current automatically, run [`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml) on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests.
 The action fetches the rules file at a fixed commit, checks the exact update after validation, and skips a second open sync PR for the same base.
-It squash-merges the verified head by default. Set `merge: "false"` to review the PR manually.
+It squash-merges the verified head by default. An existing PR leaves automatic sync incomplete and fails the run.
+Set `merge: "false"` for manual review. Use a shared workflow concurrency group per target branch.
 
 ### `Review record` CI check
 

@@ -113,7 +113,8 @@ esac
     def test_existing_sync_pr_suppresses_a_second_push(self) -> None:
         self.env["OPEN_BASE"] = "main"
         result = self.run_action()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already open", result.stdout)
         self.assertEqual(self.gh_calls(), "")
         self.assertNotIn("agents-block-sync", self.git(self.repo, "ls-remote", "origin"))
 

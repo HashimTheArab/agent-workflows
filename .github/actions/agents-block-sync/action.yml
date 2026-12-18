@@ -45,9 +45,11 @@ runs:
           --jq '.[] | select(.head.repo.id == .base.repo.id and (.head.ref | startswith("agents-block-sync/"))) | .base.ref')
         if grep -Fxq -- "$BASE" <<<"$open"; then
           echo "A sync PR is already open for $BASE."
+          if [[ "$MERGE" == true ]]; then exit 1; fi
           exit 0
         fi
-        branch="agents-block-sync/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        # Concurrent runs for this base must share a PR head.
+        branch="agents-block-sync/$(printf %s "$BASE" | git hash-object --stdin)"
         title="Sync delivery rules from agent-workflows ${sha:0:12}"
         git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
           --literal-pathspecs commit -q -m "$title" -- "${files[@]}"
