@@ -46,6 +46,36 @@ class ReviewRecordTest(unittest.TestCase):
     def run_check(self, body: str, head: str | None = None, bases: tuple[str, ...] = ("main",)) -> tuple[bool, str]:
         return check(body, head or self.git("rev-parse", "HEAD"), list(bases), self.repo)
 
+    def remote_check(self, body: str, remote: str) -> subprocess.CompletedProcess:
+        script = Path(__file__).resolve().parent / "review_record.py"
+        env = {**ENV, "BODY": body, "HEAD": self.git("rev-parse", "HEAD"),
+               "BASE": "refs/remotes/origin/main refs/remotes/origin/main"}
+        with tempfile.TemporaryDirectory() as empty:
+            return subprocess.run([sys.executable, "-I", str(script), "--remote", remote],
+                                  cwd=empty, env=env, capture_output=True, text=True)
+
+    def test_record_only_verdicts_need_no_remote(self) -> None:
+        for record, code in [("none yet", 1), (self.clean, 0), ("owner-accepted " + self.clean, 0)]:
+            run = self.remote_check("Clean head: " + record, "missing")
+            self.assertEqual(run.returncode, code, run.stdout)
+            self.assertNotIn("git ", run.stdout)
+
+    def test_remote_merge_check(self) -> None:
+        self.git("config", "uploadpack.allowFilter", "true")
+        remote = Path(self.repo).as_uri()
+        base = self.git("rev-parse", "main")
+        body = f"Clean head: {self.clean} from {base}"
+        run = self.remote_check(body, remote)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        wrong = self.remote_check(f"Clean head: {self.clean} from {self.clean}", remote)
+        self.assertIn("unique reviewed merge base", wrong.stdout)
+        self.on_main("a.txt", "1\n2\n3\nmain\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        run = self.remote_check(body, remote)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.commit("extra", "unreviewed")
+        self.assertIn("has no review", self.remote_check(body, remote).stdout)
+
     def test_exact_match_passes(self) -> None:
         self.assertTrue(self.run_check(f"x\r\nClean head: {self.clean}\r\n")[0])
 

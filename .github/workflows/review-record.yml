@@ -21,20 +21,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          path: pr
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: checker # beside the PR, so no path in the PR decides where the checker lands
+          path: checker
+          sparse-checkout: scripts/review_record.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - env:
           BODY: ${{ github.event.pull_request.body }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           # Merged-in commits must be on the default branch too: a stacked PR's parent branch is unreviewed.
           BASE: refs/remotes/origin/${{ github.event.repository.default_branch }} refs/remotes/origin/${{ github.event.pull_request.base.ref }}
-        working-directory: pr
-        run: python3 -I ../checker/scripts/review_record.py
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: credential.${{ github.server_url }}.helper
+          GIT_CONFIG_VALUE_0: '!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$GH_TOKEN"; fi; }; f'
+        run: python3 -I checker/scripts/review_record.py --remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"

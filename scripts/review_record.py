@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Pass a PR only when its body records a review of its current head.
 
-Run in a full clone of the PR with BODY, HEAD (SHA) and BASE set. BASE lists the refs, space-separated, that a
-merged-in commit must already be on (e.g. "refs/remotes/origin/main").
+Use a local clone or --remote URL. BASE lists the remote branches a merged-in commit must already be on.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import subprocess
 import sys
+import tempfile
 
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -52,7 +53,7 @@ def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]
     return None
 
 
-def check(body: str, head: str, bases: list[str], repo: str = ".") -> tuple[bool, str]:
+def check(body: str, head: str, bases: list[str], repo: str = ".", *, remote: str | None = None) -> tuple[bool, str]:
     values = re.findall(r"^Clean head:[ \t]*(.*?)[ \t]*$", body.replace("\r", ""), re.M)
     if f"owner-accepted {head}" in values:
         return True, f"the owner accepted {head[:12]}"
@@ -65,13 +66,25 @@ def check(body: str, head: str, bases: list[str], repo: str = ".") -> tuple[bool
             clean[commit] = fork
     if not clean:
         return False, "no reviewed head in a `Clean head:` line of the PR body; run converge-pr"
-    reason = trace(repo, head, clean, bases)
+    if remote and (head not in clean or clean[head]):
+        # Only merge verification needs file contents, which Git can fetch on demand.
+        with tempfile.TemporaryDirectory() as history:
+            git(history, "init", "--bare", "-q")
+            git(history, "remote", "add", "origin", remote)
+            refs = [f"refs/heads/{b.removeprefix('refs/remotes/origin/')}:{b}" for b in dict.fromkeys(bases)]
+            git(history, "fetch", "--no-tags", "--filter=blob:none", "origin", head, *refs)
+            reason = trace(history, head, clean, bases)
+    else:
+        reason = trace(repo, head, clean, bases)
     return (True, f"review covers {head[:12]}") if reason is None else (False, reason)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--remote")
+    args = parser.parse_args()
     env = os.environ
-    ok, reason = check(env.get("BODY", ""), env["HEAD"], env["BASE"].split())
+    ok, reason = check(env.get("BODY", ""), env["HEAD"], env["BASE"].split(), remote=args.remote)
     print(f"Review record: {reason}" if ok else f"::error title=Review record::{reason}")
     sys.exit(0 if ok else 1)
 
