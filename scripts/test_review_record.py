@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from review_record import check
+from review_record import check, trace
 
 
 ENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
@@ -47,10 +47,11 @@ class ReviewRecordTest(unittest.TestCase):
     def run_check(self, body: str, head: str | None = None, bases: tuple[str, ...] = ("main",)) -> tuple[bool, str]:
         return check(body, head or self.git("rev-parse", "HEAD"), list(bases), self.repo)
 
-    def remote_check(self, body: str, remote: str) -> subprocess.CompletedProcess:
+    def remote_check(self, body: str, remote: str,
+                     bases: str = "refs/remotes/origin/main refs/remotes/origin/main") -> subprocess.CompletedProcess:
         script = Path(__file__).resolve().parent / "review_record.py"
-        env = {**ENV, "BODY": body, "HEAD": self.git("rev-parse", "HEAD"),
-               "BASE": "refs/remotes/origin/main refs/remotes/origin/main"}
+        env = {**ENV, "BODY": body, "HEAD": self.git("rev-parse", "HEAD"), "BASE": bases,
+               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "init.defaultBranch", "GIT_CONFIG_VALUE_0": "main"}
         with tempfile.TemporaryDirectory() as empty:
             return subprocess.run([sys.executable, "-I", str(script), "--remote", remote],
                                   cwd=empty, env=env, capture_output=True, text=True)
@@ -77,20 +78,61 @@ class ReviewRecordTest(unittest.TestCase):
         self.commit("extra", "unreviewed")
         self.assertIn("has no review", self.remote_check(body, remote).stdout)
 
+    def test_exact_remote_review_needs_only_the_target(self) -> None:
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("branch", "release/v1", "main")
+        remote = Path(self.repo).as_uri()
+        body = f"Clean head: {self.clean} from {self.git('rev-parse', 'main')}"
+        bases = "refs/remotes/origin/renamed refs/remotes/origin/release/v1"
+        run = self.remote_check(body, remote, bases)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.git("branch", "-f", "release/v1", self.clean)
+        self.assertIn("unique reviewed merge base", self.remote_check(body, remote, bases).stdout)
+
+    def test_remote_branch_spellings(self) -> None:
+        self.git("config", "uploadpack.allowFilter", "true")
+        body = f"Clean head: {self.clean} from {self.git('rev-parse', 'main')}"
+        self.on_main("b.txt", "main\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        for base in ("main", "refs/heads/main", "refs/remotes/origin/main"):
+            with self.subTest(base=base):
+                run = self.remote_check(body, Path(self.repo).as_uri(), base)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_only_attribute_files_are_written_for_replay(self) -> None:
         self.git("config", "uploadpack.allowFilter", "true")
+        self.commit("src/a.txt", "1\n2\n3\n")
+        self.git("branch", "-f", "main")
         self.commit("assets/.gitattributes/extra", "unrelated")
-        head = self.commit("src/.gitattributes", "*.txt -merge\n")
+        self.commit("src/.gitattributes", "*.txt -merge\n")
+        clean = self.commit("src/a.txt", "1\n2 feat\n3\n")
+        self.on_main("src/a.txt", "1\n2\n3\nmain\n")
+        self.git("merge", "-q", "--no-commit", "-s", "ours", "main")
+        head = self.commit("src/a.txt", "1\n2 feat\n3\nmain\n")
 
         def inspect(repo, *args):
             root = Path(repo)
             self.assertEqual((root / "src/.gitattributes").read_text(), "*.txt -merge\n")
             self.assertFalse((root / "assets/.gitattributes/extra").exists())
             self.assertFalse((root / "a.txt").exists())
+            self.assertFalse((root / "src/a.txt").exists())
+            return trace(repo, *args)
 
         with patch("review_record.trace", side_effect=inspect) as replay:
-            check(f"Clean head: {self.clean}", head, ["refs/remotes/origin/main"], remote=Path(self.repo).as_uri())
+            ok, reason = check(f"Clean head: {clean}", head, ["refs/remotes/origin/main"], remote=Path(self.repo).as_uri())
             replay.assert_called_once()
+            self.assertFalse(ok)
+            self.assertIn("resolved conflicts", reason)
+
+    def test_remote_merge_honors_nested_union(self) -> None:
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.commit("src/.gitattributes", "*.txt merge=union\n")
+        clean = self.commit("src/a.txt", "feat\n")
+        self.on_main("src/a.txt", "main\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.assertEqual((Path(self.repo) / "src/a.txt").read_text(), "feat\nmain\n")
+        run = self.remote_check(f"Clean head: {clean}", Path(self.repo).as_uri())
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_remote_merge_honors_pr_attributes(self) -> None:
         self.git("config", "uploadpack.allowFilter", "true")
@@ -187,6 +229,10 @@ class ReviewRecordTest(unittest.TestCase):
         ok, reason = self.run_check(f"Clean head: {clean}\n", bases=("main", "release"))
         self.assertFalse(ok)
         self.assertIn("not on main and release", reason)
+        for default, target in (("main", "release"), ("release", "main")):
+            run = self.remote_check(f"Clean head: {clean}", Path(self.repo).as_uri(), f"{default} refs/heads/{target}")
+            self.assertEqual(run.returncode, 1, run.stdout)
+            self.assertIn(f"not on refs/remotes/origin/{default} and refs/remotes/origin/{target}", run.stdout)
 
     def test_owner_accepted_head_passes(self) -> None:
         head = self.commit("a.txt", "changed\n")

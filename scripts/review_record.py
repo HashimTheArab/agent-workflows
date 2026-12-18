@@ -71,13 +71,15 @@ def check(body: str, head: str, bases: list[str], repo: str = ".", *, remote: st
         with tempfile.TemporaryDirectory() as history:
             git(history, "init", "-q")
             git(history, "remote", "add", "origin", remote)
-            refs = [f"refs/heads/{b.removeprefix('refs/remotes/origin/')}:{b}" for b in dict.fromkeys(bases)]
+            needed = bases[-1:] if head in clean else bases
+            branches = [re.sub(r"^refs/(?:heads|remotes/origin)/", "", b) for b in needed]
+            refs = [f"refs/heads/{b}:refs/remotes/origin/{b}" for b in dict.fromkeys(branches)]
             git(history, "fetch", "--no-tags", "--filter=blob:none", "origin", head, *refs)
             if head not in clean:
                 # Older Git reads merge attributes only from the working tree.
                 git(history, "sparse-checkout", "set", "--no-cone", ".gitattributes", "!**/.gitattributes/")
                 git(history, "read-tree", "-mu", head)
-            reason = trace(history, head, clean, bases)
+            reason = trace(history, head, clean, [f"refs/remotes/origin/{b}" for b in branches])
     else:
         reason = trace(repo, head, clean, bases)
     return (True, f"review covers {head[:12]}") if reason is None else (False, reason)
