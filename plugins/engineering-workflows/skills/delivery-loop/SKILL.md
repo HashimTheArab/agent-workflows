@@ -33,6 +33,8 @@ concurrency, persistence, protocols, security, dependencies, shared data or publ
 
 ## Cut
 
+- Ask first what the cheapest change is that removes the harm. Prefer it if it meets the requested
+  behavior and constraints. If it would change either, explain the trade-off and let the owner decide.
 - Write the outcomes in the PR and any tracking issue. State what someone can verify without prescribing the
   implementation. Give other agents those outcomes and the owning component. Keep plans inline unless requested.
 - If useful, budget non-test lines, files and new concepts before coding. Exclude fixtures, snapshots, lockfiles,
