@@ -19,7 +19,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - For risky changes, including re-deriving data another component serves or adding a heavy runtime dependency, get two independent designs across the workspace. Choose the smaller one meeting the outcomes. Record ownership, lifetime, failure and rollout in a design note.
 - For a fix, show the regression test failing on the old code. Delete what the change replaces.
 - Give every role the current outcomes separately from builder notes. Verify each outcome on the draft and proposed fixes. Never weaken checks or undo requested behavior to satisfy review.
-- Run one independent review. Add a second opinion for `deep: true` or unresolved prior correctness risks. Size alone never warrants a rewrite. Independently verify one fix pass locally before pushing.
+- Run one independent review. Add a second opinion for `deep: true` or unresolved prior correctness risks. Size or simplification advice alone never warrants a rewrite. Give concrete findings one fix pass. Independently verify fixes locally before pushing.
 - Require a realistic trigger and material effect. Cover all public API uses the contract permits. Resolve P0, P1 and correctness risks at any severity or report the blocking assumption and consequence. P2 fixes add no state, timers, flags or layers. Revert fixes that cause new findings.
 - Read advisory bots once on the final head. Judge all open findings, note missing results and never wait for bots or start another round for them. Post replies only with authorization.
 - Require green mandatory checks and, where used, Review record on the current head. Only review tooling writes a clean SHA. Only the owner writes `owner-accepted`. Before handoff or any approval or review request, send **Independent reviewer status** in chat (reviewers, fallback, SHA, counts, fixes and verifiers, required CI and Review record). Include the **Finding / Status / Was it right?** table even if empty. Cover prior risks, repeats and bots with verdicts and evidence. Ask questions last. Finish required device checks before release.
@@ -35,12 +35,12 @@ concurrency, persistence, protocols, security, dependencies, shared data or publ
 
 - Ask first what the cheapest change is that removes the harm. Prefer it if it meets the requested
   behavior and constraints. If it would change either, explain the trade-off and let the owner decide.
-- Write the outcomes in the PR and any tracking issue. State what someone can verify without prescribing the
-  implementation. Give other agents those outcomes and the owning component. Keep plans inline unless requested.
+- Write verifiable outcomes in the PR and any tracking issue. Give agents the outcomes and owning
+  component without suggesting a solution. Keep plans inline unless requested.
 - If useful, budget non-test lines, files and new concepts before coding. Exclude fixtures, snapshots, lockfiles,
   generated files and moves. Report actual size beside the estimate.
-- Treat agent notes and defaults as assumptions. Ask only about unresolved product choices or missing authorization.
-  Record decisions made independently and why in the PR body.
+- Mark assumptions reviewers may challenge, including agent notes and defaults. Ask only about unresolved
+  product choices or missing authorization. Record independent decisions and reasons in the PR.
 
 ## Design note (risky changes only)
 
@@ -109,7 +109,8 @@ saved record. Complete the returned `handoff` before asking for a decision.
 
 ## Scope
 
-Renames, generated files and required caller updates stay with the change. Put unrelated fixes in a separate PR.
+During review, put a second bug, new event or new decision in a separate issue and PR unless the owner
+explicitly changes scope. Renames, generated files and required caller updates stay with the change.
 
 ## Finish and release
 
