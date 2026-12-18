@@ -14,9 +14,9 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 <!-- agents-block:start -->
 - Investigate solo and read-only. For code PRs, run `converge-pr` before readiness or merge. Use Claude Code’s native workflow or pipe JSON to the installed command or Codex launcher in `delivery-loop`. Name it in delegated briefs. Follow stricter repo gates. Check access first and leave the PR open if unavailable.
 - Only the owner can skip review. Quote that instruction in the PR body. A changed head needs fresh evidence. After interruption, verify local and remote state before repeating writes. Resume in the same checkout with the same inputs or report the last checked commit and open findings.
-- Before coding, find the component that owns the data across repos. Write up to five verifiable outcomes. Only the owner settles product decisions. Get explicit owner authorization for merges, force-pushes, deploys and spending. Decide and report the rest. A size budget is optional and never gates delivery.
+- Before coding, find the component that owns the data across repos. Keep one independently shippable behavior per PR. Write up to five verifiable outcomes without prescribing implementation. Only the owner settles product decisions. Get explicit owner authorization for merges, force-pushes, deploys and spending. Decide and report the rest. A size budget is optional and never gates delivery.
 - Keep new behavior out of a PR under review unless the owner changes its scope. Track unrelated work separately.
-- For risky changes, including re-deriving data another component serves or adding a heavy runtime dependency, get two independent designs across the workspace. Choose the smaller one meeting the outcomes. Record ownership, lifetime, failure and rollout in a design note.
+- For risky changes, including copying, re-deriving or re-rendering data another component serves or adding a heavy runtime dependency, get two independent designs across the workspace. Choose the smaller one meeting the outcomes. Record ownership, lifetime, failure and rollout in a design note.
 - For a fix, show the regression test failing on the old code. Delete what the change replaces.
 - Give every role the current outcomes separately from builder notes. Verify each outcome on the draft and proposed fixes. Never weaken checks or undo requested behavior to satisfy review. Change test expectations only when the request warrants it.
 - Run one independent review. Add a second opinion for `deep: true` or unresolved prior correctness risks. Size or simplification advice alone never warrants a rewrite. Give concrete findings one fix pass. Independently verify fixes locally before pushing.
@@ -35,8 +35,8 @@ concurrency, persistence, protocols, security, dependencies, shared data or publ
 
 - Ask first what the cheapest change is that removes the harm. Prefer it if it meets the requested
   behavior and constraints. If it would change either, explain the trade-off and let the owner decide.
-- Write verifiable outcomes in the PR and any tracking issue. Give agents the outcomes and owning
-  component without suggesting a solution. Keep plans inline unless requested.
+- Record the outcomes in the PR and any tracking issue. Give agents the outcomes and owning component
+  without suggesting a solution. Keep plans inline unless requested.
 - If useful, budget non-test lines, files and new concepts before coding. Exclude fixtures, snapshots, lockfiles,
   generated files and moves. Report actual size beside the estimate.
 - Mark assumptions reviewers may challenge, including agent notes and defaults. Ask only about unresolved
