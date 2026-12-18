@@ -711,7 +711,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`, phase)
   if (rr === 'FAIL') return finish({ ...out, ready: false, handBack: `Review record check failed on ${sha.slice(0, 12)} (update the repo's pinned review-record.yml before v0.11 if older)` }, { sha, pendingReq: rrPend, rrStatus: 'failed' })
   return finish({ ...out, ready: false, handBack: `Review record check is still pending on ${sha.slice(0, 12)}; wait for it to pass before merging` }, { sha, pendingReq: rrPend, rrStatus: 'still pending' })
 } catch (e) {
-  if (e.moved) return finish({ ready: false, roundsUsed, reviewedHead, bodyWritten: false, handBack: e.message })
+  if (e.moved) return finish({ ready: false, roundsUsed, reviewedHead, bodyWritten: false, handBack: resume ? 'the PR base moved during review. Reconcile the old checkpoint before a fresh review' : e.message })
   const token = interrupted && saved.primary ? await save().catch(() => null) : null
   return finish(await result({ handBack: `failed: ${e.message || e}`, failure: e.failure, resume: token }))
 }

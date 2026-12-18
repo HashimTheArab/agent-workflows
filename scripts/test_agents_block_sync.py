@@ -110,6 +110,14 @@ esac
         self.assertIn("pr create", self.gh_calls())
         self.assertNotIn("pr merge", self.gh_calls())
 
+        # A manually closed sync can leave its remote branch behind.
+        self.git(self.repo, "checkout", "-q", "--detach", "origin/main")
+        with (self.upstream / SKILL).open("a") as f:
+            f.write("New source revision\\n")
+        result = self.run_action()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls().count("pr create"), 2)
+
     def test_existing_sync_pr_suppresses_a_second_push(self) -> None:
         self.env["OPEN_BASE"] = "main"
         result = self.run_action()
@@ -119,9 +127,7 @@ esac
         self.assertNotIn("agents-block-sync", self.git(self.repo, "ls-remote", "origin"))
 
     def test_check_that_rewrites_the_synced_rules_stops_the_push(self) -> None:
-        self.env["CHECK"] = """sed -i.bak '/agents-block:start/a\
-unexpected rule
-' AGENTS.md"""
+        self.env["CHECK"] = "sed -i.bak '/^<!-- source: agent-workflows /s/sha256:/edited:/' AGENTS.md"
         result = self.run_action()
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("agents-block-sync", self.git(self.repo, "ls-remote", "origin"))

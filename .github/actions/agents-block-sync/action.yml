@@ -10,7 +10,6 @@ inputs:
   check:
     description: Shell command that must pass on the synced files, such as a context budget check.
     default: ""
-
   merge:
     description: Set to false to leave the sync PR open for manual review.
     default: "true"
@@ -48,8 +47,8 @@ runs:
           if [[ "$MERGE" == true ]]; then exit 1; fi
           exit 0
         fi
-        # Concurrent runs for this base must share a PR head.
-        branch="agents-block-sync/$(printf %s "$BASE" | git hash-object --stdin)"
+        # Concurrent proposals share a branch. Later revisions leave retained branches alone.
+        branch="agents-block-sync/$(printf %s "$BASE:$GITHUB_SHA:$sha" | git hash-object --stdin)"
         title="Sync delivery rules from agent-workflows ${sha:0:12}"
         git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
           --literal-pathspecs commit -q -m "$title" -- "${files[@]}"
