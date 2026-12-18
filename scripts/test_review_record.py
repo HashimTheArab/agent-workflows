@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from review_record import check
 
@@ -75,6 +76,21 @@ class ReviewRecordTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout)
         self.commit("extra", "unreviewed")
         self.assertIn("has no review", self.remote_check(body, remote).stdout)
+
+    def test_only_attribute_files_are_written_for_replay(self) -> None:
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.commit("assets/.gitattributes/extra", "unrelated")
+        head = self.commit("src/.gitattributes", "*.txt -merge\n")
+
+        def inspect(repo, *args):
+            root = Path(repo)
+            self.assertEqual((root / "src/.gitattributes").read_text(), "*.txt -merge\n")
+            self.assertFalse((root / "assets/.gitattributes/extra").exists())
+            self.assertFalse((root / "a.txt").exists())
+
+        with patch("review_record.trace", side_effect=inspect) as replay:
+            check(f"Clean head: {self.clean}", head, ["refs/remotes/origin/main"], remote=Path(self.repo).as_uri())
+            replay.assert_called_once()
 
     def test_remote_merge_honors_pr_attributes(self) -> None:
         self.git("config", "uploadpack.allowFilter", "true")

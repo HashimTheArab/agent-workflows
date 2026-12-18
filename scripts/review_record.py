@@ -25,12 +25,10 @@ def git(repo: str, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.Complet
     return r
 
 
-def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str], *, bare: bool = False) -> str | None:
+def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]) -> str | None:
     """Returns None when commit is a clean head with only plain merges of commits on every base on top, else why not."""
     head = commit
     base = " and ".join(bases)
-    # Replay every merge with the attributes a checkout of the PR head would supply.
-    attrs = (f"--attr-source={head}",) if bare else ()
     while commit not in clean:
         parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()[1:]
         if len(parents) != 2:
@@ -39,7 +37,7 @@ def trace(repo: str, commit: str, clean: dict[str, str | None], bases: list[str]
         if any(git(repo, "merge-base", "--is-ancestor", upstream, b, ok=(0, 1)).returncode for b in bases):
             return f"merge {commit[:12]} brings in commits that are not on {base}"
         # A plain merge has exactly the tree git computes; a conflict or any hand edit does not.
-        merged = git(repo, *attrs, "merge-tree", "--write-tree", side, upstream, ok=(0, 1))
+        merged = git(repo, "merge-tree", "--write-tree", side, upstream, ok=(0, 1))
         if merged.returncode:
             return f"merge {commit[:12]} resolved conflicts with {base}; the resolution needs a review"
         if merged.stdout.split()[0] != git(repo, "rev-parse", f"{commit}^{{tree}}").stdout.strip():
@@ -71,11 +69,15 @@ def check(body: str, head: str, bases: list[str], repo: str = ".", *, remote: st
     if remote and (head not in clean or clean[head]):
         # Only merge verification needs file contents, which Git can fetch on demand.
         with tempfile.TemporaryDirectory() as history:
-            git(history, "init", "--bare", "-q")
+            git(history, "init", "-q")
             git(history, "remote", "add", "origin", remote)
             refs = [f"refs/heads/{b.removeprefix('refs/remotes/origin/')}:{b}" for b in dict.fromkeys(bases)]
             git(history, "fetch", "--no-tags", "--filter=blob:none", "origin", head, *refs)
-            reason = trace(history, head, clean, bases, bare=True)
+            if head not in clean:
+                # Older Git reads merge attributes only from the working tree.
+                git(history, "sparse-checkout", "set", "--no-cone", ".gitattributes", "!**/.gitattributes/")
+                git(history, "read-tree", "-mu", head)
+            reason = trace(history, head, clean, bases)
     else:
         reason = trace(repo, head, clean, bases)
     return (True, f"review covers {head[:12]}") if reason is None else (False, reason)
