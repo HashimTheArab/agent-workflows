@@ -7,6 +7,7 @@ usage: agents_block.py sync <AGENTS.md>... | check <AGENTS.md>... | status [<AGE
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -38,11 +39,11 @@ def digest(body: list[str]) -> str:
     return hashlib.sha256("".join(line.rstrip("\r\n") + "\n" for line in body).encode()).hexdigest()
 
 
-def source_body() -> list[str]:
-    lines = SOURCE.read_text(encoding="utf-8").splitlines(keepends=True)
-    region = find_region(lines, str(SOURCE))
+def source_body(source: Path = SOURCE) -> list[str]:
+    lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+    region = find_region(lines, str(source))
     if region is None:
-        raise BlockError(f"{SOURCE}: markers missing")
+        raise BlockError(f"{source}: markers missing")
     return lines[region[0] + 1 : region[1]]
 
 
@@ -60,7 +61,11 @@ def source_sha() -> str:
 
 def target_state(path: Path, want: str) -> str:
     """Returns ok, stale, edited or missing for one target file."""
-    lines = path.resolve().read_text(encoding="utf-8").splitlines(keepends=True)
+    return state(path, path.read_bytes().decode(), want)
+
+
+def state(path: Path, text: str, want: str) -> str:
+    lines = text.splitlines(keepends=True)
     region = find_region(lines, str(path))
     if region is None:
         return "missing"
@@ -74,24 +79,68 @@ def target_state(path: Path, want: str) -> str:
     return "ok" if actual == want else "stale"
 
 
-def sync(path: Path, body: list[str], sha: str) -> None:
-    if target_state(path, digest(body)) == "ok":
-        return  # same rules: leave the recorded sha alone so unrelated commits cause no churn
-    real = path.resolve()
-    text = real.read_text(encoding="utf-8")
+def synced(path: Path, text: str, body: list[str], sha: str, *, append: bool) -> str:
+    current = state(path, text, digest(body))
+    if current == "ok":
+        return text  # unrelated upstream commits leave the recorded SHA alone
     lines = text.splitlines(keepends=True)
-    block = [START + "\n", f"{SOURCE_PREFIX}{sha} sha256:{digest(body)} -->\n", *body, END + "\n"]
     region = find_region(lines, str(path))
+    block = [START + "\n", f"{SOURCE_PREFIX}{sha} sha256:{digest(body)} -->\n", *body, END + "\n"]
     if region is None:
+        if not append:
+            raise BlockError(f"{path}: sync the block manually before enabling automation")
         prefix = text if text.endswith("\n") or not text else text + "\n"
-        new = prefix + ("\n" if prefix else "") + "".join(block)
-    else:
-        new = "".join(lines[: region[0]] + block + lines[region[1] + 1 :])
+        return prefix + ("\n" if prefix else "") + "".join(block)
+    return "".join(lines[:region[0]] + block + lines[region[1] + 1:])
+
+
+def sync(path: Path, body: list[str], sha: str) -> None:
+    text = path.read_bytes().decode()
+    new = synced(path, text, body, sha, append=True)
     if new != text:
-        real.write_text(new, encoding="utf-8")
+        path.write_bytes(new.encode())
+
+
+def action(source: Path, sha: str, paths: list[Path]) -> None:
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", "--literal-pathspecs", *args])
+
+    if git("status", "--porcelain", "--untracked-files=no"):
+        raise BlockError("expected a clean checkout")
+    base = git("rev-parse", "HEAD")
+    expected = {}
+    body = source_body(source)
+    for path in paths:
+        if (path.is_absolute() or ".." in path.parts or path.resolve() != Path.cwd() / path
+                or not path.is_file() or path.suffix.lower() != ".md"):
+            raise BlockError(f"{path}: expected a regular Markdown file in the checkout")
+        original = git("show", f"HEAD:{path}").decode()
+        expected[path] = synced(path, original, body, sha, append=False).encode()
+    for path, content in expected.items():
+        if path.read_bytes() != content:
+            path.write_bytes(content)
+    if not git("diff", "--name-only", "-z"):
+        return
+    if os.environ.get("CHECK"):
+        subprocess.run(["bash", "-eo", "pipefail", "-c", os.environ["CHECK"]], check=True)
+    if git("rev-parse", "HEAD") != base or git("diff", "--cached", "--name-only") or git("diff", "--summary", "HEAD"):
+        raise BlockError("validation changed HEAD, staged files or changed file modes")
+    changed = {Path(p.decode()) for p in git("diff", "--name-only", "-z", "HEAD").split(b"\0") if p}
+    if changed - expected.keys():
+        raise BlockError("validation edited other tracked files")
+    for path, content in expected.items():
+        if path.resolve() != Path.cwd() / path or path.read_bytes() != content:
+            raise BlockError(f"{path}: validation changed the proposed rules update")
 
 
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["action"] and len(argv) >= 4:
+        try:
+            action(Path(argv[1]), argv[2], [Path(p) for p in argv[3:]])
+        except (OSError, ValueError, BlockError, subprocess.CalledProcessError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if not argv or argv[0] not in {"sync", "check", "status"} or (argv[0] != "status" and len(argv) < 2):
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2

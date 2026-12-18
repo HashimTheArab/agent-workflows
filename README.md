@@ -22,7 +22,19 @@ codex plugin add engineering-workflows@hashim-workflows
 
 Start a new session (or run `/reload-plugins` in Claude Code) after installing.
 
-**Prerequisites for `converge-pr`:** `git`, `node`, `perl`, `jq`, `gh`, and both model CLIs (`claude` and `codex`). Run from a clean, pushed local PR branch whose `origin` points to the PR head repository.
+### Standalone commands
+
+```sh
+git clone https://github.com/HashimTheArab/agent-workflows
+cd agent-workflows
+./install.sh
+```
+
+Keep the checkout. The installer links `converge-pr` and `codex-review` in `~/.local/bin` or `$AGENT_WORKFLOWS_BIN`.
+Put that directory on `PATH`. Run `./install.sh --uninstall` from the same checkout to remove only its links.
+The commands work without a marketplace install.
+
+**Prerequisites for `converge-pr`:** `git`, `node`, `bash`, `perl`, `jq`, `gh` (with `api --slurp`), and both model CLIs (`claude` and `codex`). Run from a clean, pushed local PR branch whose `origin` points to the PR head repository.
 
 ## How `delivery-loop` works
 
@@ -33,7 +45,7 @@ Investigations stay solo. Code changes follow four steps:
 3. **Review:** Run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) for one independent review against the requested outcomes. Explicit `deep: true` or unresolved prior correctness risks add a second opinion.
 4. **Verify and record:** Concrete findings get one fix pass verified locally before pushing. The workflow reads review bots once on the final head, checks required CI, and writes the findings and `Clean head:` record into the PR body.
 
-Both hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex runs [`scripts/converge-pr.js`](scripts/converge-pr.js) from `~/.codex/.tmp/marketplaces/hashim-workflows`.
+Both hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex runs [`scripts/converge-pr.js`](scripts/converge-pr.js) via the installed command below or `node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js`.
 
 | Role | Claude Code | Codex |
 | --- | --- | --- |
@@ -47,7 +59,7 @@ In Codex, pass the workflow arguments as JSON on stdin from a clean, pushed PR w
 ```bash
 jq -n --arg wt "$PWD" \
   '{wt: $wt, base: "main", pr: 123, gate: "npm test", done: "Empty searches show all results."}' |
-  node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js
+  converge-pr
 ```
 
 When the extra review should use Opus if available, run the Codex launcher with `"opusFirst": true`. It adds an independent Opus 5.5 review and automatically uses GPT-6.3 Astra at high effort if Claude reports an exhausted usage limit. The review record names the model that answered. Use the Codex launcher from the start for this fallback, since Claude Code's native workflow can pause outside the script when its usage runs out.
@@ -89,6 +101,9 @@ sed -n '/^<!-- agents-block:start -->$/,/^<!-- agents-block:end -->$/p' AGENTS.m
 ```
 
 Compare the output against the recorded hash. To keep a repo's copy current automatically, run [`.github/actions/agents-block-sync`](.github/actions/agents-block-sync/action.yml) on a schedule, pinned by commit SHA. The repo must allow GitHub Actions to create pull requests.
+The action fetches the rules file at a fixed commit, checks the exact update after validation, and skips a second open sync PR for the same base.
+It squash-merges the verified head by default. An existing PR leaves automatic sync incomplete and fails the run.
+Set `merge: "false"` for manual review. Use a shared workflow concurrency group per target branch.
 
 ### `Review record` CI check
 
@@ -101,6 +116,10 @@ The check fails unless the PR body's `Clean head:` line covers the current head,
 ### macOS maintenance jobs
 
 [`macos/`](macos/README.md) holds per-user `launchd` jobs and shell wrappers for Macs running many agent sessions (not part of the plugin): `orphan-reaper` stops dev servers and emulators left behind by exited sessions, `go-cache-trim` prunes unused Go build-cache entries, and `build-queue` serializes concurrent non-interactive builds behind one per-user lock.
+
+Gates run in Bash with `-e` and `pipefail`. Each run keeps a private log in the worktree’s Git directory.
+On a failed gate or exhausted GitHub read, the local result includes `failure.exitCode`, `failure.logPath` and a short `failure.diagnostic`.
+Keep these logs private and remove them when no longer needed.
 
 ## Internals and advanced usage
 

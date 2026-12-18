@@ -131,9 +131,9 @@ case "$1 $2" in
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
     *) n=$(( $(cat "$FAKE/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
-       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h' "$FAKE/threads.json"; exit; fi
+       if [ -f "$FAKE/real" ]; then jq --arg h "$(git -C "$WT" rev-parse work)" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h | [.]' "$FAKE/threads.json"; exit; fi
        q="$FAKE/q$n.json"; [ -f "$q" ] || q="$FAKE/threads.json"; [ -s "$q" ] || exit 1
-       case "$*" in *--paginate*'$endCursor'*pageInfo*) cat "$q" ;; *) jq -c -n input "$q" ;; esac ;;
+       case "$*" in *--paginate*--slurp*'$endCursor'*pageInfo*) jq -s . "$q" ;; *) jq -c -n input "$q" ;; esac ;;
   esac ;;
 esac
 """
@@ -205,6 +205,7 @@ class ConvergeBotsTest(unittest.TestCase):
         reviewer = self.home / ".claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"
         reviewer.parent.mkdir(parents=True)
         reviewer.write_text(REVIEWER)
+        shutil.copy(ROOT / "scripts/converge-ops.js", reviewer.parent)
         self.wt = self.tmp / "wt"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
@@ -348,7 +349,9 @@ Path(arg("-o")).write_text(json.dumps(answer))
         base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
         env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
-        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
+        env["AGENT_WORKFLOWS_BIN"] = str(self.bin)
+        subprocess.run([ROOT / "install.sh"], env=env, check=True, capture_output=True)
+        run = subprocess.run(["converge-pr"], input=json.dumps(args), text=True,
                              env=env, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
         self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"review", "deep", "fixer", "closure", "arbiter"})
@@ -689,13 +692,25 @@ signal.pause()
         self.assertEqual(self.mutations(), [])
 
     def test_a_failed_gate_hands_back_before_any_round(self) -> None:
-        out = self.run_workflow([[]], gate="echo secret-dsn; false")
-        r = out["result"]
-        self.assertEqual(r["roundsUsed"], 0)
-        self.assertIn("codex r1 failed (exit 1): gate failed", r["handBack"])
-        self.assertIn("secret-dsn", r["handBack"])
+        logs = []
+        for code in (2, 75):
+            gate = f"printf '%09000d' 1; echo secret-dsn; exit {code}"
+            r = self.run_workflow([[]], gate=gate)["result"]
+            self.assertEqual(r["roundsUsed"], 0)
+            self.assertIn(f"codex r1 failed (exit {code}): gate failed", r["handBack"])
+            failure = r["failure"]
+            self.assertEqual(failure["exitCode"], code)
+            self.assertIn("secret-dsn", failure["diagnostic"])
+            self.assertLess(len(failure["diagnostic"]), 2000)
+            logs.append(Path(failure["logPath"]))
+            self.assertIn(str(logs[-1]), r["handBack"])
+            self.assertNotIn(str(logs[-1]), (self.fake / "body.md").read_text())
+            self.assertNotIn("secret-dsn", (self.fake / "body.md").read_text())
+        self.assertEqual(len(set(logs)), 2)
+        for log in logs:
+            self.assertGreater(log.stat().st_size, 9000)
+            self.assertEqual(log.stat().st_mode & 0o077, 0)
         self.assertEqual(self.reviews(), [])
-        self.assertNotIn("secret-dsn", (self.fake / "body.md").read_text())
 
     def test_a_failed_body_read_or_write_hands_back_and_keeps_the_body(self) -> None:
         for fail in ("view.fail", "edit.fail"):
@@ -1036,6 +1051,21 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(self.polls(), 2)
 
+    def test_moved_base_during_check_reads_leaves_the_prior_body_intact(self) -> None:
+        moved = json.loads(self.snapshot([], []))
+        moved["data"]["node"]["baseRefOid"] = "f" * 40
+        for page in (1, 2):
+            (self.fake / "n").unlink(missing_ok=True)
+            for n in range(page, page + 3):
+                (self.fake / f"q{n}.json").write_text(json.dumps(moved))
+            if page == 2:
+                (self.fake / "q1.json").unlink()
+            result = self.run_workflow([[]], more_contexts=True, body="original")["result"]
+            self.assertFalse(result["ready"])
+            self.assertEqual((self.fake / "body.md").read_text(), "original")
+            self.assertFalse(result.get("resume"))
+            self.assertIn("base moved", result["handBack"])
+
     def test_bot_without_a_result_on_head_is_listed_silent(self) -> None:
         out = self.run_workflow([[]], contexts=[], older=[CODERABBIT])
         self.assertTrue(out["result"]["ready"])
@@ -1054,11 +1084,16 @@ exec {shutil.which("git")} "$@"
         self.assertNotIn("arbiter B1", out["calls"])
 
     def test_p1_bot_thread_is_handed_back_without_a_fix(self) -> None:
+        saved = self.wt / ".git" / "converge-bot-threads.json"
+        saved.touch()
+        saved.chmod(0o644)
         body = '<!-- x -->\n\n**<picture><img alt=""></picture> Major** · **Correctness**\n\n**Race**'
         out = self.run_workflow([[thread(1, body)]], fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
         self.assertFalse(out["result"]["ready"])
         self.assertNotIn("bot fixer", out["calls"])
         self.assertEqual([f["title"] for f in out["result"]["open"]], ["Race"])
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(saved.read_text())[0]["scenario"], body)
 
     def test_review_threads_are_read_across_pages(self) -> None:
         (self.fake / "q1.json").write_text(self.snapshot([thread(1, "**A**")], [CODERABBIT])

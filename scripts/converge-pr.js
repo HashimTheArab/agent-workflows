@@ -6,7 +6,7 @@ const { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-const models = { opus: 'gpt-6.3-astra', sonnet: t3.SOL }
+const models = { opus: t3.ASTRA, sonnet: t3.SOL }
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -74,7 +74,7 @@ async function main() {
     if (res.ok) t3Caps = res.data
   }
   const resolveT3Target = (model, effort) => t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model], effort })
-  const host = { reviewer: path.join(__dirname, 'codex-review.js'), deep: models.opus, resolveT3Target, sh: runShell }
+  const host = { scripts: __dirname, primary: t3.SOL, deep: models.opus, resolveT3Target, sh: runShell }
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
