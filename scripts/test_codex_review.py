@@ -983,22 +983,22 @@ exec {real} "$@"
             (self.fake / "body.md").write_text(retarget_body)
             r_retarget = self.review("--since", clean_head, "--pr", "1")
             self.assertEqual(r_retarget.returncode, 2)
-            self.assertIn("PR target changed", r_retarget.stderr)
+            self.assertIn("PR merge base changed", r_retarget.stderr)
         # --last combined with --since -> refused immediately.
         self.assertEqual(self.review("--since", clean_head, "--pr", "1", "--last").returncode, 2)
 
-    def test_post_clean_followup_ignores_upstream_main_lines_and_supports_owner_accepted(self) -> None:
+    def test_post_clean_followup_refuses_moved_base_merges_and_owner_accepted(self) -> None:
         clean_head = self.git("rev-parse", "HEAD")
-        # Advance upstream base branch with 250 lines, merge it into PR, and add a 1-line fix.
+        # Merging a moved base branch (mergeBase != recorded fork) is refused instead of trying to diff across merges.
         base_wt = self.tmp / "base-wt"
         self.git("worktree", "add", "-q", "-b", "base-advance", str(base_wt), self.base)
-        (base_wt / "upstream.go").write_text("u\n" * 250)
+        (base_wt / "upstream.go").write_text("u\n")
         subprocess.run(["git", "-C", str(base_wt), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(base_wt), "commit", "-q", "-m", "upstream"], check=True)
         new_base = subprocess.check_output(["git", "-C", str(base_wt), "rev-parse", "HEAD"], text=True).strip()
         self.git("worktree", "remove", "--force", str(base_wt))
         self.git("merge", "-q", "--no-edit", new_base)
-        (self.wt / "a.go").write_text("small post-merge fix\n")
+        (self.wt / "a.go").write_text("post-merge fix\n")
         merged_head = self.commit("fix after merge")
         (self.fake / "prbase").write_text(new_base)
         wf_body = (
@@ -1007,35 +1007,28 @@ exec {real} "$@"
         )
         (self.fake / "body.md").write_text(wf_body)
         self.answer([])
-        r = self.review("--since", clean_head, "--pr", "1", base=new_base)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        body = (self.fake / "body.md").read_text()
-        self.assertIn(f"Clean head: {merged_head} from {new_base}", body)
-        self.assertTrue(check(body, merged_head, [new_base], str(self.wt))[0])
-        # Forkless owner-accepted (no recorded merge base) is refused to prevent retarget bypass.
-        (self.wt / "a.go").write_text("post-accept lint fix\n")
-        post_accept = self.commit("post accept")
-        forkless_owner = (
+        r_moved = self.review("--since", clean_head, "--pr", "1", base=new_base)
+        self.assertEqual(r_moved.returncode, 2)
+        self.assertIn("PR merge base changed", r_moved.stderr)
+        # Same-base merge commit between clean_head and HEAD is also refused.
+        wf_same_base = wf_body.replace(f"from {self.base}", f"from {new_base}")
+        (self.fake / "body.md").write_text(wf_same_base)
+        r_merge = self.review("--since", clean_head, "--pr", "1", base=new_base)
+        self.assertEqual(r_merge.returncode, 2)
+        self.assertIn("merge commits since Clean head", r_merge.stderr)
+        # owner-accepted without a Clean head: <sha> from <fork> in the review section is refused.
+        owner_body = (
             f"Intro\n\nClean head: owner-accepted {merged_head}\n\n"
             "<!-- converge-pr:review:start -->\n### Review\n\n"
             f"Round 1 at {merged_head[:12]}: Codex 1, 1 to fix.\n"
-            "Rounds used: 1 of 1. Handed back: open\nClean head: none yet\n<!-- converge-pr:review:end -->\n"
+            f"Rounds used: 1 of 1. Handed back: open\nClean head: none yet from {new_base}\n<!-- converge-pr:review:end -->\n"
         )
-        (self.fake / "body.md").write_text(forkless_owner)
-        self.answer([])
-        r_forkless = self.review("--since", merged_head, "--pr", "1", base=new_base)
-        self.assertEqual(r_forkless.returncode, 2)
-        self.assertIn("recorded merge base", r_forkless.stderr)
-        # owner-accepted with a recorded merge base (from <fork>) in the review section advances cleanly.
-        owner_body = forkless_owner.replace("Clean head: none yet", f"Clean head: none yet from {new_base}")
         (self.fake / "body.md").write_text(owner_body)
-        self.answer([])
+        (self.wt / "a.go").write_text("post-accept lint fix\n")
+        self.commit("post accept")
         r_own = self.review("--since", merged_head, "--pr", "1", base=new_base)
-        self.assertEqual(r_own.returncode, 0, r_own.stderr)
-        body_own = (self.fake / "body.md").read_text()
-        self.assertIn(f"Clean head: {post_accept} from {new_base}", body_own)
-        self.assertIn(f"Clean head: owner-accepted {merged_head}", body_own)
-        self.assertTrue(check(body_own, post_accept, [new_base], str(self.wt))[0])
+        self.assertEqual(r_own.returncode, 2)
+        self.assertIn("existing Clean head", r_own.stderr)
 
     def test_post_clean_followup_hardening_mode_switch_revoke_conflict_tokens_and_markers(self) -> None:
         # 1) Whole-PR review cannot bypass an unresolved follow-up P1 on the same head, and preserves Follow-ups used.
@@ -1088,33 +1081,12 @@ exec {real} "$@"
         body_rev = (self.fake / "body.md").read_text()
         self.assertIn(f"Clean head: none yet from {self.base}", body_rev)
         self.assertFalse(check(body_rev, clean2, [self.base], str(self.wt))[0])
-        # 4) Conflict merge resolved by keeping old PR tree (-s ours) is refused even when since..HEAD is 0 lines.
-        base_wt = self.tmp / "conflict-base"
-        self.git("worktree", "add", "-q", "-b", "conflict-base", str(base_wt), self.base)
-        (base_wt / "a.go").write_text("upstream conflicting change\n")
-        subprocess.run(["git", "-C", str(base_wt), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(base_wt), "commit", "-q", "-m", "conflict"], check=True)
-        conflict_base = subprocess.check_output(["git", "-C", str(base_wt), "rev-parse", "HEAD"], text=True).strip()
-        self.git("worktree", "remove", "--force", str(base_wt))
-        self.git("merge", "-q", "-s", "ours", "--no-edit", conflict_base)
-        ours_head = self.git("rev-parse", "HEAD")
-        self.git("push", "-q", "--force", "origin", "main")
-        (self.fake / "prhead").write_text(ours_head)
-        (self.fake / "prbase").write_text(conflict_base)
-        (self.fake / "body.md").write_text(
-            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
-            f"Rounds used: 1 of 1. Ready.\nClean head: {clean2} from {self.base}\n<!-- converge-pr:review:end -->\n"
-        )
-        self.answer([])
-        r_conflict = self.review("--since", clean2, "--pr", "1", base=conflict_base)
-        self.assertEqual(r_conflict.returncode, 2)
-        self.assertIn("had conflicts", r_conflict.stderr)
-        # 5) Multiple Clean head lines inside the review section are rejected as ambiguous.
+        # 4) Multiple Clean head lines inside the review section are rejected as ambiguous.
         (self.fake / "body.md").write_text(
             "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
             f"Rounds used: 1 of 1. Ready.\nClean head: {clean1} from {self.base}\nClean head: {clean2} from {self.base}\n<!-- converge-pr:review:end -->\n"
         )
-        r_ambig = self.review("--since", clean2, "--pr", "1", base=conflict_base)
+        r_ambig = self.review("--since", clean2, "--pr", "1")
         self.assertEqual(r_ambig.returncode, 2)
         self.assertIn("ambiguous Clean head", r_ambig.stderr)
 

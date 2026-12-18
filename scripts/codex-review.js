@@ -7,7 +7,7 @@
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
 // Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
 // P0, P1 or correctness finding is left. With --since <clean head> --pr <n> on a PR that already has a Clean head
-// (or owner-accepted head), up to 2 small (<=200 non-test lines) clean follow-up reviews advance Clean head in place.
+// with a recorded merge base, up to 2 small (<=200 non-test lines) clean linear follow-ups advance Clean head in place.
 // Exit 75: still running, run the same command again; 3: no usable review; 2: refused.
 const fs = require('node:fs')
 const path = require('node:path')
@@ -373,49 +373,30 @@ if (o['--pr']) {
   const activeFork = cleanLines.length === 1 ? (cleanLines[0][2] || '') : ''
   const hasUnresolvedFollowUpOnHead = activeClean !== head && new RegExp(`^> Follow-up review — .* reviewed ${head} since `, 'm').test(old)
   if (since) {
-    // Post-clean follow-up path: advance an existing Clean head (with recorded merge base) on small, clean deltas.
+    // Post-clean follow-up path: advance an existing Clean head (same merge base, linear commits) on small, clean deltas.
     if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
     if (cleanLines.length > 1) die(2, 'ambiguous Clean head lines in the PR review section')
-    const ownerAccepted = new Map(Array.from(body.join('\n').matchAll(/^Clean head:[ \t]*owner-accepted ([0-9a-f]{40})(?: from ([0-9a-f]{40}))?[ \t]*$/gm), m => [m[1], m[2] || '']))
     const hasExactReplay = old.includes(followUpBlock)
-    if (hasExactReplay && (activeClean === head ? (!activeFork || activeFork === mergeBase) : v.counted > 0)) {
+    if (hasExactReplay && (activeClean === head ? activeFork === mergeBase : v.counted > 0)) {
       // Idempotent replay of an already-recorded follow-up review.
     } else {
       const revokeFollowUp = Boolean(activeClean === head && v.counted > 0 && new RegExp(`^> Follow-up review — .* reviewed ${head} since ${since} `, 'm').test(old))
-      let cleanHead = activeClean, cleanFork = activeFork
-      if (!revokeFollowUp && ownerAccepted.has(since) && used >= 1 && (!activeClean || (activeClean !== since && isAncestor(activeClean, since)))) {
-        const ownerFork = ownerAccepted.get(since) || (cleanLines.length === 1 && cleanLines[0][1] === 'none yet' ? (cleanLines[0][2] || '') : '')
-        const laterUnresolved = [
-          ...Array.from(old.matchAll(/^Round \d+ at ([0-9a-f]{12}):/gm), m => m[1]),
-          ...Array.from(old.matchAll(/^(?!> ).* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/gm), m => m[1])
-        ].some((rev) => {
-          const full = spawnSync('git', ['rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`], { cwd: root, encoding: 'utf8' })
-          return full.status !== 0 || !isAncestor(full.stdout.trim(), since)
-        })
-        if (!laterUnresolved && ownerFork) { cleanHead = since; cleanFork = ownerFork }
-      }
       if (!revokeFollowUp) {
-        if (!cleanHead || !cleanFork) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
+        if (!activeClean || !activeFork) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
         if (activeClean === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
-        if (since !== cleanHead) die(2, `--since must match the PR's Clean head (${cleanHead}), not ${since}`)
-        if (since === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
+        if (since !== activeClean) die(2, `--since must match the PR's Clean head (${activeClean}), not ${since}`)
         if (!isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
-        if (!isAncestor(cleanFork, mergeBase)) die(2, `PR target changed since Clean head ${since}; a retargeted PR needs a full review`)
+        if (activeFork !== mergeBase) die(2, `PR merge base changed since Clean head ${since}; a moved or retargeted base needs a full review or owner acceptance`)
+        if (run('git', ['rev-list', '--merges', `${since}..${head}`], { cwd: root })) {
+          die(2, `merge commits since Clean head ${since} need a full review or owner acceptance`)
+        }
         if (hasUnresolvedFollowUpOnHead) {
           die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
         }
         if (usedFollowUps >= FOLLOWUP_MAX_ROUNDS) {
           die(2, `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews; the owner decides what runs next`)
         }
-        let deltaSpec = `${since}..${head}`
-        if (cleanFork !== mergeBase) {
-          const mt = spawnSync('git', ['merge-tree', '--write-tree', since, mergeBase], { cwd: root, encoding: 'utf8' })
-          if (mt.status !== 0 || !mt.stdout.trim()) {
-            die(2, `merging ${mergeBase.slice(0, 12)} into Clean head ${since.slice(0, 12)} had conflicts; conflict resolutions need a full review or owner acceptance`)
-          }
-          deltaSpec = `${mt.stdout.trim().split('\n')[0]}..${head}`
-        }
-        const deltaN = countLines(deltaSpec)
+        const deltaN = countLines(`${since}..${head}`)
         if (deltaN > FOLLOWUP_MAX_LINES) {
           die(2, `follow-up delta is ${deltaN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); the owner decides what runs next`)
         }
