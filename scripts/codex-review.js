@@ -364,18 +364,27 @@ if (o['--pr']) {
   handoff = [v, reviews, findings]
   const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: root }).status === 0
   const countLines = (spec) => run('git', ['diff', '--numstat', '-M', spec, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
+  const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0)
+  const followUpCounts = Array.from(old.matchAll(/^Follow-ups used:[ \t]*(\d+) of \d+\.?[ \t]*$/gm), m => Number(m[1]))
+  const usedFollowUps = followUpCounts.length ? Math.max(...followUpCounts) : 0
+  const cleanLineRe = /^Clean head:[ \t]*(none yet|[0-9a-f]{40})(?: from ([0-9a-f]{40}))?[ \t]*$/gm
+  const cleanLines = Array.from(old.matchAll(cleanLineRe))
+  const activeClean = cleanLines.length === 1 && cleanLines[0][1] !== 'none yet' ? cleanLines[0][1] : ''
+  const activeFork = cleanLines.length === 1 ? (cleanLines[0][2] || '') : ''
+  const hasUnresolvedFollowUpOnHead = activeClean !== head && new RegExp(`^> Follow-up review — .* reviewed ${head} since `, 'm').test(old)
   if (since) {
-    // Post-clean follow-up path: advance an existing Clean head (or owner-accepted head) on small, clean deltas.
-    const cleanMatch = old.match(/^Clean head: ([0-9a-f]{40})(?: from ([0-9a-f]{40}))?$/m)
-    const activeClean = cleanMatch?.[1] || '', activeFork = cleanMatch?.[2] || ''
-    const ownerAccepted = new Set(Array.from(body.join('\n').matchAll(/^Clean head:[ \t]*owner-accepted ([0-9a-f]{40})[ \t]*$/gm), m => m[1]))
-    const usedFollowUps = Number(old.match(/^Follow-ups used: (\d+) of 2\.?$/m)?.[1] || 0)
+    // Post-clean follow-up path: advance an existing Clean head (with recorded merge base) on small, clean deltas.
+    if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
+    if (cleanLines.length > 1) die(2, 'ambiguous Clean head lines in the PR review section')
+    const ownerAccepted = new Map(Array.from(body.join('\n').matchAll(/^Clean head:[ \t]*owner-accepted ([0-9a-f]{40})(?: from ([0-9a-f]{40}))?[ \t]*$/gm), m => [m[1], m[2] || '']))
     const hasExactReplay = old.includes(followUpBlock)
     if (hasExactReplay && (activeClean === head ? (!activeFork || activeFork === mergeBase) : v.counted > 0)) {
       // Idempotent replay of an already-recorded follow-up review.
     } else {
+      const revokeFollowUp = Boolean(activeClean === head && v.counted > 0 && new RegExp(`^> Follow-up review — .* reviewed ${head} since ${since} `, 'm').test(old))
       let cleanHead = activeClean, cleanFork = activeFork
-      if (ownerAccepted.has(since) && (!activeClean || (activeClean !== since && isAncestor(activeClean, since)))) {
+      if (!revokeFollowUp && ownerAccepted.has(since) && used >= 1 && (!activeClean || (activeClean !== since && isAncestor(activeClean, since)))) {
+        const ownerFork = ownerAccepted.get(since) || (cleanLines.length === 1 && cleanLines[0][1] === 'none yet' ? (cleanLines[0][2] || '') : '')
         const laterUnresolved = [
           ...Array.from(old.matchAll(/^Round \d+ at ([0-9a-f]{12}):/gm), m => m[1]),
           ...Array.from(old.matchAll(/^(?!> ).* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/gm), m => m[1])
@@ -383,56 +392,51 @@ if (o['--pr']) {
           const full = spawnSync('git', ['rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`], { cwd: root, encoding: 'utf8' })
           return full.status !== 0 || !isAncestor(full.stdout.trim(), since)
         })
-        if (!laterUnresolved) { cleanHead = since; cleanFork = '' }
+        if (!laterUnresolved && ownerFork) { cleanHead = since; cleanFork = ownerFork }
       }
-      if (!cleanHead) die(2, 'post-clean --since --pr requires an existing Clean head on the PR')
-      if (activeClean === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
-      if (since !== cleanHead) die(2, `--since must match the PR's Clean head (${cleanHead}), not ${since}`)
-      if (since === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
-      if (!isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
-      if (cleanFork && !isAncestor(cleanFork, mergeBase)) die(2, `PR target changed since Clean head ${since}; a retargeted PR needs a full review`)
-      if (new RegExp(`^> Follow-up review — .* reviewed ${head} since `, 'm').test(old)) {
-        die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
-      }
-      if (usedFollowUps >= FOLLOWUP_MAX_ROUNDS) {
-        die(2, `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews; the owner decides what runs next`)
-      }
-      let deltaSpec = `${since}..${head}`
-      if (cleanFork && cleanFork !== mergeBase) {
-        const mt = spawnSync('git', ['merge-tree', '--write-tree', since, mergeBase], { cwd: root, encoding: 'utf8' })
-        if (mt.status === 0 && mt.stdout.trim()) deltaSpec = `${mt.stdout.trim().split('\n')[0]}..${head}`
-      }
-      const deltaN = countLines(deltaSpec)
-      if (deltaN > FOLLOWUP_MAX_LINES) {
-        die(2, `follow-up delta is ${deltaN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); the owner decides what runs next`)
-      }
-      const approved = v.counted === 0
-      const nextCount = `Follow-ups used: ${usedFollowUps + 1} of ${FOLLOWUP_MAX_ROUNDS}.`
-      let section
-      if (old) {
-        let updated = old
-        if (approved) {
-          if (/^Clean head: .*$/m.test(updated)) {
-            updated = updated.replace(/^Clean head: .*$/m, `Clean head: ${head} from ${mergeBase}`)
-          } else {
-            updated = updated.replace(new RegExp(`\\n${END}$`), `\nClean head: ${head} from ${mergeBase}\n${END}`)
+      if (!revokeFollowUp) {
+        if (!cleanHead || !cleanFork) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
+        if (activeClean === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
+        if (since !== cleanHead) die(2, `--since must match the PR's Clean head (${cleanHead}), not ${since}`)
+        if (since === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
+        if (!isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
+        if (!isAncestor(cleanFork, mergeBase)) die(2, `PR target changed since Clean head ${since}; a retargeted PR needs a full review`)
+        if (hasUnresolvedFollowUpOnHead) {
+          die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
+        }
+        if (usedFollowUps >= FOLLOWUP_MAX_ROUNDS) {
+          die(2, `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews; the owner decides what runs next`)
+        }
+        let deltaSpec = `${since}..${head}`
+        if (cleanFork !== mergeBase) {
+          const mt = spawnSync('git', ['merge-tree', '--write-tree', since, mergeBase], { cwd: root, encoding: 'utf8' })
+          if (mt.status !== 0 || !mt.stdout.trim()) {
+            die(2, `merging ${mergeBase.slice(0, 12)} into Clean head ${since.slice(0, 12)} had conflicts; conflict resolutions need a full review or owner acceptance`)
           }
+          deltaSpec = `${mt.stdout.trim().split('\n')[0]}..${head}`
         }
-        if (/^Follow-ups used: \d+ of 2\.?$/m.test(updated)) {
-          updated = updated.replace(/^Follow-ups used: \d+ of 2\.?$/m, nextCount)
-        } else {
-          updated = updated.replace(new RegExp(`\\n${END}$`), `\n\n${nextCount}\n${END}`)
+        const deltaN = countLines(deltaSpec)
+        if (deltaN > FOLLOWUP_MAX_LINES) {
+          die(2, `follow-up delta is ${deltaN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); the owner decides what runs next`)
         }
-        section = updated.replace(new RegExp(`\\n${END}$`), `\n${followUpBlock}\n${END}`)
-      } else {
-        section = [
-          START, '### Review', '', nextCount, followUpBlock,
-          `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`, END
-        ].join('\n')
       }
-      const next = old
-        ? [...body.slice(0, s), section, ...body.slice(end + 1)].join('\n')
-        : `${body.join('\n')}\n\n${section}\n`
+      const approved = !revokeFollowUp && v.counted === 0
+      const nextFollowUps = revokeFollowUp ? Math.max(usedFollowUps, 1) : usedFollowUps + 1
+      const nextCount = `Follow-ups used: ${nextFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`
+      const endSuffix = `\n${END}`
+      let inner = old.endsWith(endSuffix) ? old.slice(0, -endSuffix.length) : old
+      if (approved || revokeFollowUp) {
+        const replacement = `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`
+        inner = inner.replace(cleanLineRe, () => replacement)
+      }
+      const followUpCountRe = /^Follow-ups used:[ \t]*\d+ of \d+\.?[ \t]*$/gm
+      if (followUpCountRe.test(inner)) {
+        inner = inner.replace(followUpCountRe, () => nextCount)
+      } else {
+        inner = `${inner}\n\n${nextCount}`
+      }
+      const section = `${inner}\n${followUpBlock}\n${END}`
+      const next = [...body.slice(0, s), section, ...body.slice(end + 1)].join('\n')
       fs.writeFileSync(at('body.md'), next)
       run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
       const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
@@ -442,7 +446,8 @@ if (o['--pr']) {
   } else {
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
   // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
-  const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0), prev = old.match(/^(?!> ).* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
+  const prev = old.match(/^(?!> ).* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
+  if (hasUnresolvedFollowUpOnHead) die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
   if (!used && /^- (?:\[P[0-3]\] \[correctness\] |\S+ P[0-3] .+: \[correctness\] )/m.test(old)) die(2, 'an earlier correctness finding needs converge-pr on this PR')
   if (used && !prev) die(2, 'this PR already has a workflow review; the owner decides what runs next')
   const again = !o.last && used === 1 && prev === head
@@ -459,7 +464,7 @@ if (o['--pr']) {
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
   // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
   const why = v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
-  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`].filter(Boolean)
+  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 3.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)
   const approved = !blocks && !since && small
   const active = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`]
   const section = [...active, END].join('\n')
@@ -467,8 +472,15 @@ if (o['--pr']) {
   if (prev === head && !replay && !cleanBefore && !changedDiff) {
     die(2, `this head has an unresolved review; preserve it until the fix is pushed\n${out}`)
   }
+  const archivedFollowUps = priorFollowUpBlocks.map((b) => {
+    const title = b.split('\n')[0].replace(/^> Follow-up review — /, '')
+    const rows = Array.from(b.matchAll(/^> - \[(P[0-3])\] (.+)$/gm), ([, sev, text]) => `> - ${sev} ${text}`)
+    return [`> Prior review — ${title}`, ...rows].join('\n')
+  })
+  for (const af of archivedFollowUps) earlier.add(af)
+  const mergedHistory = [...earlier].join('\n')
   if (old !== section) {
-    const next = old ? [...body.slice(0, s), section, ...(history ? [HISTORY, history, HISTORY_END] : []),
+    const next = old ? [...body.slice(0, s), section, ...(mergedHistory ? [HISTORY, mergedHistory, HISTORY_END] : []),
       ...body.slice(Math.max(end, historyEnd) + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
     fs.writeFileSync(at('body.md'), next)
     run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
