@@ -14,15 +14,15 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 <!-- agents-block:start -->
 - Investigate solo. For code PRs, run `converge-pr` before readiness or merge. Use Claude Code’s native workflow or pipe JSON to the installed command or Codex launcher in `delivery-loop`. Name it in delegated briefs. Follow stricter repo gates. Check access first and leave the PR open if unavailable.
 - Only the owner can skip review. Quote that instruction in the PR body. A changed head needs fresh evidence. After interruption, verify local and remote state before repeating writes. Resume in the same checkout with the same inputs or report the last checked commit and open findings.
-- Before coding, find the component that owns the data across repos. Write up to five verifiable outcomes. Only the owner settles product decisions. Decide and report the rest. A size budget is optional and never gates delivery.
+- Before coding, find the component that owns the data across repos. Write up to five verifiable outcomes. Only the owner settles product decisions. Get explicit owner authorization for merges, force-pushes, deploys and spending. Decide and report the rest. A size budget is optional and never gates delivery.
 - Keep new behavior out of a PR under review unless the owner changes its scope. Track unrelated work separately.
-- For risky changes, including re-deriving data another component serves or adding a heavy runtime dependency, get two independent designs across the workspace. Choose the smaller one meeting the outcomes. See the design note in `delivery-loop`.
+- For risky changes, including re-deriving data another component serves or adding a heavy runtime dependency, get two independent designs across the workspace. Choose the smaller one meeting the outcomes. Record ownership, lifetime, failure and rollout in a design note.
 - For a fix, show the regression test failing on the old code. Delete what the change replaces.
 - Give every role the current outcomes separately from builder notes. Verify each outcome on the draft and proposed fixes. Never weaken checks or undo requested behavior to satisfy review.
 - Run one independent review. Add a second opinion for `deep: true` or unresolved prior correctness risks. Size alone never warrants a rewrite. Independently verify one fix pass locally before pushing.
 - Require a realistic trigger and material effect. Cover all public API uses the contract permits. Resolve P0, P1 and correctness risks at any severity or report the blocking assumption and consequence. P2 fixes add no state, timers, flags or layers. Revert fixes that cause new findings.
 - Read advisory bots once on the final head. Judge all open findings, note missing results and never wait for bots or start another round for them. Post replies only with authorization.
-- Require green mandatory checks and, where used, Review record on the current head. Only review tooling writes a clean SHA. Only the owner writes `owner-accepted`. Before handoff or requesting approval, acceptance or another review, send the reviewer status and completed findings table in chat as specified in `delivery-loop`. Finish required device checks before release.
+- Require green mandatory checks and, where used, Review record on the current head. Only review tooling writes a clean SHA. Only the owner writes `owner-accepted`. Before handoff or any approval or review request, send **Independent reviewer status** in chat (reviewers, fallback, SHA, counts, fixes and verifiers, required CI and Review record). Include the **Finding / Status / Was it right?** table even if empty. Cover prior risks, repeats and bots with verdicts and evidence. Ask questions last. Finish required device checks before release.
 - End the PR body with a `Built by` line naming every builder’s agent and model.
 <!-- agents-block:end -->
 
@@ -112,6 +112,6 @@ Renames, generated files and required caller updates stay with the change. Put u
 ## Finish and release
 
 - End at a ready PR, at an open PR handed back with why it is not ready, or at an open PR naming any missing access. Its body holds the done lines, any budget beside the actual size, checks that were weakened or
-  skipped, and open findings. Merge and force-push only on the owner's word.
+  skipped, and open findings. Respect the authorization requirements above.
 - State what you verified and what remains blocked. For UI or client changes, finish the required visual or device checks before release.
 - After release, watch the signal that would show the fix failed (errors, crashes, metrics) and report it.
