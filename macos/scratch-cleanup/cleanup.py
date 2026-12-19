@@ -8,21 +8,23 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 LABEL = "local.agent-scratch-cleanup"
 
 
-def old_tree(path, cutoff, device, targets):
+def old_tree(path, cutoff, device, target_inodes, generated=False):
     info = path.lstat()
     if info.st_dev != device or info.st_uid != os.getuid() or info.st_mtime >= cutoff:
         return False
+    if generated and path.name.casefold() == ".git":
+        return False
     if not stat.S_ISDIR(info.st_mode):
         return True
-    if path.name == ".git" and any(path.is_relative_to(p) for p in targets):
-        return False
+    generated = generated or info.st_ino in target_inodes
     with os.scandir(path) as entries:
-        return all(old_tree(Path(e.path), cutoff, device, targets) for e in entries)
+        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated) for e in entries)
 
 
 def busy(task):
@@ -35,7 +37,8 @@ def busy(task):
 def eligible(project, linked):
     if project.resolve() != project or not (project / "package.json").is_file():
         return []
-    if not any((project / lock).is_file() for lock in ("pnpm-lock.yaml", "package-lock.json", "bun.lock")):
+    locks = ("pnpm-lock.yaml", "package-lock.json", "bun.lock", "yarn.lock")
+    if not any((project / lock).is_file() for lock in locks):
         return []
     if (project / ".keep").exists():
         return []
@@ -57,6 +60,12 @@ def eligible(project, linked):
 
 
 def clean(project, paths):
+    for path in paths:
+        for parent in path.parents:
+            if parent == project:
+                break
+            if os.path.lexists(parent / ".git"):
+                return False
     metadata = project / ".git"
     if not metadata.exists():
         return not any((p / ".git").exists() for p in project.parents)
@@ -65,9 +74,16 @@ def clean(project, paths):
         admin = Path(os.fsdecode(subprocess.check_output(git + ["rev-parse", "--absolute-git-dir"])).strip())
         if (admin / "locked").exists() or not (admin / "commondir").exists():
             return False
-    if subprocess.check_output(git + ["status", "--porcelain"]):
+    if subprocess.check_output(git + ["status", "--porcelain", "--untracked-files=normal"]):
         return False
-    return not subprocess.check_output(git + ["ls-files", "--", *paths])
+
+    # Git's icase pathspec can miss Unicode case changes on APFS.
+    def folded(path):
+        return unicodedata.normalize("NFD", os.fsdecode(path)).casefold() + "/"
+
+    prefixes = tuple(folded(path.relative_to(project)) for path in paths)
+    tracked = subprocess.check_output(git + ["ls-files", "-z"])
+    return not any(folded(name).startswith(prefixes) for name in tracked.split(b"\0"))
 
 
 def prune(root, linked, apply):
@@ -88,12 +104,15 @@ def prune(root, linked, apply):
                 projects.extend(p for p in task.iterdir() if p.is_dir() and not p.name.startswith("."))
             groups = {p: eligible(p, linked) for p in projects}
             targets = {p: p.stat() for paths in groups.values() for p in paths}
-            if not targets or not old_tree(task, cutoff, device, targets):
+            target_inodes = {info.st_ino for info in targets.values()}
+            if not targets or not old_tree(task, cutoff, device, target_inodes):
                 continue
             if not all(clean(p, paths) for p, paths in groups.items() if paths):
                 continue
             for path, original in targets.items():
                 if busy(task) or (task / ".keep").exists() or path.resolve() != path:
+                    break
+                if not old_tree(path, cutoff, device, target_inodes):
                     break
                 if not os.path.samestat(original, path.lstat()) or path.stat().st_mtime >= cutoff:
                     break

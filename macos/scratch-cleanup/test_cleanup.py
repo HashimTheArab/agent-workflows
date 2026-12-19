@@ -4,8 +4,24 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cleanup
+
+
+def git(project, *args):
+    subprocess.run(["git", "-C", project, "-c", "user.name=Test",
+                    "-c", "user.email=test@example.org", *args], check=True)
+
+
+def commit_project(project, *, ignore_deps=False):
+    git(project, "init", "-q")
+    if ignore_deps:
+        (project / ".gitignore").write_text("node_modules/\n")
+        git(project, "add", ".")
+    else:
+        git(project, "add", "-f", ".")
+    git(project, "commit", "-qm", "fixture")
 
 
 class Prune(unittest.TestCase):
@@ -75,44 +91,133 @@ class Prune(unittest.TestCase):
         self.prune()
         self.assertTrue(self.deps.exists())
 
-    def test_tracked_file_and_primary_checkout(self):
-        subprocess.run(["git", "init", "-q",self.project], check=True)
-        subprocess.run(["git", "-C",self.project,"add", "-f", "node_modules/.modules.yaml"], check=True)
+    def test_tracked_file(self):
+        git(self.project, "init", "-q")
+        git(self.project, "add", "-f", "node_modules/.modules.yaml")
         self.age()
         self.prune()
         self.assertTrue(self.deps.exists())
         self.prune(linked=True)
         self.assertTrue(self.deps.exists())
+        git(self.project, "add", "-f", ".")
+        git(self.project, "commit", "-qm", "fixture")
+        self.age()
+        self.prune()
+        self.assertTrue(self.deps.exists())
+
+    def test_primary_checkout(self):
+        commit_project(self.project, ignore_deps=True)
+        self.age()
+        cleanup.prune(self.task, linked=True, apply=True)
+        self.assertTrue(self.deps.exists())
+
+    def test_tracked_file_with_different_case(self):
+        mixed = self.deps.rename(self.project / "Node_Modules")
+        if not self.deps.exists():
+            self.skipTest("Requires a case-insensitive volume")
+        tracked = mixed / "patch.js"
+        tracked.touch()
+        commit_project(self.project)
+        self.age()
+        self.prune()
+        self.assertTrue(tracked.exists())
+
+    def test_tracked_app_with_unicode_case_change(self):
+        (self.deps / ".modules.yaml").unlink()
+        app = self.project / "apps/École"
+        build = app / ".next"
+        build.mkdir(parents=True)
+        if not (app.parent / "école").exists():
+            self.skipTest("Requires a case-insensitive volume")
+        tracked = build / "build-manifest.json"
+        tracked.touch()
+        (self.project / ".gitignore").write_text(".next/\n")
+        commit_project(self.project)
+        app.rename(app.parent / "école")
+        self.age()
+        self.prune()
+        self.assertTrue(tracked.exists())
+
+    def test_nested_linked_checkout(self):
+        commit_project(self.project, ignore_deps=True)
+        nested = self.deps / "local"
+        git(self.project, "worktree", "add", "-q", "--detach", nested)
+        edit = nested / "package.json"
+        edit.write_text("local change")
+        self.age()
+        self.prune()
+        self.assertTrue((nested / ".git").is_file())
+        self.assertEqual(edit.read_text(), "local change")
+
+    def test_app_checkout(self):
+        app = self.project / "apps/web"
+        build = app / ".next"
+        build.mkdir(parents=True)
+        tracked = build / "build-manifest.json"
+        tracked.touch()
+        commit_project(app)
+        self.age()
+        self.prune()
+        self.assertTrue(tracked.exists())
+
+    def test_refresh_during_idle_check(self):
+        output = self.deps / "pkg/index.js"
+        output.parent.mkdir()
+        output.touch()
+        self.age()
+
+        def refresh(task):
+            output.write_text("new")
+            return False
+
+        with patch.object(cleanup, "busy", side_effect=refresh) as idle:
+            self.prune()
+        idle.assert_called_once_with(self.task)
+        self.assertTrue(output.exists())
+
+    def test_yarn(self):
+        (self.project / "pnpm-lock.yaml").rename(self.project / "yarn.lock")
+        (self.deps / ".modules.yaml").unlink()
+        (self.deps / ".bin").mkdir()
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        self.assertFalse(build.exists())
 
     def test_linked_checkout(self):
         source = self.root / "source"
-        subprocess.run(["git", "init", "-q", source], check=True)
-
-        def git(*args):
-            subprocess.run(["git", "-C", source, "-c", "user.name=Test",
-                            "-c", "user.email=test@example.org", *args], check=True)
-
-        (source / ".gitignore").write_text("node_modules/\n")
+        source.mkdir()
         (source / "package.json").touch()
         (source / "bun.lock").touch()
-        git("add", ".")
-        git("commit", "-qm", "fixture")
+        commit_project(source, ignore_deps=True)
         clone = self.root / "check"
-        git("worktree", "add", "-q", "--detach", clone)
+        git(source, "worktree", "add", "-q", "--detach", clone)
         deps = clone / "node_modules"
         (deps / ".bin").mkdir(parents=True)
-        git("worktree", "lock", clone)
+        git(source, "worktree", "lock", clone)
         for path in [clone, *clone.rglob("*")]:
             os.utime(path, (1, 1))
         self.prune(linked=True)
         self.assertTrue(deps.exists())
-        git("worktree", "unlock", clone)
+        git(source, "worktree", "unlock", clone)
         (clone / "package.json").write_text("local change")
         os.utime(clone / "package.json", (1, 1))
         self.prune(linked=True)
         self.assertTrue(deps.exists())
         (clone / "package.json").write_text("")
         os.utime(clone / "package.json", (1, 1))
+        git(source, "config", "status.showUntrackedFiles", "no")
+        pending = clone / "pending.js"
+        pending.touch()
+        os.utime(pending, (1, 1))
+        os.utime(clone, (1, 1))
+        self.prune(linked=True)
+        self.assertTrue(deps.exists())
+        pending.unlink()
+        os.utime(clone, (1, 1))
         self.prune(linked=True)
         self.assertFalse(deps.exists())
         self.assertTrue((clone / ".git").exists())
