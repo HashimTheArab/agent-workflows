@@ -14,11 +14,13 @@ from pathlib import Path
 LABEL = "local.agent-scratch-cleanup"
 
 
-def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=()):
+def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=(), dir_cutoff=None):
     if path in exclude:
         return True
     info = path.lstat()
-    if info.st_dev != device or info.st_uid != os.getuid() or info.st_mtime >= cutoff:
+    directory = stat.S_ISDIR(info.st_mode)
+    limit = dir_cutoff if directory and dir_cutoff is not None else cutoff
+    if info.st_dev != device or info.st_uid != os.getuid() or info.st_mtime >= limit:
         return False
     if generated:
         if path.name.casefold() == ".git":
@@ -26,11 +28,12 @@ def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=()):
         # Bare repositories have no .git entry.
         if path.name.casefold() == "head" and (path.parent / "objects").is_dir():
             return False
-    if not stat.S_ISDIR(info.st_mode):
+    if not directory:
         return True
     generated = generated or info.st_ino in target_inodes
     with os.scandir(path) as entries:
-        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated, exclude) for e in entries)
+        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated, exclude, dir_cutoff)
+                   for e in entries)
 
 
 def folded(path):
@@ -59,7 +62,7 @@ def nested_checkout(project, path):
 def eligible(project):
     if project.resolve() != project or not (project / "package.json").is_file():
         return []
-    locks = ("pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "yarn.lock")
+    locks = ("pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock")
     if not any((project / lock).is_file() for lock in locks):
         return []
     if (project / ".keep").exists():
@@ -72,7 +75,7 @@ def eligible(project):
         if nested_checkout(project, path):
             continue
         if path.name == "node_modules":
-            markers = (".modules.yaml", ".package-lock.json", ".yarn-integrity", ".bin")
+            markers = (".modules.yaml", ".package-lock.json", ".yarn-integrity", ".yarn-state.yml", ".bin")
         else:
             markers = ("build-manifest.json", "dev/build-manifest.json")
         if any((path / marker).exists() for marker in markers):
@@ -146,6 +149,7 @@ def prune(root, linked, apply, worktree_parents=()):
             target_inodes = {info.st_ino for info in targets.values()}
             if not targets or not old_tree(task, task_cutoff, device, target_inodes):
                 continue
+            dir_cutoff = task_cutoff
             for project, paths in groups.items():
                 if not paths:
                     continue
@@ -155,7 +159,6 @@ def prune(root, linked, apply, worktree_parents=()):
                     if not old_tree(project, cutoff, device, target_inodes):
                         continue
                 for path in paths:
-                    started = time.time()
                     if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                         break
                     admins = {}
@@ -163,12 +166,12 @@ def prune(root, linked, apply, worktree_parents=()):
                         continue
                     if any(dirty(repo) for repo in admins):
                         continue
-                    # Check outputs after Git, then look for source saves during that walk.
+                    # Check both sides of the source walk for closed output writes.
                     if not old_tree(path, cutoff, device, target_inodes):
                         break
-                    if not old_tree(task, started, device, target_inodes, False, targets):
+                    if not old_tree(task, task_cutoff, device, target_inodes, False, targets, dir_cutoff):
                         break
-                    if busy(task):
+                    if not old_tree(path, cutoff, device, target_inodes) or busy(task):
                         break
                     # Git replaces the index and creates worktree locks in the admin directory.
                     if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
@@ -181,6 +184,8 @@ def prune(root, linked, apply, worktree_parents=()):
                         break
                     if apply:
                         shutil.rmtree(path)
+                        # Our removal changed the parent directory's mtime.
+                        dir_cutoff = time.time()
                     print("Removed" if apply else "Would remove", path, flush=True)
         except (OSError, subprocess.CalledProcessError) as error:
             print("Skipped", task, error, file=sys.stderr)

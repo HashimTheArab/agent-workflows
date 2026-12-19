@@ -336,6 +336,27 @@ class Prune(unittest.TestCase):
         self.assertFalse(self.deps.exists())
         self.assertFalse(build.exists())
 
+    def test_bun_binary_lockfile(self):
+        lock = (self.project / "pnpm-lock.yaml").rename(self.project / "bun.lockb")
+        (self.deps / ".modules.yaml").unlink()
+        (self.deps / ".bin").mkdir()
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        self.assertFalse(build.exists())
+        self.assertTrue(lock.exists())
+
+    def test_yarn_node_modules_linker(self):
+        lock = (self.project / "pnpm-lock.yaml").rename(self.project / "yarn.lock")
+        (self.deps / ".modules.yaml").rename(self.deps / ".yarn-state.yml")
+        self.age()
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        self.assertTrue(lock.exists())
+
     def test_npm_shrinkwrap(self):
         (self.project / "pnpm-lock.yaml").rename(self.project / "npm-shrinkwrap.json")
         (self.deps / ".modules.yaml").rename(self.deps / ".package-lock.json")
@@ -507,6 +528,73 @@ class Prune(unittest.TestCase):
 
     def test_edit_during_scan(self):
         self.change_during_scan(lambda clone: (clone / "package.json").write_text("local change"))
+
+    def test_save_during_initial_walk(self):
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        source = self.project / "package.json"
+        scan = cleanup.old_tree
+
+        def save(path, *args):
+            result = scan(path, *args)
+            if path == source and not source.read_text():
+                source.write_text("edited")
+            return result
+
+        with patch.object(cleanup, "old_tree", side_effect=save), patch("builtins.print") as report:
+            self.prune()
+        self.assertEqual(source.read_text(), "edited")
+        self.assertTrue(self.deps.exists() and build.exists())
+        report.assert_not_called()
+
+    def test_save_during_first_removal(self):
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        remove = cleanup.shutil.rmtree
+
+        def save(path):
+            (self.project / "package.json").write_text("edited")
+            remove(path)
+
+        with patch.object(cleanup.shutil, "rmtree", side_effect=save):
+            self.prune()
+        self.assertFalse(self.deps.exists())
+        self.assertTrue(build.exists())
+
+    def check_rewrite_during_source_scan(self, target):
+        output = target / "pkg/index.js"
+        output.parent.mkdir(parents=True)
+        output.touch()
+        self.age()
+        scan = cleanup.old_tree
+        rewrite = Mock(side_effect=lambda: output.write_text("new"))
+
+        def update(path, *args):
+            if path == self.project / "package.json" and idle.called and not rewrite.called:
+                rewrite()
+            return scan(path, *args)
+
+        with patch.object(cleanup, "busy", wraps=cleanup.busy) as idle, \
+                patch.object(cleanup, "old_tree", side_effect=update), patch("builtins.print") as report:
+            self.prune()
+        rewrite.assert_called_once()
+        self.assertTrue(output.exists())
+        self.assertEqual(output.read_text(), "new")
+        report.assert_not_called()
+
+    def test_dependency_rewritten_during_source_scan(self):
+        self.check_rewrite_during_source_scan(self.deps)
+
+    def test_next_rewritten_during_source_scan(self):
+        (self.deps / ".modules.yaml").unlink()
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.check_rewrite_during_source_scan(build)
 
     def test_save_after_status_during_last_scan(self):
         commit_project(self.project, ignore_deps=True)
