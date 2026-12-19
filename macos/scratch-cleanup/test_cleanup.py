@@ -250,6 +250,12 @@ class Prune(unittest.TestCase):
     def test_live_relative_import(self):
         self.check_preload("--import", "server.mjs")
 
+    def test_live_relative_loader(self):
+        self.check_preload("--loader", "loader.mjs")
+
+    def test_live_relative_experimental_loader(self):
+        self.check_preload("--experimental-loader", "loader.mjs")
+
     def check_preload(self, option, name):
         script = self.project / name
         script.touch()
@@ -526,6 +532,33 @@ class Prune(unittest.TestCase):
         self.assertFalse(build.exists())
         self.assertTrue(lock.exists())
 
+    def test_bun_without_executables(self):
+        (self.deps / ".modules.yaml").unlink()
+        (self.deps / ".cache").mkdir()
+        (self.deps / "tiny").mkdir()
+        manifest = self.deps / "tiny/package.json"
+        manifest.write_text('{"name":"tiny","version":"1.0.0"}')
+        self.age()
+        self.prune()
+        self.assertTrue(manifest.exists())
+        lock = (self.project / "pnpm-lock.yaml").rename(self.project / "bun.lock")
+        self.age()
+        with patch("builtins.print") as report:
+            self.prune(apply=False)
+        report.assert_called_once_with("Would remove", self.deps, flush=True)
+        self.assertTrue(manifest.exists())
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        self.assertTrue(lock.exists())
+
+    def test_bun_cache_alone_is_not_an_install(self):
+        (self.project / "pnpm-lock.yaml").rename(self.project / "bun.lock")
+        (self.deps / ".modules.yaml").unlink()
+        (self.deps / ".cache").mkdir()
+        self.age()
+        self.prune()
+        self.assertTrue(self.deps.exists())
+
     def test_yarn_node_modules_linker(self):
         lock = (self.project / "pnpm-lock.yaml").rename(self.project / "yarn.lock")
         (self.deps / ".modules.yaml").rename(self.deps / ".yarn-state.yml")
@@ -634,7 +667,19 @@ class Prune(unittest.TestCase):
             age_worktree(clone)
             self.prune(linked=True)
             self.assertTrue(deps.exists())
+        for flag in ("assume-unchanged", "skip-worktree"):
+            git(clone / "lib", "update-index", "--" + flag, "file")
+            self.assertFalse(cleanup.dirty(clone))
+            age_worktree(clone)
+            self.prune(linked=True)
+            self.assertTrue(deps.exists())
+            git(clone / "lib", "update-index", "--no-" + flag, "file")
         edit.write_text("")
+        git(clone, "update-index", "--assume-unchanged", "lib")
+        age_worktree(clone)
+        self.prune(linked=True)
+        self.assertTrue(deps.exists())
+        git(clone, "update-index", "--no-assume-unchanged", "lib")
         age_worktree(clone)
         self.prune(linked=True)
         self.assertFalse(deps.exists())
@@ -779,6 +824,56 @@ class Prune(unittest.TestCase):
 
     def test_output_replaced_after_validation(self):
         self.check_replacement(self.deps)
+
+    def test_install_after_validation(self):
+        self.age()
+        watch = cleanup.changes
+        fresh = self.deps / "pkg/index.js"
+
+        @contextmanager
+        def install(task):
+            with watch(task) as modified:
+                yield modified
+            fresh.parent.mkdir()
+            fresh.write_text("new")
+
+        with patch.object(cleanup, "changes", install), patch("builtins.print") as report:
+            self.prune()
+        self.assertEqual(fresh.read_text(), "new")
+        self.assertTrue((self.deps / ".modules.yaml").exists())
+        report.assert_not_called()
+
+    def test_rewrite_during_removal(self):
+        self.check_install_during_removal(lambda path: path.write_text("new"))
+
+    def test_replacement_during_removal(self):
+        staged = self.root / "staged"
+        staged.write_text("new")
+        os.utime(staged, (1, 1))
+        self.check_install_during_removal(staged.replace)
+
+    def check_install_during_removal(self, install):
+        package = self.deps / "pkg"
+        package.mkdir()
+        files = [package / "one.js", package / "two.js"]
+        for path in files:
+            path.touch()
+        self.age()
+        unlink = os.unlink
+        fresh = None
+
+        def update(name, **kwargs):
+            nonlocal fresh
+            unlink(name, **kwargs)
+            if name in ("one.js", "two.js") and fresh is None:
+                fresh = next(path for path in files if path.exists())
+                install(fresh)
+
+        with patch.object(os, "unlink", update), patch("builtins.print") as report:
+            self.prune()
+        self.assertIsNotNone(fresh)
+        self.assertEqual(fresh.read_text(), "new")
+        report.assert_not_called()
 
     def check_replacement(self, target):
         self.age()

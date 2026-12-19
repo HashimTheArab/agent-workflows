@@ -56,12 +56,15 @@ It checks temporary folders named like `test.Abc123` after three idle days
 and linked worktrees after seven. The scratch pass skips tasks that overlap
 a selected worktree parent. It only removes installed `node_modules`
 and Next.js build output at a lockfile-backed project root or under `apps/*`.
-It skips checkouts with files marked assume-unchanged or skip-worktree.
+It skips checkouts with assume-unchanged entries or present skip-worktree
+files, including in initialized submodules.
 Keep source and evidence outside these generated directories. Put `.keep`
 in a task root to opt out.
 
 The cleaner watches each candidate with macOS FSEvents during validation.
-It skips removal if the event stream cannot confirm delivery.
+It skips removal if the event stream cannot confirm delivery. Removal
+checks each scanned entry's identity and modification time again. A change
+can stop cleanup partway through a generated directory.
 
 Worktrees and scratch roots survive cleanup. File ages, Git status, open
 files and script paths in process arguments are snapshots. Relative paths

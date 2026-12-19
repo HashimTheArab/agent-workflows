@@ -84,7 +84,11 @@ def changes(task):
         yield modified
 
 
-def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=None, removed_from=None):
+def file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+def old_tree(path, cutoff, device, target_inodes, snapshot=None, exclude=None, removed_from=None, generated=False):
     if path == exclude:
         return True
     info = path.lstat()
@@ -100,11 +104,14 @@ def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=None,
         # Bare repositories have no .git entry.
         if path.name.casefold() == "head" and (path.parent / "objects").is_dir():
             return False
+    children = {} if snapshot is not None and directory else None
+    if snapshot is not None:
+        snapshot[path.name] = (file_stamp(info), children)
     if not directory:
         return True
     generated = generated or info.st_ino in target_inodes
     with os.scandir(path) as entries:
-        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated, exclude, removed_from)
+        return all(old_tree(Path(e.path), cutoff, device, target_inodes, children, exclude, removed_from, generated)
                    for e in entries)
 
 
@@ -125,7 +132,7 @@ def script_paths(cwds):
         # The executable path and NUL padding precede argv.
         args = buffer[ct.sizeof(ct.c_int):size.value].partition(b"\0")[2].lstrip(b"\0")
         for arg in args.split(b"\0", argc)[:argc]:
-            if arg.startswith((b"--require=", b"--import=")):
+            if arg.startswith((b"--require=", b"--import=", b"--loader=", b"--experimental-loader=")):
                 arg = arg.partition(b"=")[2]
             if arg and not arg.startswith(b"-"):
                 yield os.path.join(cwd, arg)
@@ -172,8 +179,9 @@ def nested_checkout(project, path):
 def eligible(project):
     if project.resolve() != project or not (project / "package.json").is_file():
         return []
-    locks = ("pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock")
-    if not any((project / lock).is_file() for lock in locks):
+    bun = (project / "bun.lock").is_file() or (project / "bun.lockb").is_file()
+    locks = ("pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock")
+    if not bun and not any((project / lock).is_file() for lock in locks):
         return []
     if (project / ".keep").exists():
         return []
@@ -191,6 +199,11 @@ def eligible(project):
             markers = ("build-manifest.json", "dev/build-manifest.json")
         if any((path / marker).exists() for marker in markers):
             paths.append(path)
+        elif bun and path.name == "node_modules":
+            # Hoisted Bun installs can have only package directories.
+            if any(p.is_file() and p.resolve() == p for pattern in ("[!.@]*/package.json", "@*/*/package.json")
+                   for p in path.glob(pattern)):
+                paths.append(path)
     return paths
 
 
@@ -223,18 +236,23 @@ def clean_checkout(repo, path, cutoff, admins):
         for record in (admin / "HEAD", admin / "logs/HEAD", admin / "COMMIT_EDITMSG"):
             if record.exists() and record.stat().st_mtime >= cutoff:
                 return False
-    if dirty(repo):
-        return False
-
     # Git's icase pathspec can miss Unicode case changes on APFS.
-    prefix = folded(path.relative_to(repo))
-    for entry in git(repo, "ls-files", "-v", "-z").split(b"\0"):
-        name = entry[2:]
-        if entry[:1].islower() or folded(name).startswith(prefix):
+    return not dirty(repo) and clean_index(repo, folded(path.relative_to(repo)))
+
+
+def clean_index(repo, prefix=None):
+    for entry in git(repo, "ls-files", "--stage", "-v", "-z").split(b"\0"):
+        fields, _, name = entry.partition(b"\t")
+        if fields[:1].islower() or (prefix and folded(name).startswith(prefix)):
             return False
         # Sparse checkout omits files. A present skip-worktree file can hide local edits.
-        if entry.startswith(b"S ") and os.path.lexists(repo / os.fsdecode(name)):
+        if fields.startswith(b"S ") and os.path.lexists(repo / os.fsdecode(name)):
             return False
+        # --recurse-submodules drops flags on the gitlink itself.
+        if fields[2:8] == b"160000":
+            submodule = repo / os.fsdecode(name)
+            if os.path.lexists(submodule / ".git") and not clean_index(submodule):
+                return False
     return True
 
 
@@ -244,26 +262,37 @@ def directory_entries(parent, exclude=None):
 
 
 def remove_generated(path, expected):
-    # Anchor recursive removal to the directory we validated, even across renames.
+    # Only visit names from the final scan. An installer can reuse the same directory.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as stack:
-        parent = os.open(path.parent, flags)
-        stack.callback(os.close, parent)
-        target = os.open(path.name, flags, dir_fd=parent)
-        stack.callback(os.close, target)
-        if not os.path.samestat(expected, os.fstat(target)):
-            return False
-        with os.scandir(target) as entries:
-            children = list(entries)
-        for child in children:
-            if child.is_dir(follow_symlinks=False):
-                shutil.rmtree(child.name, dir_fd=target)
-            else:
-                os.unlink(child.name, dir_fd=target)
-        if not os.path.samestat(expected, os.lstat(path.name, dir_fd=parent)):
-            return False
-        os.rmdir(path.name, dir_fd=parent)
-        return True
+
+    def remove(parent, name, entry):
+        checked, children = entry
+        if children is None:
+            if file_stamp(os.lstat(name, dir_fd=parent)) != checked:
+                return False
+            os.unlink(name, dir_fd=parent)
+            return True
+
+        target = os.open(name, flags, dir_fd=parent)
+        try:
+            opened = os.fstat(target)
+            if file_stamp(opened) != checked:
+                return False
+            for child, item in children.items():
+                if not remove(target, child, item):
+                    return False
+            if not os.path.samestat(opened, os.lstat(name, dir_fd=parent)):
+                return False
+            os.rmdir(name, dir_fd=parent)
+            return True
+        finally:
+            os.close(target)
+
+    parent = os.open(path.parent, flags)
+    try:
+        return remove(parent, path.name, expected)
+    finally:
+        os.close(parent)
 
 
 def prune(root, linked, apply, worktree_parents=()):
@@ -321,9 +350,10 @@ def prune(root, linked, apply, worktree_parents=()):
                             continue
                         if not old_tree(path, cutoff, device, target_inodes):
                             break
-                        if not old_tree(task, task_cutoff, device, target_inodes, False, path, removed_from):
+                        if not old_tree(task, task_cutoff, device, target_inodes, None, path, removed_from):
                             break
-                        if not old_tree(path, cutoff, device, target_inodes):
+                        snapshot = {} if apply else None
+                        if not old_tree(path, cutoff, device, target_inodes, snapshot):
                             break
                         siblings = directory_entries(path.parent, targets[path].st_ino)
                         if any(dirty(repo) for repo in admins) or busy(task) or modified():
@@ -338,7 +368,9 @@ def prune(root, linked, apply, worktree_parents=()):
                         if path.resolve() != path or not os.path.samestat(targets[path], current) or current.st_mtime >= cutoff:
                             break
                     if apply:
-                        if not remove_generated(path, current):
+                        if snapshot[path.name][0] != file_stamp(current):
+                            break
+                        if not remove_generated(path, snapshot.pop(path.name)):
                             break
                         # Accept only the parent's exact timestamp after our removal.
                         parent = path.parent.stat()
