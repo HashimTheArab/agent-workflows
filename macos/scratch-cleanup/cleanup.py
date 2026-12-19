@@ -232,6 +232,11 @@ def clean_checkout(repo, path, cutoff, admins):
                    for entry in tracked.split(b"\0"))
 
 
+def directory_entries(parent, exclude=None):
+    with os.scandir(parent) as entries:
+        return {e.name: e.inode() for e in entries if e.inode() != exclude}
+
+
 def prune(root, linked, apply, worktree_parents=()):
     resolved = root.resolve()
     if resolved != Path(os.path.abspath(root)) or not root.is_dir():
@@ -286,7 +291,7 @@ def prune(root, linked, apply, worktree_parents=()):
                             break
                         if not old_tree(path, cutoff, device, target_inodes):
                             break
-                        siblings = set(os.listdir(path.parent)) - {path.name}
+                        siblings = directory_entries(path.parent, targets[path].st_ino)
                         if any(dirty(repo) for repo in admins) or busy(task) or modified():
                             break
                         # Git replaces the index and creates worktree locks in the admin directory.
@@ -302,7 +307,7 @@ def prune(root, linked, apply, worktree_parents=()):
                         shutil.rmtree(path)
                         # Accept only the parent's exact timestamp after our removal.
                         parent = path.parent.stat()
-                        if set(os.listdir(path.parent)) == siblings:
+                        if directory_entries(path.parent) == siblings:
                             removed_from[parent.st_ino] = parent.st_mtime_ns
                     print("Removed" if apply else "Would remove", path, flush=True)
         except (OSError, subprocess.CalledProcessError) as error:

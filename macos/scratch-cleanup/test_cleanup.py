@@ -715,6 +715,30 @@ class Prune(unittest.TestCase):
         source.touch()
         self.check_first_removal(lambda: source.rename(source.with_name("main.js")))
 
+    def test_sibling_swap_during_first_removal(self):
+        one, two = self.project / "first", self.project / "second"
+        one.touch()
+        two.touch()
+
+        def swap():
+            saved = one.rename(self.project / "temp")
+            two.rename(one)
+            saved.rename(two)
+
+        self.check_first_removal(swap)
+
+    def test_mixed_case_dependency_with_next(self):
+        mixed = self.deps.rename(self.project / "Node_Modules")
+        if not self.deps.exists():
+            self.skipTest("Requires a case-insensitive volume")
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        self.prune()
+        self.assertFalse(mixed.exists())
+        self.assertFalse(build.exists())
+
     def check_first_removal(self, change):
         build = self.project / ".next"
         build.mkdir()
