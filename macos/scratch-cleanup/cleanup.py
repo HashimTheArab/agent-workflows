@@ -81,25 +81,26 @@ def eligible(project, linked):
     return paths
 
 
-def clean(project, path, linked, cutoff):
+def clean(project, path, linked, cutoff, admins):
     metadata = project / ".git"
     if nested_checkout(project, path) or (linked and not metadata.is_file()):
         return False
     enclosing = [p for p in project.parents if (p / ".git").exists()]
     if not metadata.exists():
         return not enclosing
-    return all(clean_checkout(repo, path, cutoff) for repo in [project, *enclosing])
+    return all(clean_checkout(repo, path, cutoff, admins) for repo in [project, *enclosing])
 
 
-def clean_checkout(repo, path, cutoff):
+def clean_checkout(repo, path, cutoff, admins):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
     def git(*args):
         return subprocess.check_output(["/usr/bin/git", "--no-optional-locks", "-c",
                                         "core.fsmonitor=false", "-C", repo, *args], env=env)
 
+    admin = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir")).removesuffix("\n"))
+    admins[admin] = admin.stat().st_mtime_ns
     if (repo / ".git").is_file():
-        admin = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir")).removesuffix("\n"))
         if (admin / "locked").exists() or not (admin / "commondir").exists():
             return False
         for record in (admin / "HEAD", admin / "logs/HEAD", admin / "COMMIT_EDITMSG"):
@@ -141,10 +142,15 @@ def prune(root, linked, apply, worktree_parents=()):
             for path, (project, original) in targets.items():
                 if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                     break
-                if not clean(project, path, linked, cutoff):
+                admins = {}
+                if not clean(project, path, linked, cutoff, admins):
                     continue
                 if not old_tree(path, cutoff, device, target_inodes) or busy(task):
                     break
+                # Git replaces the index and creates worktree locks in the admin directory.
+                if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
+                       or (admin / "locked").exists() for admin, stamp in admins.items()):
+                    continue
                 if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
                     break
                 current = path.lstat()

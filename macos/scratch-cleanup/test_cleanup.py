@@ -334,6 +334,33 @@ class Prune(unittest.TestCase):
         self.assertFalse(deps.exists())
         self.assertTrue((clone / ".git").exists())
 
+    def change_during_scan(self, change):
+        commit_project(self.project, ignore_deps=True)
+        clone = self.root / "linked"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        deps = clone / "node_modules"
+        deps.mkdir()
+        marker = deps / ".modules.yaml"
+        marker.touch()
+        age_worktree(clone)
+        scan = cleanup.old_tree
+
+        def update(path, *args):
+            result = scan(path, *args)
+            if path == deps and len(args) == 3:
+                change(clone)
+            return result
+
+        with patch.object(cleanup, "old_tree", side_effect=update):
+            self.prune(linked=True)
+        self.assertTrue(marker.exists())
+
+    def test_lock_during_scan(self):
+        self.change_during_scan(lambda clone: git(self.project, "worktree", "lock", clone))
+
+    def test_stage_during_scan(self):
+        self.change_during_scan(lambda clone: git(clone, "add", "-f", "node_modules/.modules.yaml"))
+
     def test_recent_worktree_commit(self):
         commit_project(self.project, ignore_deps=True)
         clone = self.root / "linked"
