@@ -14,7 +14,9 @@ from pathlib import Path
 LABEL = "local.agent-scratch-cleanup"
 
 
-def old_tree(path, cutoff, device, target_inodes, generated=False):
+def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=()):
+    if path in exclude:
+        return True
     info = path.lstat()
     if info.st_dev != device or info.st_uid != os.getuid() or info.st_mtime >= cutoff:
         return False
@@ -28,7 +30,7 @@ def old_tree(path, cutoff, device, target_inodes, generated=False):
         return True
     generated = generated or info.st_ino in target_inodes
     with os.scandir(path) as entries:
-        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated) for e in entries)
+        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated, exclude) for e in entries)
 
 
 def folded(path):
@@ -153,18 +155,18 @@ def prune(root, linked, apply, worktree_parents=()):
                     if not old_tree(project, cutoff, device, target_inodes):
                         continue
                 for path in paths:
+                    started = time.time()
                     if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                         break
                     admins = {}
                     if not clean(task if linked else project, path, linked, cutoff, admins):
                         continue
-                    if not old_tree(path, cutoff, device, target_inodes):
-                        break
-                    # Saving a source file need not change the index or any Git metadata.
                     if any(dirty(repo) for repo in admins):
                         continue
-                    # A build can rewrite and close an ignored file during status.
-                    if admins and not old_tree(path, cutoff, device, target_inodes):
+                    # Check outputs after Git, then look for source saves during that walk.
+                    if not old_tree(path, cutoff, device, target_inodes):
+                        break
+                    if not old_tree(task, started, device, target_inodes, False, targets):
                         break
                     if busy(task):
                         break

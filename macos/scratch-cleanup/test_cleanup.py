@@ -508,6 +508,24 @@ class Prune(unittest.TestCase):
     def test_edit_during_scan(self):
         self.change_during_scan(lambda clone: (clone / "package.json").write_text("local change"))
 
+    def test_save_after_status_during_last_scan(self):
+        commit_project(self.project, ignore_deps=True)
+        self.age()
+        scan = cleanup.old_tree
+        saved = self.project / "package.json"
+
+        def update(path, *args):
+            result = scan(path, *args)
+            if path == self.deps and status.call_count >= 2:
+                saved.write_text("edited")
+            return result
+
+        with patch.object(cleanup, "dirty", wraps=cleanup.dirty) as status, \
+                patch.object(cleanup, "old_tree", side_effect=update):
+            self.prune()
+        self.assertEqual(saved.read_text(), "edited")
+        self.assertTrue(self.deps.exists())
+
     def test_dependency_opened_during_git_status(self):
         commit_project(self.project, ignore_deps=True)
         self.age()
