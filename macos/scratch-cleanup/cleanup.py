@@ -1,0 +1,142 @@
+"""Reclaim generated JS files from idle agent sandboxes on macOS."""
+import argparse
+import os
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LABEL = "local.agent-scratch-cleanup"
+
+
+def old_tree(path, cutoff, device, targets):
+    info = path.lstat()
+    if info.st_dev != device or info.st_uid != os.getuid() or info.st_mtime >= cutoff:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return True
+    if path.name == ".git" and any(path.is_relative_to(p) for p in targets):
+        return False
+    with os.scandir(path) as entries:
+        return all(old_tree(Path(e.path), cutoff, device, targets) for e in entries)
+
+
+def busy(task):
+    output = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-u", str(os.getuid()), "-F0n"])
+    prefix = b"n" + bytes(task).lower()
+    return any(name == prefix or name.startswith(prefix + b"/")
+               for name in output.lower().split(b"\0"))
+
+
+def eligible(project, linked):
+    if project.resolve() != project or not (project / "package.json").is_file():
+        return []
+    if not any((project / lock).is_file() for lock in ("pnpm-lock.yaml", "package-lock.json", "bun.lock")):
+        return []
+    if (project / ".keep").exists():
+        return []
+    metadata = project / ".git"
+    if linked and not metadata.is_file():
+        return []
+    candidates = [project / "node_modules", project / ".next", *project.glob("apps/*/.next")]
+    paths = []
+    for path in candidates:
+        if not path.is_dir() or path.resolve() != path:
+            continue
+        if path.name == "node_modules":
+            markers = (".modules.yaml", ".package-lock.json", ".bin")
+        else:
+            markers = ("build-manifest.json", "dev/build-manifest.json")
+        if any((path / marker).exists() for marker in markers):
+            paths.append(path)
+    return paths
+
+
+def clean(project, paths):
+    metadata = project / ".git"
+    if not metadata.exists():
+        return not any((p / ".git").exists() for p in project.parents)
+    git = ["/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", project]
+    if metadata.is_file():
+        admin = Path(os.fsdecode(subprocess.check_output(git + ["rev-parse", "--absolute-git-dir"])).strip())
+        if (admin / "locked").exists() or not (admin / "commondir").exists():
+            return False
+    if subprocess.check_output(git + ["status", "--porcelain"]):
+        return False
+    return not subprocess.check_output(git + ["ls-files", "--", *paths])
+
+
+def prune(root, linked, apply):
+    if root.resolve() != root or not root.is_dir():
+        return
+    cutoff = time.time() - (7 if linked else 3) * 86400
+    device = root.stat().st_dev
+    for task in sorted(root.iterdir()):
+        try:
+            if not linked and not re.fullmatch(r"[\w-]+\.[A-Za-z0-9]{6,10}", task.name):
+                continue
+            if task.is_symlink() or not task.is_dir() or (task / ".keep").exists():
+                continue
+            if task.stat().st_mtime >= cutoff:
+                continue
+            projects = [task]
+            if not linked:
+                projects.extend(p for p in task.iterdir() if p.is_dir() and not p.name.startswith("."))
+            groups = {p: eligible(p, linked) for p in projects}
+            targets = {p: p.stat() for paths in groups.values() for p in paths}
+            if not targets or not old_tree(task, cutoff, device, targets):
+                continue
+            if not all(clean(p, paths) for p, paths in groups.items() if paths):
+                continue
+            for path, original in targets.items():
+                if busy(task) or (task / ".keep").exists() or path.resolve() != path:
+                    break
+                if not os.path.samestat(original, path.lstat()) or path.stat().st_mtime >= cutoff:
+                    break
+                if apply:
+                    shutil.rmtree(path)
+                print("Removed" if apply else "Would remove", path, flush=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            print("Skipped", task, error, file=sys.stderr)
+
+
+def job(script, scratch, parents):
+    roots = list(map(str, [scratch, *parents]))
+    return dict(Label=LABEL, ProgramArguments=[sys.executable, "-I", str(script), "--apply", *roots],
+                RunAtLoad=True, WatchPaths=roots, ProcessType="Background", LowPriorityIO=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--install", action="store_true")
+    parser.add_argument("scratch", type=Path)
+    parser.add_argument("worktree_parents", nargs="*", type=Path)
+    args = parser.parse_args()
+    if args.install:
+        home = Path.home()
+        script = home / ".local/share" / LABEL / "cleanup.py"
+        plist = home / "Library/LaunchAgents" / (LABEL + ".plist")
+        for root in [args.scratch, *args.worktree_parents]:
+            if not root.is_dir() or root.resolve() != root or not root.is_relative_to(home) or root == home:
+                parser.error(f"Expected an absolute directory below {home}: {root}")
+        script.parent.mkdir(parents=True, exist_ok=True)
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(__file__, script)
+        plist.write_bytes(plistlib.dumps(job(script, args.scratch, args.worktree_parents)))
+        print(plist)
+        return
+    if not shutil.rmtree.avoids_symlink_attacks:
+        parser.error("Requires symlink-safe directory removal")
+    prune(args.scratch, False, args.apply)
+    for parent in args.worktree_parents:
+        prune(parent, True, args.apply)
+
+
+if __name__ == "__main__":
+    main()

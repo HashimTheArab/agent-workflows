@@ -35,3 +35,28 @@ Leave watch sessions and servers outside the lock. To disable, remove the four
 startup lines sourcing `~/.local/share/agent-build/activate` and start a new shell.
 
 Run `python3 macos/build-queue/test_queue.py` on macOS to check locking with stand-in tools.
+
+## Scratch cleanup
+
+Use on a trusted, single-user development account with Python 3.11+.
+Start with a dry run. Supply the scratch root followed by any directories
+whose immediate children are linked Git worktrees.
+
+```bash
+roots=("$HOME/dev/scratch" "$HOME/dev/work/project/worktrees")
+python3 macos/scratch-cleanup/cleanup.py "${roots[@]}"
+plist=$(python3 macos/scratch-cleanup/cleanup.py --install "${roots[@]}") &&
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+The LaunchAgent runs at login and when entries change in a watched directory.
+It checks temporary folders named like `test.Abc123` after three idle days
+and linked worktrees after seven. It only removes installed `node_modules`
+and Next.js build output in lockfile-backed projects. Keep source and evidence
+outside these generated directories. Put `.keep` in a task root to opt out.
+
+Worktrees and scratch roots survive cleanup. The check for open files is a
+snapshot, so pin long jobs that can resume between commands. Run with
+`--apply` for a manual sweep. To disable or update, run
+`launchctl bootout "gui/$(id -u)/local.agent-scratch-cleanup"` and remove
+`~/Library/LaunchAgents/local.agent-scratch-cleanup.plist`.
