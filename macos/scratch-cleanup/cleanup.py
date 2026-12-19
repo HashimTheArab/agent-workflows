@@ -4,6 +4,7 @@ import ctypes as ct
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -132,7 +133,21 @@ def script_paths(cwds):
         argc = ct.c_int.from_buffer(buffer).value
         # The executable path and NUL padding precede argv.
         args = buffer[ct.sizeof(ct.c_int):size.value].partition(b"\0")[2].lstrip(b"\0")
-        for arg in args.split(b"\0", argc)[:argc]:
+        argv = args.split(b"\0", argc)
+        if len(argv) > argc:
+            # NODE_OPTIONS follows argv in the environment. Node groups paths with double quotes.
+            for entry in argv.pop().split(b"\0"):
+                if not entry.startswith(b"NODE_OPTIONS="):
+                    continue
+                options = shlex.shlex(os.fsdecode(entry.partition(b"=")[2]), posix=True)
+                options.quotes = '"'
+                options.commenters = ""
+                options.whitespace_split = True
+                try:
+                    argv.extend(map(os.fsencode, options))
+                except ValueError:
+                    pass  # An unrelated process can inherit malformed options.
+        for arg in argv:
             if arg.startswith((b"--require=", b"--import=", b"--loader=", b"--experimental-loader=")):
                 arg = arg.partition(b"=")[2]
             local = re.match(rb"file:(?://(?:localhost)?)?(/(?!/)[^?#]*)", arg, re.I)
@@ -207,9 +222,11 @@ def eligible(project):
         if any((path / marker).exists() for marker in markers):
             paths.append(path)
         elif bun and path.name == "node_modules":
-            # Hoisted Bun installs can have only package directories.
-            if any(p.is_file() and p.resolve() == p for pattern in ("[!.@]*/package.json", "@*/*/package.json")
-                   for p in path.glob(pattern)):
+            # Isolated Bun installs link packages from the store. Check real manifests in either layout.
+            if any(p.is_file() and p.resolve() == p
+                   for prefix in ("", ".bun/*/node_modules/")
+                   for pattern in ("[!.@]*/package.json", "@*/*/package.json")
+                   for p in path.glob(prefix + pattern)):
                 paths.append(path)
     return paths
 
@@ -268,14 +285,14 @@ def directory_entries(parent, exclude=None):
         return {e.name: e.inode() for e in entries if e.inode() != exclude}
 
 
-def remove_generated(path, expected):
+def remove_generated(path, expected, pins):
     # Only visit names from the final scan. An installer can reuse the same directory.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
     def remove(parent, name, entry):
         checked, children = entry
         if children is None:
-            if file_stamp(os.lstat(name, dir_fd=parent)) != checked:
+            if any(map(os.path.lexists, pins)) or file_stamp(os.lstat(name, dir_fd=parent)) != checked:
                 return False
             os.unlink(name, dir_fd=parent)
             return True
@@ -288,7 +305,7 @@ def remove_generated(path, expected):
             for child, item in children.items():
                 if not remove(target, child, item):
                     return False
-            if not os.path.samestat(opened, os.lstat(name, dir_fd=parent)):
+            if any(map(os.path.lexists, pins)) or not os.path.samestat(opened, os.lstat(name, dir_fd=parent)):
                 return False
             os.rmdir(name, dir_fd=parent)
             return True
@@ -369,7 +386,8 @@ def prune(root, linked, apply, worktree_parents=()):
                         if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
                                or (admin / "locked").exists() for admin, stamp in admins.values()):
                             continue
-                        if any(os.path.lexists(p / ".keep") for p in (task, project, path.parent)):
+                        pins = {p / ".keep" for p in (task, project, path.parent)}
+                        if any(map(os.path.lexists, pins)):
                             break
                         current = path.lstat()
                         if path.resolve() != path or not os.path.samestat(targets[path], current) or current.st_mtime >= cutoff:
@@ -377,7 +395,7 @@ def prune(root, linked, apply, worktree_parents=()):
                     if apply:
                         if snapshot[path.name][0] != file_stamp(current):
                             break
-                        if not remove_generated(path, snapshot.pop(path.name)):
+                        if not remove_generated(path, snapshot.pop(path.name), pins):
                             break
                         # Accept only the parent's exact timestamp after our removal.
                         parent = path.parent.stat()

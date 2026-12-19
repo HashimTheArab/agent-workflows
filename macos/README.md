@@ -63,12 +63,12 @@ in a task root to opt out.
 
 The cleaner watches each candidate with macOS FSEvents during validation.
 It skips removal if the event stream cannot confirm delivery. Removal
-checks each scanned entry's identity and modification time again. A change
+rechecks `.keep` and each entry's identity and modification time. A change
 can stop cleanup partway through a generated directory.
 
 Worktrees and scratch roots survive cleanup. File ages, Git status, open
-files and script paths in process arguments are snapshots. Relative paths
-use the process's current working directory.
+files and script paths in process arguments and `NODE_OPTIONS` are
+snapshots. Relative paths use the process's current working directory.
 A write after a file was checked can be missed. Pin an
 idle workspace before resuming work or leaving a job between commands. Run with
 `--apply` for a manual sweep. To disable or update, run

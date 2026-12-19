@@ -277,6 +277,22 @@ class Prune(unittest.TestCase):
         alias.symlink_to(self.project)
         self.check_preload("--import", "boot.mjs", (alias / "boot.mjs").as_uri())
 
+    def test_live_node_options(self):
+        alias = self.root / "server alias"
+        alias.symlink_to(self.project)
+        (self.project / "boot.cjs").touch()
+        self.age()
+        wait = "import sys; print('ready', flush=True); sys.stdin.read()"
+        options = '--no-warnings --require="./server alias/boot.cjs"'
+        with subprocess.Popen([sys.executable, "-I", "-c", wait], cwd=self.root,
+                              env=dict(os.environ, NODE_OPTIONS=options),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+            self.assertEqual(server.stdout.readline(), b"ready\n")
+            self.prune()
+            self.assertTrue(self.deps.exists())
+        self.prune()
+        self.assertFalse(self.deps.exists())
+
     def check_preload(self, option, name, url=None):
         script = self.project / name
         script.touch()
@@ -573,6 +589,21 @@ class Prune(unittest.TestCase):
         self.assertFalse(self.deps.exists())
         self.assertTrue(lock.exists())
 
+    def test_isolated_bun_without_executables(self):
+        (self.project / "pnpm-lock.yaml").rename(self.project / "bun.lock")
+        (self.deps / ".modules.yaml").unlink()
+        package = self.deps / ".bun/tiny@1.0.0/node_modules/tiny"
+        package.mkdir(parents=True)
+        (package / "package.json").touch()
+        (self.deps / "tiny").symlink_to(package.relative_to(self.deps))
+        self.age()
+        with patch("builtins.print") as report:
+            self.prune(apply=False)
+        report.assert_called_once_with("Would remove", self.deps, flush=True)
+        self.assertTrue(package.exists())
+        self.prune()
+        self.assertFalse(self.deps.exists())
+
     def test_bun_cache_alone_is_not_an_install(self):
         (self.project / "pnpm-lock.yaml").rename(self.project / "bun.lock")
         (self.deps / ".modules.yaml").unlink()
@@ -868,6 +899,25 @@ class Prune(unittest.TestCase):
     def test_rewrite_during_removal(self):
         self.check_install_during_removal(lambda path: path.write_text("new"))
 
+    def test_pin_during_removal(self):
+        package = self.deps / "pkg"
+        package.mkdir()
+        for name in ("one.js", "two.js"):
+            (package / name).touch()
+        self.age()
+        unlink = os.unlink
+
+        def pin(name, **kwargs):
+            unlink(name, **kwargs)
+            if name in ("one.js", "two.js"):
+                (self.task / ".keep").touch()
+
+        with patch.object(os, "unlink", pin), patch("builtins.print") as report:
+            self.prune()
+        self.assertTrue((self.task / ".keep").exists())
+        self.assertEqual(len(list(package.glob("*.js"))), 1)
+        report.assert_not_called()
+
     def test_replacement_during_removal(self):
         staged = self.root / "staged"
         staged.write_text("new")
@@ -962,10 +1012,10 @@ class Prune(unittest.TestCase):
         self.age()
         remove = cleanup.remove_generated
 
-        def save(path, expected):
+        def save(path, expected, pins):
             if path == self.deps:
                 change()
-            return remove(path, expected)
+            return remove(path, expected, pins)
 
         with patch.object(cleanup, "remove_generated", side_effect=save):
             self.prune()
