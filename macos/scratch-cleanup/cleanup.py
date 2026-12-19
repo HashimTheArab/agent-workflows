@@ -54,16 +54,13 @@ def nested_checkout(project, path):
     return True
 
 
-def eligible(project, linked):
+def eligible(project):
     if project.resolve() != project or not (project / "package.json").is_file():
         return []
-    locks = ("pnpm-lock.yaml", "package-lock.json", "bun.lock", "yarn.lock")
+    locks = ("pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "yarn.lock")
     if not any((project / lock).is_file() for lock in locks):
         return []
     if (project / ".keep").exists():
-        return []
-    metadata = project / ".git"
-    if linked and not metadata.is_file():
         return []
     candidates = [project / "node_modules", project / ".next", *project.glob("apps/*/.next")]
     paths = []
@@ -96,7 +93,7 @@ def git(repo, *args):
 
 
 def dirty(repo):
-    return bool(git(repo, "status", "--porcelain", "--untracked-files=normal"))
+    return bool(git(repo, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"))
 
 
 def clean_checkout(repo, path, cutoff, admins):
@@ -118,18 +115,21 @@ def clean_checkout(repo, path, cutoff, admins):
 
 
 def prune(root, linked, apply, worktree_parents=()):
-    if root.resolve() != root or not root.is_dir():
+    resolved = root.resolve()
+    if resolved != Path(os.path.abspath(root)) or not root.is_dir():
         return
     now = time.time()
     scratch_cutoff = now - 3 * 86400
     worktree_cutoff = now - 7 * 86400
-    device = root.stat().st_dev
+    device = resolved.stat().st_dev
     reserved = [folded(p.resolve()) for p in worktree_parents]
-    for task in sorted(root.iterdir()):
+    for task in sorted(resolved.iterdir()):
         try:
             if not linked and not re.fullmatch(r"[\w-]+\.[A-Za-z0-9]{6,10}", task.name):
                 continue
             if task.is_symlink() or not task.is_dir() or (task / ".keep").exists():
+                continue
+            if linked and not (task / ".git").is_file():
                 continue
             if any(folded(task).startswith(p) or p.startswith(folded(task)) for p in reserved):
                 continue
@@ -138,9 +138,8 @@ def prune(root, linked, apply, worktree_parents=()):
             if task.stat().st_mtime >= task_cutoff:
                 continue
             projects = [task]
-            if not linked:
-                projects.extend(p for p in task.iterdir() if p.is_dir() and not p.name.startswith("."))
-            groups = {p: eligible(p, linked) for p in projects}
+            projects.extend(p for p in task.iterdir() if p.is_dir() and not p.name.startswith("."))
+            groups = {p: eligible(p) for p in projects}
             targets = {p: p.stat() for paths in groups.values() for p in paths}
             target_inodes = {info.st_ino for info in targets.values()}
             if not targets or not old_tree(task, task_cutoff, device, target_inodes):
@@ -157,13 +156,16 @@ def prune(root, linked, apply, worktree_parents=()):
                     if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                         break
                     admins = {}
-                    if not clean(project, path, linked, cutoff, admins):
+                    if not clean(task if linked else project, path, linked, cutoff, admins):
                         continue
                     if not old_tree(path, cutoff, device, target_inodes):
                         break
                     # Saving a source file need not change the index or any Git metadata.
                     if any(dirty(repo) for repo in admins):
                         continue
+                    # A build can rewrite and close an ignored file during status.
+                    if admins and not old_tree(path, cutoff, device, target_inodes):
+                        break
                     if busy(task):
                         break
                     # Git replaces the index and creates worktree locks in the admin directory.

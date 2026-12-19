@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
@@ -128,6 +129,24 @@ class Prune(unittest.TestCase):
         self.age()
         cleanup.prune(self.task, linked=True, apply=True)
         self.assertTrue(self.deps.exists())
+
+    def test_relative_roots(self):
+        commit_project(self.project, ignore_deps=True)
+        clone = self.root / "trees/linked"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        self.age()
+        age_worktree(clone)
+        with chdir(self.root):
+            with patch("sys.argv", ["cleanup.py", ".", "trees"]), patch("builtins.print") as report:
+                cleanup.main()
+            report.assert_any_call("Would remove", self.deps, flush=True)
+            report.assert_any_call("Would remove", deps, flush=True)
+            self.assertTrue(self.deps.exists() and deps.exists())
+            with patch("sys.argv", ["cleanup.py", "--apply", ".", "trees"]):
+                cleanup.main()
+        self.assertFalse(self.deps.exists() or deps.exists())
 
     def test_overlapping_roots(self):
         commit_project(self.project, ignore_deps=True)
@@ -317,6 +336,14 @@ class Prune(unittest.TestCase):
         self.assertFalse(self.deps.exists())
         self.assertFalse(build.exists())
 
+    def test_npm_shrinkwrap(self):
+        (self.project / "pnpm-lock.yaml").rename(self.project / "npm-shrinkwrap.json")
+        (self.deps / ".modules.yaml").rename(self.deps / ".package-lock.json")
+        self.age()
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        self.assertTrue((self.project / "npm-shrinkwrap.json").exists())
+
     def test_yarn_without_executables(self):
         (self.project / "pnpm-lock.yaml").rename(self.project / "yarn.lock")
         (self.deps / ".modules.yaml").rename(self.deps / ".yarn-integrity")
@@ -365,6 +392,54 @@ class Prune(unittest.TestCase):
         self.prune()
         self.assertFalse(deps.exists())
         self.assertFalse(build.exists())
+
+    def test_linked_subproject(self):
+        (self.task / ".gitignore").write_text("node_modules/\n.next/\n")
+        git(self.task, "init", "-q")
+        git(self.task, "add", ".")
+        git(self.task, "commit", "-qm", "fixture")
+        clone = self.root / "linked"
+        git(self.task, "worktree", "add", "-q", "--detach", clone)
+        deps = clone / "web/node_modules"
+        build = clone / "web/.next"
+        (deps / ".bin").mkdir(parents=True)
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        age_worktree(clone)
+        with patch("builtins.print") as report:
+            self.prune(linked=True, apply=False)
+        report.assert_any_call("Would remove", deps, flush=True)
+        report.assert_any_call("Would remove", build, flush=True)
+        self.assertTrue(deps.exists() and build.exists())
+        self.prune(linked=True)
+        self.assertFalse(deps.exists() or build.exists())
+        self.assertTrue(self.deps.exists())
+
+    def test_ignored_dirty_submodule(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "file").touch()
+        commit_project(source)
+        commit_project(self.project, ignore_deps=True)
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "lib")
+        git(self.project, "commit", "-qm", "submodule")
+        clone = self.root / "linked"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        git(clone, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        edit = clone / "lib/file"
+        edit.write_text("pending")
+        for setting in ("dirty", "all"):
+            git(self.project, "config", "submodule.lib.ignore", setting)
+            age_worktree(clone)
+            self.prune(linked=True)
+            self.assertTrue(deps.exists())
+        edit.write_text("")
+        age_worktree(clone)
+        self.prune(linked=True)
+        self.assertFalse(deps.exists())
 
     def test_linked_checkout(self):
         source = self.root / "source"
@@ -448,6 +523,38 @@ class Prune(unittest.TestCase):
         with patch.object(cleanup, "dirty", side_effect=open_after_status) as status:
             self.prune()
         self.assertEqual(marker.read_text(), "new")
+
+    def check_closed_write(self, target):
+        (self.project / ".gitignore").write_text("node_modules/\n.next/\n")
+        git(self.project, "init", "-q")
+        git(self.project, "add", ".")
+        git(self.project, "commit", "-qm", "fixture")
+        output = target / "pkg/index.js"
+        output.parent.mkdir(parents=True)
+        output.touch()
+        self.age()
+        dirty = cleanup.dirty
+
+        def rewrite(repo):
+            result = dirty(repo)
+            if status.call_count == 2:
+                output.write_text("new")
+            return result
+
+        with patch.object(cleanup, "dirty", side_effect=rewrite) as status:
+            self.prune()
+        self.assertTrue(output.exists())
+        self.assertEqual(output.read_text(), "new")
+
+    def test_dependency_rewritten_during_status(self):
+        self.check_closed_write(self.deps)
+
+    def test_next_rewritten_during_status(self):
+        (self.deps / ".modules.yaml").unlink()
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.check_closed_write(build)
 
     def test_recent_worktree_commit(self):
         commit_project(self.project, ignore_deps=True)
