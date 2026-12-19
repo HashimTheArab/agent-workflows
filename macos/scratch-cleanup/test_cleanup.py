@@ -5,7 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -174,6 +174,28 @@ class Prune(unittest.TestCase):
                 cleanup.main()
                 self.assertTrue((primary / "node_modules").exists())
 
+    def test_unreadable_parent(self):
+        commit_project(self.project, ignore_deps=True)
+        blocked = self.root / "blocked"
+        blocked.mkdir()
+        clone = self.root / "trees/linked"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        age_worktree(clone)
+        iterdir = Path.iterdir
+
+        def read(path):
+            if path == blocked:
+                raise PermissionError(path)
+            return iterdir(path)
+
+        args = ["cleanup.py", "--apply", str(self.root), str(blocked), str(clone.parent)]
+        with patch("sys.argv", args), patch.object(Path, "iterdir", read), patch("builtins.print") as report:
+            cleanup.main()
+        report.assert_any_call("Skipped", blocked, unittest.mock.ANY, file=sys.stderr)
+        self.assertFalse(deps.exists())
+
     def test_unavailable_git_metadata(self):
         (self.project / ".git").symlink_to(self.root / "missing")
         self.age()
@@ -221,6 +243,26 @@ class Prune(unittest.TestCase):
 
     def test_live_relative_script(self):
         self.check_live_script(self.project.relative_to(self.root))
+
+    def test_live_relative_require(self):
+        self.check_preload("--require", "bootstrap.cjs")
+
+    def test_live_relative_import(self):
+        self.check_preload("--import", "server.mjs")
+
+    def check_preload(self, option, name):
+        script = self.project / name
+        script.touch()
+        self.age()
+        flag = f"{option}=./{script.relative_to(self.root)}"
+        wait = "import sys; print('ready', flush=True); sys.stdin.read()"
+        with subprocess.Popen([sys.executable, "-I", "-c", wait, flag], cwd=self.root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+            self.assertEqual(server.stdout.readline(), b"ready\n")
+            self.prune()
+            self.assertTrue(self.deps.exists())
+        self.prune()
+        self.assertFalse(self.deps.exists())
 
     def check_live_script(self, alias):
         (self.project / "alias.py").write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
@@ -598,18 +640,34 @@ class Prune(unittest.TestCase):
         self.assertFalse(deps.exists())
 
     def test_assume_unchanged_edit(self):
+        self.check_hidden_edit("--assume-unchanged", "h ")
+
+    def test_skip_worktree_edit(self):
+        self.check_hidden_edit("--skip-worktree", "S ")
+
+    def check_hidden_edit(self, flag, tag):
         commit_project(self.project, ignore_deps=True)
         clone = self.root / "linked"
         git(self.project, "worktree", "add", "-q", "--detach", clone)
         deps = clone / "node_modules"
         (deps / ".bin").mkdir(parents=True)
-        git(clone, "update-index", "--assume-unchanged", "package.json")
+        git(clone, "update-index", flag, "package.json")
         (clone / "package.json").write_text("edited")
         age_worktree(clone)
         self.assertFalse(git(clone, "status", "--porcelain"))
         self.prune(linked=True)
         self.assertTrue(deps.exists())
-        self.assertTrue(git(clone, "ls-files", "-v", "package.json").startswith("h "))
+        self.assertTrue(git(clone, "ls-files", "-v", "package.json").startswith(tag))
+
+    def test_skip_worktree_in_scratch(self):
+        commit_project(self.project, ignore_deps=True)
+        git(self.project, "update-index", "--skip-worktree", "package.json")
+        (self.project / "package.json").write_text("local override")
+        self.assertFalse(git(self.project, "status", "--porcelain"))
+        self.assertTrue(git(self.project, "ls-files", "-v", "package.json").startswith("S "))
+        self.age()
+        self.prune()
+        self.assertTrue(self.deps.exists())
 
     def test_linked_checkout(self):
         source = self.root / "source"
@@ -701,6 +759,32 @@ class Prune(unittest.TestCase):
     def test_save_during_first_removal(self):
         self.check_first_removal(lambda: (self.project / "package.json").write_text("edited"))
 
+    def test_workspace_replaced_after_validation(self):
+        self.check_replacement(self.task)
+
+    def test_output_replaced_after_validation(self):
+        self.check_replacement(self.deps)
+
+    def check_replacement(self, target):
+        self.age()
+        watch = cleanup.changes
+        saved = self.root / "saved"
+        fresh = self.deps / "fresh"
+
+        @contextmanager
+        def replace(task):
+            with watch(task) as modified:
+                yield modified
+            target.rename(saved)
+            self.deps.mkdir(parents=True)
+            fresh.write_text("new")
+
+        with patch.object(cleanup, "changes", replace), patch("builtins.print") as report:
+            self.prune()
+        self.assertTrue(saved.exists())
+        self.assertEqual(fresh.read_text(), "new")
+        report.assert_not_called()
+
     def test_mkdir_during_first_removal(self):
         self.check_first_removal(lambda: (self.project / "run").mkdir())
 
@@ -744,14 +828,14 @@ class Prune(unittest.TestCase):
         build.mkdir()
         (build / "build-manifest.json").touch()
         self.age()
-        remove = cleanup.shutil.rmtree
+        remove = cleanup.remove_generated
 
-        def save(path):
+        def save(path, expected):
             if path == self.deps:
                 change()
-            remove(path)
+            return remove(path, expected)
 
-        with patch.object(cleanup.shutil, "rmtree", side_effect=save):
+        with patch.object(cleanup, "remove_generated", side_effect=save):
             self.prune()
         self.assertFalse(self.deps.exists())
         self.assertTrue(build.exists())

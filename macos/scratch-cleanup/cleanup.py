@@ -125,6 +125,8 @@ def script_paths(cwds):
         # The executable path and NUL padding precede argv.
         args = buffer[ct.sizeof(ct.c_int):size.value].partition(b"\0")[2].lstrip(b"\0")
         for arg in args.split(b"\0", argc)[:argc]:
+            if arg.startswith((b"--require=", b"--import=")):
+                arg = arg.partition(b"=")[2]
             if arg and not arg.startswith(b"-"):
                 yield os.path.join(cwd, arg)
 
@@ -226,9 +228,9 @@ def clean_checkout(repo, path, cutoff, admins):
 
     # Git's icase pathspec can miss Unicode case changes on APFS.
     prefix = folded(path.relative_to(repo))
-    # Lowercase tags mark assume-unchanged files that status can skip.
+    # Status can miss assume-unchanged (lowercase) and skip-worktree (S) edits.
     tracked = git(repo, "ls-files", "-v", "-z")
-    return not any(entry[:1].islower() or folded(entry[2:]).startswith(prefix)
+    return not any(entry[:1].islower() or entry.startswith(b"S ") or folded(entry[2:]).startswith(prefix)
                    for entry in tracked.split(b"\0"))
 
 
@@ -237,16 +239,44 @@ def directory_entries(parent, exclude=None):
         return {e.name: e.inode() for e in entries if e.inode() != exclude}
 
 
+def remove_generated(path, expected):
+    # Anchor recursive removal to the directory we validated, even across renames.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = os.open(path.parent, flags)
+        stack.callback(os.close, parent)
+        target = os.open(path.name, flags, dir_fd=parent)
+        stack.callback(os.close, target)
+        if not os.path.samestat(expected, os.fstat(target)):
+            return False
+        with os.scandir(target) as entries:
+            children = list(entries)
+        for child in children:
+            if child.is_dir(follow_symlinks=False):
+                shutil.rmtree(child.name, dir_fd=target)
+            else:
+                os.unlink(child.name, dir_fd=target)
+        if not os.path.samestat(expected, os.lstat(path.name, dir_fd=parent)):
+            return False
+        os.rmdir(path.name, dir_fd=parent)
+        return True
+
+
 def prune(root, linked, apply, worktree_parents=()):
-    resolved = root.resolve()
-    if resolved != Path(os.path.abspath(root)) or not root.is_dir():
+    try:
+        resolved = root.resolve()
+        if resolved != Path(os.path.abspath(root)) or not root.is_dir():
+            return
+        device = resolved.stat().st_dev
+        reserved = [folded(p.resolve()) for p in worktree_parents]
+        tasks = sorted(resolved.iterdir())
+    except OSError as error:
+        print("Skipped", root, error, file=sys.stderr)
         return
     now = time.time()
     scratch_cutoff = now - 3 * 86400
     worktree_cutoff = now - 7 * 86400
-    device = resolved.stat().st_dev
-    reserved = [folded(p.resolve()) for p in worktree_parents]
-    for task in sorted(resolved.iterdir()):
+    for task in tasks:
         try:
             if not linked and not re.fullmatch(r"[\w-]+\.[A-Za-z0-9]{6,10}", task.name):
                 continue
@@ -304,7 +334,8 @@ def prune(root, linked, apply, worktree_parents=()):
                         if path.resolve() != path or not os.path.samestat(targets[path], current) or current.st_mtime >= cutoff:
                             break
                     if apply:
-                        shutil.rmtree(path)
+                        if not remove_generated(path, current):
+                            break
                         # Accept only the parent's exact timestamp after our removal.
                         parent = path.parent.stat()
                         if directory_entries(path.parent) == siblings:
