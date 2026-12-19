@@ -31,11 +31,18 @@ def old_tree(path, cutoff, device, target_inodes, generated=False):
         return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated) for e in entries)
 
 
+def folded(path):
+    return unicodedata.normalize("NFD", os.fsdecode(path)).casefold().rstrip("/") + "/"
+
+
 def busy(task):
     output = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-u", str(os.getuid()), "-F0n"])
-    prefix = b"n" + bytes(task).lower()
-    return any(name == prefix or name.startswith(prefix + b"/")
-               for name in output.lower().split(b"\0"))
+    # Even NUL-delimited names can contain escaped bytes and doubled backslashes.
+    output = re.sub(rb"\\\\|\\x([0-9a-fA-F]{2})",
+                    lambda m: bytes.fromhex(m[1].decode()) if m[1] else b"\\", output)
+    prefix = folded(task)
+    return any(folded(name[1:]).startswith(prefix)
+               for name in output.split(b"\0") if name.startswith(b"n/"))
 
 
 def nested_checkout(project, path):
@@ -74,39 +81,52 @@ def eligible(project, linked):
     return paths
 
 
-def clean(project, path, linked):
+def clean(project, path, linked, cutoff):
     metadata = project / ".git"
     if nested_checkout(project, path) or (linked and not metadata.is_file()):
         return False
+    enclosing = [p for p in project.parents if (p / ".git").exists()]
     if not metadata.exists():
-        return not any((p / ".git").exists() for p in project.parents)
-    git = ["/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", project]
-    if metadata.is_file():
-        admin = Path(os.fsdecode(subprocess.check_output(git + ["rev-parse", "--absolute-git-dir"])).strip())
+        return not enclosing
+    return all(clean_checkout(repo, path, cutoff) for repo in [project, *enclosing])
+
+
+def clean_checkout(repo, path, cutoff):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args):
+        return subprocess.check_output(["/usr/bin/git", "--no-optional-locks", "-c",
+                                        "core.fsmonitor=false", "-C", repo, *args], env=env)
+
+    if (repo / ".git").is_file():
+        admin = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir")).removesuffix("\n"))
         if (admin / "locked").exists() or not (admin / "commondir").exists():
             return False
-    if subprocess.check_output(git + ["status", "--porcelain", "--untracked-files=normal"]):
+        for record in (admin / "HEAD", admin / "logs/HEAD", admin / "COMMIT_EDITMSG"):
+            if record.exists() and record.stat().st_mtime >= cutoff:
+                return False
+    if git("status", "--porcelain", "--untracked-files=normal"):
         return False
 
     # Git's icase pathspec can miss Unicode case changes on APFS.
-    def folded(path):
-        return unicodedata.normalize("NFD", os.fsdecode(path)).casefold() + "/"
-
-    prefix = folded(path.relative_to(project))
-    tracked = subprocess.check_output(git + ["ls-files", "-z"])
+    prefix = folded(path.relative_to(repo))
+    tracked = git("ls-files", "-z")
     return not any(folded(name).startswith(prefix) for name in tracked.split(b"\0"))
 
 
-def prune(root, linked, apply):
+def prune(root, linked, apply, worktree_parents=()):
     if root.resolve() != root or not root.is_dir():
         return
     cutoff = time.time() - (7 if linked else 3) * 86400
     device = root.stat().st_dev
+    reserved = [folded(p.resolve()) for p in worktree_parents]
     for task in sorted(root.iterdir()):
         try:
             if not linked and not re.fullmatch(r"[\w-]+\.[A-Za-z0-9]{6,10}", task.name):
                 continue
             if task.is_symlink() or not task.is_dir() or (task / ".keep").exists():
+                continue
+            if any(folded(task).startswith(p) or p.startswith(folded(task)) for p in reserved):
                 continue
             if task.stat().st_mtime >= cutoff:
                 continue
@@ -121,9 +141,9 @@ def prune(root, linked, apply):
             for path, (project, original) in targets.items():
                 if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                     break
-                if not old_tree(path, cutoff, device, target_inodes):
-                    break
-                if not clean(project, path, linked) or busy(task):
+                if not clean(project, path, linked, cutoff):
+                    continue
+                if not old_tree(path, cutoff, device, target_inodes) or busy(task):
                     break
                 if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
                     break
@@ -166,7 +186,7 @@ def main():
         return
     if not shutil.rmtree.avoids_symlink_attacks:
         parser.error("Requires symlink-safe directory removal")
-    prune(args.scratch, False, args.apply)
+    prune(args.scratch, False, args.apply, args.worktree_parents)
     for parent in args.worktree_parents:
         prune(parent, True, args.apply)
 

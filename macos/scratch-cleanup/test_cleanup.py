@@ -24,6 +24,13 @@ def commit_project(project, *, ignore_deps=False):
     git(project, "commit", "-qm", "fixture")
 
 
+def age_worktree(clone):
+    admin = subprocess.check_output(["git", "-C", clone, "rev-parse", "--absolute-git-dir"], text=True)
+    for root in (clone, Path(admin.strip())):
+        for path in [root, *root.rglob("*")]:
+            os.utime(path, (1, 1))
+
+
 class Prune(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -78,6 +85,16 @@ class Prune(unittest.TestCase):
         self.prune()
         self.assertTrue((project / "web/node_modules").exists())
 
+    def test_active_unicode_task_in_c_locale(self):
+        self.age()
+        task = self.task.rename(self.root / "école.abc123")
+        deps = task / "web/node_modules"
+        with patch.dict(os.environ, LC_ALL="C"), (deps / ".modules.yaml").open():
+            self.prune()
+        self.assertTrue(deps.exists())
+        self.prune()
+        self.assertFalse(deps.exists())
+
     def test_symlink_or_nested_checkout(self):
         saved = self.deps.rename(self.root / "outside")
         self.deps.symlink_to(saved)
@@ -110,6 +127,58 @@ class Prune(unittest.TestCase):
         self.age()
         cleanup.prune(self.task, linked=True, apply=True)
         self.assertTrue(self.deps.exists())
+
+    def test_overlapping_roots(self):
+        commit_project(self.project, ignore_deps=True)
+        primary = self.project.rename(self.task / "site.staging")
+        self.age()
+        for scratch in (self.task, self.root):
+            args = ["cleanup.py", "--apply", str(scratch), str(self.task)]
+            with self.subTest(scratch=scratch), patch("sys.argv", args):
+                cleanup.main()
+                self.assertTrue((primary / "node_modules").exists())
+
+    def test_inherited_git_context(self):
+        other = self.root / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        commit_project(self.project)
+        edit = self.deps / ".modules.yaml"
+        edit.write_text("local change")
+        self.age()
+        with patch.dict(os.environ, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)):
+            self.prune()
+        self.assertEqual(edit.read_text(), "local change")
+
+    def test_outer_repository_tracks_output(self):
+        tracked = self.project / ".next/build-manifest.json"
+        tracked.parent.mkdir()
+        tracked.touch()
+        (self.project / ".gitignore").write_text(".next/\nnode_modules/\n")
+        (self.deps / ".modules.yaml").unlink()
+        commit_project(self.task)
+        (self.deps / ".modules.yaml").touch()
+        git(self.project, "init", "-q")
+        git(self.project, "add", ".")
+        git(self.project, "commit", "-qm", "inner")
+        self.age()
+        self.prune()
+        self.assertTrue(tracked.exists())
+        self.assertFalse(self.deps.exists())
+
+    def test_dirty_sibling(self):
+        other = self.task / "other"
+        (other / "node_modules").mkdir(parents=True)
+        for name in ("package.json", "pnpm-lock.yaml", "node_modules/.modules.yaml"):
+            (other / name).touch()
+        dirty, clean = self.task.iterdir()
+        for project in (dirty, clean):
+            commit_project(project, ignore_deps=True)
+        (dirty / "package.json").write_text("local change")
+        self.age()
+        self.prune()
+        self.assertTrue((dirty / "node_modules").exists())
+        self.assertFalse((clean / "node_modules").exists())
 
     def test_tracked_file_with_different_case(self):
         mixed = self.deps.rename(self.project / "Node_Modules")
@@ -202,6 +271,23 @@ class Prune(unittest.TestCase):
         idle.assert_called_once_with(self.task)
         self.assertTrue(output.exists())
 
+    def test_refresh_during_git_check(self):
+        output = self.project / ".next/cache/pkg/index.js"
+        output.parent.mkdir(parents=True)
+        output.touch()
+        (self.project / ".next/build-manifest.json").touch()
+        self.age()
+        clean = cleanup.clean
+
+        def refresh(project, path, *args):
+            if path.name == ".next":
+                output.write_text("new")
+            return clean(project, path, *args)
+
+        with patch.object(cleanup, "clean", side_effect=refresh):
+            self.prune()
+        self.assertEqual(output.read_text(), "new")
+
     def test_yarn(self):
         (self.project / "pnpm-lock.yaml").rename(self.project / "yarn.lock")
         (self.deps / ".modules.yaml").unlink()
@@ -225,8 +311,7 @@ class Prune(unittest.TestCase):
         deps = clone / "node_modules"
         (deps / ".bin").mkdir(parents=True)
         git(source, "worktree", "lock", clone)
-        for path in [clone, *clone.rglob("*")]:
-            os.utime(path, (1, 1))
+        age_worktree(clone)
         self.prune(linked=True)
         self.assertTrue(deps.exists())
         git(source, "worktree", "unlock", clone)
@@ -248,6 +333,25 @@ class Prune(unittest.TestCase):
         self.prune(linked=True)
         self.assertFalse(deps.exists())
         self.assertTrue((clone / ".git").exists())
+
+    def test_recent_worktree_commit(self):
+        commit_project(self.project, ignore_deps=True)
+        clone = self.root / "linked"
+        git(self.project, "worktree", "add", "-qb", "topic", clone)
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        (clone / "package.json").write_text("staged")
+        git(clone, "add", "package.json")
+        age_worktree(clone)
+        git(clone, "commit", "-qm", "recent")
+        head = ["git", "-C", clone, "rev-parse", "HEAD"]
+        commit = subprocess.check_output(head)
+        self.prune(linked=True)
+        self.assertTrue(deps.exists())
+        age_worktree(clone)
+        self.prune(linked=True)
+        self.assertFalse(deps.exists())
+        self.assertEqual(subprocess.check_output(head), commit)
 
     def test_agent_runs_on_directory_changes_without_a_timer(self):
         job = cleanup.job(self.root / "cleanup.py", self.root, [])

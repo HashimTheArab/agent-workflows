@@ -51,7 +51,8 @@ plist=$(python3 macos/scratch-cleanup/cleanup.py --install "${roots[@]}") &&
 
 The LaunchAgent runs at login and when entries change in a watched directory.
 It checks temporary folders named like `test.Abc123` after three idle days
-and linked worktrees after seven. It only removes installed `node_modules`
+and linked worktrees after seven. The scratch pass skips tasks that overlap
+a selected worktree parent. It only removes installed `node_modules`
 and Next.js build output in lockfile-backed projects. Keep source and evidence
 outside these generated directories. Put `.keep` in a task root to opt out.
 
