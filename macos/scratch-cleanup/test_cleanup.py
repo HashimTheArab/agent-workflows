@@ -2,6 +2,7 @@ import os
 import plistlib
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -24,11 +25,11 @@ def commit_project(project, *, ignore_deps=False):
     git(project, "commit", "-qm", "fixture")
 
 
-def age_worktree(clone):
+def age_worktree(clone, stamp=1):
     admin = subprocess.check_output(["git", "-C", clone, "rev-parse", "--absolute-git-dir"], text=True)
     for root in (clone, Path(admin.strip())):
         for path in [root, *root.rglob("*")]:
-            os.utime(path, (1, 1))
+            os.utime(path, (stamp, stamp))
 
 
 class Prune(unittest.TestCase):
@@ -166,6 +167,22 @@ class Prune(unittest.TestCase):
         self.assertTrue(tracked.exists())
         self.assertFalse(self.deps.exists())
 
+    def test_scratch_subproject(self):
+        tracked = self.project / ".next/build-manifest.json"
+        tracked.parent.mkdir()
+        tracked.touch()
+        commit_project(self.task, ignore_deps=True)
+        pending = self.task / "pending.js"
+        pending.touch()
+        self.age()
+        self.prune()
+        self.assertTrue(self.deps.exists())
+        pending.unlink()
+        self.age()
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        self.assertTrue(tracked.exists())
+
     def test_dirty_sibling(self):
         other = self.task / "other"
         (other / "node_modules").mkdir(parents=True)
@@ -300,6 +317,55 @@ class Prune(unittest.TestCase):
         self.assertFalse(self.deps.exists())
         self.assertFalse(build.exists())
 
+    def test_yarn_without_executables(self):
+        (self.project / "pnpm-lock.yaml").rename(self.project / "yarn.lock")
+        (self.deps / ".modules.yaml").rename(self.deps / ".yarn-integrity")
+        self.age()
+        with patch("builtins.print") as report:
+            self.prune(apply=False)
+        report.assert_called_once_with("Would remove", self.deps, flush=True)
+        self.assertTrue(self.deps.exists())
+        self.prune()
+        self.assertFalse(self.deps.exists())
+
+    def test_temporary_linked_checkout(self):
+        commit_project(self.project, ignore_deps=True)
+        clone = self.root / "test.Abc123"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        age_worktree(clone, time.time() - 4 * 86400)
+        self.prune()
+        self.assertTrue(deps.exists())
+        age_worktree(clone)
+        self.prune()
+        self.assertFalse(deps.exists())
+
+    def test_linked_sibling_in_scratch(self):
+        (self.project / ".gitignore").write_text("node_modules/\n.next/\n")
+        git(self.project, "init", "-q")
+        git(self.project, "add", ".")
+        git(self.project, "commit", "-qm", "fixture")
+        clone = self.task / "linked"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        build = clone / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        four_days_ago = time.time() - 4 * 86400
+        for project in (self.project, clone):
+            os.utime(project / "package.json", (four_days_ago, four_days_ago))
+        self.prune()
+        self.assertTrue(deps.exists())
+        self.assertTrue(build.exists())
+        self.assertFalse(self.deps.exists())
+        self.age()
+        self.prune()
+        self.assertFalse(deps.exists())
+        self.assertFalse(build.exists())
+
     def test_linked_checkout(self):
         source = self.root / "source"
         source.mkdir()
@@ -360,6 +426,9 @@ class Prune(unittest.TestCase):
 
     def test_stage_during_scan(self):
         self.change_during_scan(lambda clone: git(clone, "add", "-f", "node_modules/.modules.yaml"))
+
+    def test_edit_during_scan(self):
+        self.change_during_scan(lambda clone: (clone / "package.json").write_text("local change"))
 
     def test_recent_worktree_commit(self):
         commit_project(self.project, ignore_deps=True)

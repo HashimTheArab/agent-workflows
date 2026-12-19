@@ -73,7 +73,7 @@ def eligible(project, linked):
         if nested_checkout(project, path):
             continue
         if path.name == "node_modules":
-            markers = (".modules.yaml", ".package-lock.json", ".bin")
+            markers = (".modules.yaml", ".package-lock.json", ".yarn-integrity", ".bin")
         else:
             markers = ("build-manifest.json", "dev/build-manifest.json")
         if any((path / marker).exists() for marker in markers):
@@ -85,40 +85,44 @@ def clean(project, path, linked, cutoff, admins):
     metadata = project / ".git"
     if nested_checkout(project, path) or (linked and not metadata.is_file()):
         return False
-    enclosing = [p for p in project.parents if (p / ".git").exists()]
-    if not metadata.exists():
-        return not enclosing
-    return all(clean_checkout(repo, path, cutoff, admins) for repo in [project, *enclosing])
+    repos = [p for p in (project, *project.parents) if (p / ".git").exists()]
+    return all(clean_checkout(repo, path, cutoff, admins) for repo in repos)
+
+
+def git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.check_output(["/usr/bin/git", "--no-optional-locks", "-c",
+                                    "core.fsmonitor=false", "-C", repo, *args], env=env)
+
+
+def dirty(repo):
+    return bool(git(repo, "status", "--porcelain", "--untracked-files=normal"))
 
 
 def clean_checkout(repo, path, cutoff, admins):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-
-    def git(*args):
-        return subprocess.check_output(["/usr/bin/git", "--no-optional-locks", "-c",
-                                        "core.fsmonitor=false", "-C", repo, *args], env=env)
-
-    admin = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir")).removesuffix("\n"))
-    admins[admin] = admin.stat().st_mtime_ns
+    admin = Path(os.fsdecode(git(repo, "rev-parse", "--absolute-git-dir")).removesuffix("\n"))
+    admins[repo] = (admin, admin.stat().st_mtime_ns)
     if (repo / ".git").is_file():
         if (admin / "locked").exists() or not (admin / "commondir").exists():
             return False
         for record in (admin / "HEAD", admin / "logs/HEAD", admin / "COMMIT_EDITMSG"):
             if record.exists() and record.stat().st_mtime >= cutoff:
                 return False
-    if git("status", "--porcelain", "--untracked-files=normal"):
+    if dirty(repo):
         return False
 
     # Git's icase pathspec can miss Unicode case changes on APFS.
     prefix = folded(path.relative_to(repo))
-    tracked = git("ls-files", "-z")
+    tracked = git(repo, "ls-files", "-z")
     return not any(folded(name).startswith(prefix) for name in tracked.split(b"\0"))
 
 
 def prune(root, linked, apply, worktree_parents=()):
     if root.resolve() != root or not root.is_dir():
         return
-    cutoff = time.time() - (7 if linked else 3) * 86400
+    now = time.time()
+    scratch_cutoff = now - 3 * 86400
+    worktree_cutoff = now - 7 * 86400
     device = root.stat().st_dev
     reserved = [folded(p.resolve()) for p in worktree_parents]
     for task in sorted(root.iterdir()):
@@ -129,7 +133,9 @@ def prune(root, linked, apply, worktree_parents=()):
                 continue
             if any(folded(task).startswith(p) or p.startswith(folded(task)) for p in reserved):
                 continue
-            if task.stat().st_mtime >= cutoff:
+            in_worktree = linked or any((p / ".git").is_file() for p in (task, *task.parents))
+            task_cutoff = worktree_cutoff if in_worktree else scratch_cutoff
+            if task.stat().st_mtime >= task_cutoff:
                 continue
             projects = [task]
             if not linked:
@@ -137,9 +143,16 @@ def prune(root, linked, apply, worktree_parents=()):
             groups = {p: eligible(p, linked) for p in projects}
             targets = {p: (project, p.stat()) for project, paths in groups.items() for p in paths}
             target_inodes = {info.st_ino for _, info in targets.values()}
-            if not targets or not old_tree(task, cutoff, device, target_inodes):
+            if not targets or not old_tree(task, task_cutoff, device, target_inodes):
                 continue
+            # Removing the first output updates its parent directory's mtime.
+            linked_children = {p for p, paths in groups.items()
+                               if paths and not in_worktree and (p / ".git").is_file()}
+            recent = {p for p in linked_children if not old_tree(p, worktree_cutoff, device, target_inodes)}
             for path, (project, original) in targets.items():
+                if project in recent:
+                    continue
+                cutoff = worktree_cutoff if project in linked_children else task_cutoff
                 if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                     break
                 admins = {}
@@ -147,9 +160,12 @@ def prune(root, linked, apply, worktree_parents=()):
                     continue
                 if not old_tree(path, cutoff, device, target_inodes) or busy(task):
                     break
+                # Saving a source file need not change the index or any Git metadata.
+                if any(dirty(repo) for repo in admins):
+                    continue
                 # Git replaces the index and creates worktree locks in the admin directory.
                 if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
-                       or (admin / "locked").exists() for admin, stamp in admins.items()):
+                       or (admin / "locked").exists() for admin, stamp in admins.values()):
                     continue
                 if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
                     break
