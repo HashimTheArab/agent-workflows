@@ -56,8 +56,9 @@ a selected worktree parent. It only removes installed `node_modules`
 and Next.js build output in lockfile-backed projects. Keep source and evidence
 outside these generated directories. Put `.keep` in a task root to opt out.
 
-Worktrees and scratch roots survive cleanup. The check for open files is a
-snapshot, so pin long jobs that can resume between commands. Run with
+Worktrees and scratch roots survive cleanup. File ages, Git status and open
+files are snapshots. A write after a file was checked can be missed. Pin an
+idle workspace before resuming work or leaving a job between commands. Run with
 `--apply` for a manual sweep. To disable or update, run
 `launchctl bootout "gui/$(id -u)/local.agent-scratch-cleanup"` and remove
 `~/Library/LaunchAgents/local.agent-scratch-cleanup.plist`.

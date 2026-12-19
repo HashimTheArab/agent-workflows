@@ -87,7 +87,9 @@ def clean(project, path, linked, cutoff, admins):
     metadata = project / ".git"
     if nested_checkout(project, path) or (linked and not metadata.is_file()):
         return False
-    repos = [p for p in (project, *project.parents) if (p / ".git").exists()]
+    repos = [p for p in (project, *project.parents) if os.path.lexists(p / ".git")]
+    if any((p / ".git").is_symlink() for p in repos):
+        return False
     return all(clean_checkout(repo, path, cutoff, admins) for repo in repos)
 
 
@@ -171,7 +173,10 @@ def prune(root, linked, apply, worktree_parents=()):
                         break
                     if not old_tree(task, task_cutoff, device, target_inodes, False, targets, dir_cutoff):
                         break
-                    if not old_tree(path, cutoff, device, target_inodes) or busy(task):
+                    if not old_tree(path, cutoff, device, target_inodes):
+                        break
+                    # A tracked source can change during the last output walk.
+                    if any(dirty(repo) for repo in admins) or busy(task):
                         break
                     # Git replaces the index and creates worktree locks in the admin directory.
                     if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()

@@ -12,8 +12,9 @@ import cleanup
 
 
 def git(project, *args):
-    subprocess.run(["git", "-C", project, "-c", "user.name=Test",
-                    "-c", "user.email=test@example.org", *args], check=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.check_output(["git", "-C", project, "-c", "user.name=Test",
+                                    "-c", "user.email=test@example.org", *args], env=env, text=True)
 
 
 def commit_project(project, *, ignore_deps=False):
@@ -27,7 +28,7 @@ def commit_project(project, *, ignore_deps=False):
 
 
 def age_worktree(clone, stamp=1):
-    admin = subprocess.check_output(["git", "-C", clone, "rev-parse", "--absolute-git-dir"], text=True)
+    admin = git(clone, "rev-parse", "--absolute-git-dir")
     for root in (clone, Path(admin.strip())):
         for path in [root, *root.rglob("*")]:
             os.utime(path, (stamp, stamp))
@@ -157,6 +158,45 @@ class Prune(unittest.TestCase):
             with self.subTest(scratch=scratch), patch("sys.argv", args):
                 cleanup.main()
                 self.assertTrue((primary / "node_modules").exists())
+
+    def test_unavailable_git_metadata(self):
+        (self.project / ".git").symlink_to(self.root / "missing")
+        self.age()
+        self.prune()
+        self.assertTrue(self.deps.exists())
+
+    def test_git_fixture_ignores_inherited_repository(self):
+        other = self.root / "unrelated"
+        other.mkdir()
+        git(other, "init", "-q")
+        (other / "untracked").touch()
+        with patch.dict(os.environ, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)):
+            git(self.project, "init", "-q")
+            git(self.project, "add", "-f", ".")
+        self.assertTrue((self.project / ".git").is_dir())
+        self.assertFalse(git(other, "ls-files"))
+
+    def test_edit_while_rechecking_output(self):
+        commit_project(self.project, ignore_deps=True)
+        self.age()
+        source = self.project / "package.json"
+        scan = cleanup.old_tree
+        checked_sources = False
+
+        def save(path, *args):
+            nonlocal checked_sources
+            if checked_sources and path == self.deps / ".modules.yaml":
+                source.write_text("modified")
+            result = scan(path, *args)
+            if path == self.task and status.call_count >= 2:
+                checked_sources = True
+            return result
+
+        with patch.object(cleanup, "dirty", wraps=cleanup.dirty) as status, \
+                patch.object(cleanup, "old_tree", side_effect=save):
+            self.prune()
+        self.assertEqual(source.read_text(), "modified")
+        self.assertTrue(self.deps.exists())
 
     def test_inherited_git_context(self):
         other = self.root / "other"
@@ -675,14 +715,13 @@ class Prune(unittest.TestCase):
         git(clone, "add", "package.json")
         age_worktree(clone)
         git(clone, "commit", "-qm", "recent")
-        head = ["git", "-C", clone, "rev-parse", "HEAD"]
-        commit = subprocess.check_output(head)
+        commit = git(clone, "rev-parse", "HEAD")
         self.prune(linked=True)
         self.assertTrue(deps.exists())
         age_worktree(clone)
         self.prune(linked=True)
         self.assertFalse(deps.exists())
-        self.assertEqual(subprocess.check_output(head), commit)
+        self.assertEqual(git(clone, "rev-parse", "HEAD"), commit)
 
     def test_agent_runs_on_directory_changes_without_a_timer(self):
         job = cleanup.job(self.root / "cleanup.py", self.root, [])
