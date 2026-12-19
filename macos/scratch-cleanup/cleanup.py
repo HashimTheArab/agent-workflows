@@ -141,40 +141,43 @@ def prune(root, linked, apply, worktree_parents=()):
             if not linked:
                 projects.extend(p for p in task.iterdir() if p.is_dir() and not p.name.startswith("."))
             groups = {p: eligible(p, linked) for p in projects}
-            targets = {p: (project, p.stat()) for project, paths in groups.items() for p in paths}
-            target_inodes = {info.st_ino for _, info in targets.values()}
+            targets = {p: p.stat() for paths in groups.values() for p in paths}
+            target_inodes = {info.st_ino for info in targets.values()}
             if not targets or not old_tree(task, task_cutoff, device, target_inodes):
                 continue
-            # Removing the first output updates its parent directory's mtime.
-            linked_children = {p for p, paths in groups.items()
-                               if paths and not in_worktree and (p / ".git").is_file()}
-            recent = {p for p in linked_children if not old_tree(p, worktree_cutoff, device, target_inodes)}
-            for path, (project, original) in targets.items():
-                if project in recent:
+            for project, paths in groups.items():
+                if not paths:
                     continue
-                cutoff = worktree_cutoff if project in linked_children else task_cutoff
-                if busy(task) or (task / ".keep").exists() or path.resolve() != path:
-                    break
-                admins = {}
-                if not clean(project, path, linked, cutoff, admins):
-                    continue
-                if not old_tree(path, cutoff, device, target_inodes) or busy(task):
-                    break
-                # Saving a source file need not change the index or any Git metadata.
-                if any(dirty(repo) for repo in admins):
-                    continue
-                # Git replaces the index and creates worktree locks in the admin directory.
-                if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
-                       or (admin / "locked").exists() for admin, stamp in admins.values()):
-                    continue
-                if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
-                    break
-                current = path.lstat()
-                if path.resolve() != path or not os.path.samestat(original, current) or current.st_mtime >= cutoff:
-                    break
-                if apply:
-                    shutil.rmtree(path)
-                print("Removed" if apply else "Would remove", path, flush=True)
+                cutoff = task_cutoff
+                if not in_worktree and (project / ".git").is_file():
+                    cutoff = worktree_cutoff
+                    if not old_tree(project, cutoff, device, target_inodes):
+                        continue
+                for path in paths:
+                    if busy(task) or (task / ".keep").exists() or path.resolve() != path:
+                        break
+                    admins = {}
+                    if not clean(project, path, linked, cutoff, admins):
+                        continue
+                    if not old_tree(path, cutoff, device, target_inodes):
+                        break
+                    # Saving a source file need not change the index or any Git metadata.
+                    if any(dirty(repo) for repo in admins):
+                        continue
+                    if busy(task):
+                        break
+                    # Git replaces the index and creates worktree locks in the admin directory.
+                    if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
+                           or (admin / "locked").exists() for admin, stamp in admins.values()):
+                        continue
+                    if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
+                        break
+                    current = path.lstat()
+                    if path.resolve() != path or not os.path.samestat(targets[path], current) or current.st_mtime >= cutoff:
+                        break
+                    if apply:
+                        shutil.rmtree(path)
+                    print("Removed" if apply else "Would remove", path, flush=True)
         except (OSError, subprocess.CalledProcessError) as error:
             print("Skipped", task, error, file=sys.stderr)
 

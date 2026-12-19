@@ -430,6 +430,25 @@ class Prune(unittest.TestCase):
     def test_edit_during_scan(self):
         self.change_during_scan(lambda clone: (clone / "package.json").write_text("local change"))
 
+    def test_dependency_opened_during_git_status(self):
+        commit_project(self.project, ignore_deps=True)
+        self.age()
+        marker = self.deps / ".modules.yaml"
+        dirty = cleanup.dirty
+
+        def open_after_status(repo):
+            result = dirty(repo)
+            if status.call_count == 2:
+                handle = marker.open("w")
+                self.addCleanup(handle.close)
+                handle.write("new")
+                handle.flush()
+            return result
+
+        with patch.object(cleanup, "dirty", side_effect=open_after_status) as status:
+            self.prune()
+        self.assertEqual(marker.read_text(), "new")
+
     def test_recent_worktree_commit(self):
         commit_project(self.project, ignore_deps=True)
         clone = self.root / "linked"
