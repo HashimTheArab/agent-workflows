@@ -35,3 +35,42 @@ Leave watch sessions and servers outside the lock. To disable, remove the four
 startup lines sourcing `~/.local/share/agent-build/activate` and start a new shell.
 
 Run `python3 macos/build-queue/test_queue.py` on macOS to check locking with stand-in tools.
+
+## Scratch cleanup
+
+Use on a trusted, single-user development account with Python 3.11+.
+Start with a dry run. Supply the scratch root followed by any directories
+whose immediate children are linked Git worktrees. For installation, use
+absolute paths without symlinks. Keep scratch under your home directory.
+Worktree parents can be on external volumes.
+
+```bash
+roots=("$HOME/dev/scratch" "$HOME/dev/work/project/worktrees")
+python3 macos/scratch-cleanup/cleanup.py "${roots[@]}"
+plist=$(python3 macos/scratch-cleanup/cleanup.py --install "${roots[@]}") &&
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+```
+
+The LaunchAgent runs at login and when entries change in a watched directory.
+It checks temporary folders named like `test.Abc123` after three idle days
+and linked worktrees after seven. The scratch pass skips tasks that overlap
+a selected worktree parent. It only removes installed `node_modules`
+and Next.js build output at a lockfile-backed project root or under `apps/*`.
+It skips checkouts with assume-unchanged entries or present skip-worktree
+files, including in initialized submodules.
+Keep source and evidence outside these generated directories. Put `.keep`
+in a task root to opt out.
+
+The cleaner watches each candidate with macOS FSEvents during validation.
+It skips removal if the event stream cannot confirm delivery. Removal
+rechecks `.keep` and each entry's identity and modification time. A change
+can stop cleanup partway through a generated directory.
+
+Worktrees and scratch roots survive cleanup. File ages, Git status, open
+files and script paths in process arguments and `NODE_OPTIONS` are
+snapshots. Relative paths use the process's current working directory.
+A write after a file was checked can be missed. Pin an
+idle workspace before resuming work or leaving a job between commands. Run with
+`--apply` for a manual sweep. To disable or update, run
+`launchctl bootout "gui/$(id -u)/local.agent-scratch-cleanup"` and remove
+`~/Library/LaunchAgents/local.agent-scratch-cleanup.plist`.
