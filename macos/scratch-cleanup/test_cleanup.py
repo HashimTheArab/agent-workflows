@@ -214,10 +214,19 @@ class Prune(unittest.TestCase):
         self.assertTrue(self.deps.exists())
 
     def test_live_script_via_symlink(self):
+        self.check_live_script(self.root / "alias")
+
+    def test_live_script_via_spaced_symlink(self):
+        self.check_live_script(self.root / "server alias")
+
+    def test_live_relative_script(self):
+        self.check_live_script(self.project.relative_to(self.root))
+
+    def check_live_script(self, alias):
         (self.project / "alias.py").write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
         self.age()
-        alias = self.root / "alias"
-        alias.symlink_to(self.project)
+        if alias.is_absolute():
+            alias.symlink_to(self.project)
         with subprocess.Popen([sys.executable, "-I", alias / "alias.py"], cwd=self.root,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
             self.assertEqual(server.stdout.readline(), b"ready\n")
@@ -356,6 +365,41 @@ class Prune(unittest.TestCase):
         self.prune()
         self.assertTrue(tracked.exists())
         self.assertFalse(self.deps.exists())
+
+    def test_app_with_shared_lockfile(self):
+        app = self.project / "apps/web"
+        deps = app / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        (app / "package.json").touch()
+        build = app / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.age()
+        with patch("builtins.print") as report:
+            self.prune(apply=False)
+        report.assert_any_call("Would remove", deps, flush=True)
+        self.assertTrue(deps.exists() and build.exists())
+        self.prune()
+        self.assertFalse(self.deps.exists() or deps.exists() or build.exists())
+        self.assertTrue((app / "package.json").exists())
+
+    def test_protected_app_dependencies(self):
+        apps = self.project / "apps"
+        for name in ("pinned", "tracked", "unmarked"):
+            deps = apps / name / "node_modules"
+            deps.mkdir(parents=True)
+            (deps.parent / "package.json").touch()
+            if name != "unmarked":
+                (deps / ".modules.yaml").touch()
+        (apps / "pinned/.keep").touch()
+        commit_project(self.project, ignore_deps=True)
+        git(self.project, "add", "-f", "apps/tracked/node_modules/.modules.yaml")
+        git(self.project, "commit", "-qm", "tracked dependency")
+        self.age()
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        for app in apps.iterdir():
+            self.assertTrue((app / "node_modules").exists())
 
     def test_bare_git_repository(self):
         bare = self.deps / "local.git"
@@ -553,6 +597,20 @@ class Prune(unittest.TestCase):
         self.prune(linked=True)
         self.assertFalse(deps.exists())
 
+    def test_assume_unchanged_edit(self):
+        commit_project(self.project, ignore_deps=True)
+        clone = self.root / "linked"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        git(clone, "update-index", "--assume-unchanged", "package.json")
+        (clone / "package.json").write_text("edited")
+        age_worktree(clone)
+        self.assertFalse(git(clone, "status", "--porcelain"))
+        self.prune(linked=True)
+        self.assertTrue(deps.exists())
+        self.assertTrue(git(clone, "ls-files", "-v", "package.json").startswith("h "))
+
     def test_linked_checkout(self):
         source = self.root / "source"
         source.mkdir()
@@ -641,6 +699,23 @@ class Prune(unittest.TestCase):
         report.assert_not_called()
 
     def test_save_during_first_removal(self):
+        self.check_first_removal(lambda: (self.project / "package.json").write_text("edited"))
+
+    def test_mkdir_during_first_removal(self):
+        self.check_first_removal(lambda: (self.project / "run").mkdir())
+
+    def test_rename_during_first_removal(self):
+        source = self.project / "src/index.js"
+        source.parent.mkdir()
+        source.touch()
+        self.check_first_removal(lambda: source.rename(source.with_name("main.js")))
+
+    def test_sibling_rename_during_first_removal(self):
+        source = self.project / "index.js"
+        source.touch()
+        self.check_first_removal(lambda: source.rename(source.with_name("main.js")))
+
+    def check_first_removal(self, change):
         build = self.project / ".next"
         build.mkdir()
         (build / "build-manifest.json").touch()
@@ -648,7 +723,8 @@ class Prune(unittest.TestCase):
         remove = cleanup.shutil.rmtree
 
         def save(path):
-            (self.project / "package.json").write_text("edited")
+            if path == self.deps:
+                change()
             remove(path)
 
         with patch.object(cleanup.shutil, "rmtree", side_effect=save):

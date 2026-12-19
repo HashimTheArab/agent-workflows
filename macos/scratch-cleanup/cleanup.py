@@ -84,13 +84,15 @@ def changes(task):
         yield modified
 
 
-def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=None, dir_cutoff=None):
+def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=None, removed_from=None):
     if path == exclude:
         return True
     info = path.lstat()
     directory = stat.S_ISDIR(info.st_mode)
-    limit = dir_cutoff if directory and dir_cutoff is not None else cutoff
-    if info.st_dev != device or info.st_uid != os.getuid() or info.st_mtime >= limit:
+    if info.st_dev != device or info.st_uid != os.getuid():
+        return False
+    removal_stamp = removed_from.get(info.st_ino) if directory and removed_from else None
+    if info.st_mtime >= cutoff and info.st_mtime_ns != removal_stamp:
         return False
     if generated:
         if path.name.casefold() == ".git":
@@ -102,7 +104,7 @@ def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=None,
         return True
     generated = generated or info.st_ino in target_inodes
     with os.scandir(path) as entries:
-        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated, exclude, dir_cutoff)
+        return all(old_tree(Path(e.path), cutoff, device, target_inodes, generated, exclude, removed_from)
                    for e in entries)
 
 
@@ -110,29 +112,50 @@ def folded(path):
     return unicodedata.normalize("NFD", os.fsdecode(path)).casefold().rstrip("/") + "/"
 
 
+def script_paths(cwds):
+    # Darwin KERN_PROCARGS2 preserves spaces that ps flattens between arguments.
+    sysctl = ct.CDLL(None).sysctl
+    buffer = ct.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+    for pid, cwd in cwds.items():
+        mib = (ct.c_int * 3)(1, 49, pid)
+        size = ct.c_size_t(len(buffer))
+        if sysctl(mib, 3, buffer, ct.byref(size), None, 0):
+            continue
+        argc = ct.c_int.from_buffer(buffer).value
+        # The executable path and NUL padding precede argv.
+        args = buffer[ct.sizeof(ct.c_int):size.value].partition(b"\0")[2].lstrip(b"\0")
+        for arg in args.split(b"\0", argc)[:argc]:
+            if arg and not arg.startswith(b"-"):
+                yield os.path.join(cwd, arg)
+
+
 def busy(task):
     uid = str(os.getuid())
-    output = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-u", uid, "-F0n"])
+    output = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-u", uid, "-F0fn"])
     # Even NUL-delimited names can contain escaped bytes and doubled backslashes.
     output = re.sub(rb"\\\\|\\x([0-9a-fA-F]{2})",
                     lambda m: bytes.fromhex(m[1].decode()) if m[1] else b"\\", output)
     prefix = folded(task)
+    cwds = {}
     # FSEvents holds the watched directory open in this process.
-    for process in output.split(b"\np"):
-        own = process.lstrip(b"p").startswith(str(os.getpid()).encode() + b"\0")
+    for process in output.split(b"\0\np"):
+        pid = int(process.lstrip(b"p").partition(b"\0")[0])
+        cwd = re.search(rb"\nfcwd\0n(/[^\0]*)", process)
+        if cwd:
+            cwds[pid] = cwd[1]
         for name in process.split(b"\0"):
             if name.startswith(b"n/"):
                 path = folded(name[1:])
-                if path.startswith(prefix) and not (own and path == prefix):
+                if path.startswith(prefix) and not (pid == os.getpid() and path == prefix):
                     return True
     # Servers launched elsewhere can close their entry script after startup.
     commands = subprocess.check_output(["/bin/ps", "-ww", "-U", uid, "-o", "args="],
                                        env=dict(os.environ, LC_ALL="en_US.UTF-8"))
     if prefix in folded(commands):
         return True
-    # Absolute script arguments can enter a workspace through a symlink.
-    return any(folded(os.path.realpath(arg)).startswith(prefix)
-               for arg in set(commands.split()) if arg.startswith(b"/"))
+    paths = {arg for arg in commands.split() if arg.startswith(b"/")}
+    paths.update(script_paths(cwds))
+    return any(folded(os.path.realpath(path)).startswith(prefix) for path in paths)
 
 
 def nested_checkout(project, path):
@@ -152,12 +175,13 @@ def eligible(project):
         return []
     if (project / ".keep").exists():
         return []
-    candidates = [project / "node_modules", project / ".next", *project.glob("apps/*/.next")]
+    candidates = [base / name for base in (project, *project.glob("apps/*"))
+                  for name in ("node_modules", ".next")]
     paths = []
     for path in candidates:
         if not path.is_dir() or path.resolve() != path:
             continue
-        if nested_checkout(project, path):
+        if nested_checkout(project, path) or os.path.lexists(path.parent / ".keep"):
             continue
         if path.name == "node_modules":
             markers = (".modules.yaml", ".package-lock.json", ".yarn-integrity", ".yarn-state.yml", ".bin")
@@ -202,8 +226,10 @@ def clean_checkout(repo, path, cutoff, admins):
 
     # Git's icase pathspec can miss Unicode case changes on APFS.
     prefix = folded(path.relative_to(repo))
-    tracked = git(repo, "ls-files", "-z")
-    return not any(folded(name).startswith(prefix) for name in tracked.split(b"\0"))
+    # Lowercase tags mark assume-unchanged files that status can skip.
+    tracked = git(repo, "ls-files", "-v", "-z")
+    return not any(entry[:1].islower() or folded(entry[2:]).startswith(prefix)
+                   for entry in tracked.split(b"\0"))
 
 
 def prune(root, linked, apply, worktree_parents=()):
@@ -236,7 +262,7 @@ def prune(root, linked, apply, worktree_parents=()):
             target_inodes = {info.st_ino for info in targets.values()}
             if not targets or not old_tree(task, task_cutoff, device, target_inodes):
                 continue
-            dir_cutoff = task_cutoff
+            removed_from = {}
             for project, paths in groups.items():
                 if not paths:
                     continue
@@ -256,25 +282,28 @@ def prune(root, linked, apply, worktree_parents=()):
                             continue
                         if not old_tree(path, cutoff, device, target_inodes):
                             break
-                        if not old_tree(task, task_cutoff, device, target_inodes, False, path, dir_cutoff):
+                        if not old_tree(task, task_cutoff, device, target_inodes, False, path, removed_from):
                             break
                         if not old_tree(path, cutoff, device, target_inodes):
                             break
+                        siblings = set(os.listdir(path.parent)) - {path.name}
                         if any(dirty(repo) for repo in admins) or busy(task) or modified():
                             break
                         # Git replaces the index and creates worktree locks in the admin directory.
                         if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
                                or (admin / "locked").exists() for admin, stamp in admins.values()):
                             continue
-                        if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
+                        if any(os.path.lexists(p / ".keep") for p in (task, project, path.parent)):
                             break
                         current = path.lstat()
                         if path.resolve() != path or not os.path.samestat(targets[path], current) or current.st_mtime >= cutoff:
                             break
                     if apply:
                         shutil.rmtree(path)
-                        # Our removal changed the parent directory's mtime.
-                        dir_cutoff = time.time()
+                        # Accept only the parent's exact timestamp after our removal.
+                        parent = path.parent.stat()
+                        if set(os.listdir(path.parent)) == siblings:
+                            removed_from[parent.st_ino] = parent.st_mtime_ns
                     print("Removed" if apply else "Would remove", path, flush=True)
         except (OSError, subprocess.CalledProcessError) as error:
             print("Skipped", task, error, file=sys.stderr)

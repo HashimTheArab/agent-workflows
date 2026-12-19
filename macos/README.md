@@ -55,14 +55,16 @@ The LaunchAgent runs at login and when entries change in a watched directory.
 It checks temporary folders named like `test.Abc123` after three idle days
 and linked worktrees after seven. The scratch pass skips tasks that overlap
 a selected worktree parent. It only removes installed `node_modules`
-and Next.js build output in lockfile-backed projects. Keep source and evidence
+and Next.js build output at a lockfile-backed project root or under `apps/*`.
+It skips checkouts with files marked assume-unchanged. Keep source and evidence
 outside these generated directories. Put `.keep` in a task root to opt out.
 
 The cleaner watches each candidate with macOS FSEvents during validation.
 It skips removal if the event stream cannot confirm delivery.
 
 Worktrees and scratch roots survive cleanup. File ages, Git status, open
-files and absolute paths in process arguments are snapshots.
+files and script paths in process arguments are snapshots. Relative paths
+use the process's current working directory.
 A write after a file was checked can be missed. Pin an
 idle workspace before resuming work or leaving a job between commands. Run with
 `--apply` for a manual sweep. To disable or update, run
