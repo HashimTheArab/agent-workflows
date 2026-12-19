@@ -1,5 +1,6 @@
 """Reclaim generated JS files from idle agent sandboxes on macOS."""
 import argparse
+import ctypes as ct
 import os
 import plistlib
 import re
@@ -7,11 +8,80 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unicodedata
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 LABEL = "local.agent-scratch-cleanup"
+
+
+@contextmanager
+def changes(task):
+    """Watch only during validation. Wait for a marker so queued writes arrive before deletion."""
+    fs = ct.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    dispatch = ct.CDLL(None)
+    ptr = ct.c_void_p
+    for f in (fs.CFStringCreateWithFileSystemRepresentation, fs.CFArrayCreate,
+              fs.FSEventStreamCreate, dispatch.dispatch_queue_create):
+        f.restype = ptr
+    fs.FSEventStreamCreate.argtypes = [ptr, ptr, ptr, ptr, ct.c_uint64, ct.c_double, ct.c_uint32]
+    fs.FSEventStreamStart.restype = ct.c_bool
+    delivered = threading.Event()
+    changed = False
+
+    @ct.CFUNCTYPE(None, ptr, ptr, ct.c_size_t, ct.POINTER(ct.c_char_p), ct.POINTER(ct.c_uint32), ptr)
+    def record(stream, info, count, paths, flags, ids):
+        nonlocal changed
+        seen = False
+        for i in range(count):
+            if paths[i] not in (marker, temp) or flags[i] & 0x7:  # MustScanSubDirs or dropped events
+                changed = True
+            if paths[i] == marker:
+                seen = True
+        if seen:
+            delivered.set()
+
+    with ExitStack() as release:
+        def own(handle, free):
+            if not handle:
+                raise OSError("Could not initialize workspace monitoring")
+            release.callback(free, ptr(handle))
+            return ptr(handle)
+
+        scratch = Path(tempfile.mkdtemp()).resolve()
+        release.callback(scratch.rmdir)
+        release.callback((scratch / "check").unlink, missing_ok=True)
+        temp = bytes(scratch)
+        marker = bytes(scratch / "check")
+        names = (ptr * 2)(*(own(fs.CFStringCreateWithFileSystemRepresentation(None, bytes(p)), fs.CFRelease)
+                            for p in (task, scratch)))
+        paths = own(fs.CFArrayCreate(None, names, 2, None), fs.CFRelease)
+        queue = own(dispatch.dispatch_queue_create(b"scratch-cleanup", None), dispatch.dispatch_release)
+        # SinceNow, NoDefer and FileEvents.
+        stream = own(fs.FSEventStreamCreate(None, record, None, paths, ct.c_uint64(-1),
+                                            0.01, 0x14), fs.FSEventStreamRelease)
+        fs.FSEventStreamSetDispatchQueue(stream, queue)
+        # Drain callbacks before Python releases the function pointer.
+        drain = ct.CFUNCTYPE(None, ptr)(lambda _: None)
+        release.callback(dispatch.dispatch_sync_f, queue, None, drain)
+        release.callback(fs.FSEventStreamInvalidate, stream)
+        if not fs.FSEventStreamStart(stream):
+            raise OSError("Could not start workspace monitoring")
+        release.callback(fs.FSEventStreamStop, stream)
+
+        def modified():
+            if changed:
+                return True
+            (scratch / "check").touch()
+            if not delivered.wait(2):
+                raise OSError("Missing filesystem event confirmation")
+            fs.FSEventStreamFlushSync(stream)
+            return changed
+
+        yield modified
 
 
 def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=None, dir_cutoff=None):
@@ -47,13 +117,22 @@ def busy(task):
     output = re.sub(rb"\\\\|\\x([0-9a-fA-F]{2})",
                     lambda m: bytes.fromhex(m[1].decode()) if m[1] else b"\\", output)
     prefix = folded(task)
-    if any(folded(name[1:]).startswith(prefix)
-           for name in output.split(b"\0") if name.startswith(b"n/")):
-        return True
+    # FSEvents holds the watched directory open in this process.
+    for process in output.split(b"\np"):
+        own = process.lstrip(b"p").startswith(str(os.getpid()).encode() + b"\0")
+        for name in process.split(b"\0"):
+            if name.startswith(b"n/"):
+                path = folded(name[1:])
+                if path.startswith(prefix) and not (own and path == prefix):
+                    return True
     # Servers launched elsewhere can close their entry script after startup.
     commands = subprocess.check_output(["/bin/ps", "-ww", "-U", uid, "-o", "args="],
                                        env=dict(os.environ, LC_ALL="en_US.UTF-8"))
-    return prefix in folded(commands)
+    if prefix in folded(commands):
+        return True
+    # Absolute script arguments can enter a workspace through a symlink.
+    return any(folded(os.path.realpath(arg)).startswith(prefix)
+               for arg in set(commands.split()) if arg.startswith(b"/"))
 
 
 def nested_checkout(project, path):
@@ -169,30 +248,29 @@ def prune(root, linked, apply, worktree_parents=()):
                 for path in paths:
                     if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                         break
-                    admins = {}
-                    if not clean(task if linked else project, path, linked, cutoff, admins):
-                        continue
-                    if any(dirty(repo) for repo in admins):
-                        continue
-                    # Check both sides of the source walk for closed output writes.
-                    if not old_tree(path, cutoff, device, target_inodes):
-                        break
-                    if not old_tree(task, task_cutoff, device, target_inodes, False, path, dir_cutoff):
-                        break
-                    if not old_tree(path, cutoff, device, target_inodes):
-                        break
-                    # A tracked source can change during the last output walk.
-                    if any(dirty(repo) for repo in admins) or busy(task):
-                        break
-                    # Git replaces the index and creates worktree locks in the admin directory.
-                    if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
-                           or (admin / "locked").exists() for admin, stamp in admins.values()):
-                        continue
-                    if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
-                        break
-                    current = path.lstat()
-                    if path.resolve() != path or not os.path.samestat(targets[path], current) or current.st_mtime >= cutoff:
-                        break
+                    with changes(task) as modified:
+                        admins = {}
+                        if not clean(task if linked else project, path, linked, cutoff, admins):
+                            continue
+                        if any(dirty(repo) for repo in admins):
+                            continue
+                        if not old_tree(path, cutoff, device, target_inodes):
+                            break
+                        if not old_tree(task, task_cutoff, device, target_inodes, False, path, dir_cutoff):
+                            break
+                        if not old_tree(path, cutoff, device, target_inodes):
+                            break
+                        if any(dirty(repo) for repo in admins) or busy(task) or modified():
+                            break
+                        # Git replaces the index and creates worktree locks in the admin directory.
+                        if any(admin.stat().st_mtime_ns != stamp or (admin / "index.lock").exists()
+                               or (admin / "locked").exists() for admin, stamp in admins.values()):
+                            continue
+                        if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
+                            break
+                        current = path.lstat()
+                        if path.resolve() != path or not os.path.samestat(targets[path], current) or current.st_mtime >= cutoff:
+                            break
                     if apply:
                         shutil.rmtree(path)
                         # Our removal changed the parent directory's mtime.

@@ -213,6 +213,42 @@ class Prune(unittest.TestCase):
         self.assertEqual(source.read_text(), "modified")
         self.assertTrue(self.deps.exists())
 
+    def test_live_script_via_symlink(self):
+        (self.project / "alias.py").write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
+        self.age()
+        alias = self.root / "alias"
+        alias.symlink_to(self.project)
+        with subprocess.Popen([sys.executable, "-I", alias / "alias.py"], cwd=self.root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+            self.assertEqual(server.stdout.readline(), b"ready\n")
+            self.prune()
+            self.assertTrue(self.deps.exists())
+        self.prune()
+        self.assertFalse(self.deps.exists())
+
+    def test_closed_write_during_idle_check(self):
+        output = self.deps / "cache.js"
+        output.touch()
+        self.age()
+
+        def refresh(task):
+            if check.call_count == 2:
+                output.write_text("fresh")
+            return False
+
+        with patch.object(cleanup, "busy", side_effect=refresh) as check:
+            self.prune()
+        self.assertEqual(output.read_text(), "fresh")
+
+    def test_missing_event_confirmation(self):
+        self.age()
+        with patch.object(cleanup.threading.Event, "wait", return_value=False), patch("builtins.print"):
+            self.prune()
+        self.assertTrue(self.deps.exists())
+
+    def test_closed_write_during_final_git_check(self):
+        self.check_closed_write(self.deps, during=3)
+
     def test_inherited_git_context(self):
         other = self.root / "other"
         other.mkdir()

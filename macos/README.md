@@ -58,6 +58,9 @@ a selected worktree parent. It only removes installed `node_modules`
 and Next.js build output in lockfile-backed projects. Keep source and evidence
 outside these generated directories. Put `.keep` in a task root to opt out.
 
+The cleaner watches each candidate with macOS FSEvents during validation.
+It skips removal if the event stream cannot confirm delivery.
+
 Worktrees and scratch roots survive cleanup. File ages, Git status, open
 files and absolute paths in process arguments are snapshots.
 A write after a file was checked can be missed. Pin an
