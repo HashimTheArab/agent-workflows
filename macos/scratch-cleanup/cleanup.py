@@ -14,8 +14,8 @@ from pathlib import Path
 LABEL = "local.agent-scratch-cleanup"
 
 
-def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=(), dir_cutoff=None):
-    if path in exclude:
+def old_tree(path, cutoff, device, target_inodes, generated=False, exclude=None, dir_cutoff=None):
+    if path == exclude:
         return True
     info = path.lstat()
     directory = stat.S_ISDIR(info.st_mode)
@@ -41,13 +41,19 @@ def folded(path):
 
 
 def busy(task):
-    output = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-u", str(os.getuid()), "-F0n"])
+    uid = str(os.getuid())
+    output = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-u", uid, "-F0n"])
     # Even NUL-delimited names can contain escaped bytes and doubled backslashes.
     output = re.sub(rb"\\\\|\\x([0-9a-fA-F]{2})",
                     lambda m: bytes.fromhex(m[1].decode()) if m[1] else b"\\", output)
     prefix = folded(task)
-    return any(folded(name[1:]).startswith(prefix)
-               for name in output.split(b"\0") if name.startswith(b"n/"))
+    if any(folded(name[1:]).startswith(prefix)
+           for name in output.split(b"\0") if name.startswith(b"n/")):
+        return True
+    # Servers launched elsewhere can close their entry script after startup.
+    commands = subprocess.check_output(["/bin/ps", "-ww", "-U", uid, "-o", "args="],
+                                       env=dict(os.environ, LC_ALL="en_US.UTF-8"))
+    return prefix in folded(commands)
 
 
 def nested_checkout(project, path):
@@ -171,7 +177,7 @@ def prune(root, linked, apply, worktree_parents=()):
                     # Check both sides of the source walk for closed output writes.
                     if not old_tree(path, cutoff, device, target_inodes):
                         break
-                    if not old_tree(task, task_cutoff, device, target_inodes, False, targets, dir_cutoff):
+                    if not old_tree(task, task_cutoff, device, target_inodes, False, path, dir_cutoff):
                         break
                     if not old_tree(path, cutoff, device, target_inodes):
                         break
@@ -214,9 +220,11 @@ def main():
         home = Path.home()
         script = home / ".local/share" / LABEL / "cleanup.py"
         plist = home / "Library/LaunchAgents" / (LABEL + ".plist")
+        if home not in args.scratch.parents:
+            parser.error(f"Expected a scratch directory below {home}: {args.scratch}")
         for root in [args.scratch, *args.worktree_parents]:
-            if not root.is_dir() or root.resolve() != root or not root.is_relative_to(home) or root == home:
-                parser.error(f"Expected an absolute directory below {home}: {root}")
+            if not root.is_dir() or root.resolve() != root or home.is_relative_to(root):
+                parser.error(f"Expected an absolute directory that does not contain {home}: {root}")
         script.parent.mkdir(parents=True, exist_ok=True)
         plist.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(__file__, script)

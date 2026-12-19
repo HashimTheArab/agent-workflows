@@ -1,6 +1,7 @@
 import os
 import plistlib
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -95,6 +96,20 @@ class Prune(unittest.TestCase):
         with patch.dict(os.environ, LC_ALL="C"), (deps / ".modules.yaml").open():
             self.prune()
         self.assertTrue(deps.exists())
+        self.prune()
+        self.assertFalse(deps.exists())
+
+    def test_live_script_launched_from_outside_task(self):
+        (self.project / "server.py").write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
+        self.age()
+        task = self.task.rename(self.root / "école.abc123")
+        deps = task / "web/node_modules"
+        with subprocess.Popen([sys.executable, "-I", task / "web/server.py"], cwd=self.root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+            self.assertEqual(server.stdout.readline(), b"ready\n")
+            with patch.dict(os.environ, LC_ALL="C"):
+                self.prune()
+            self.assertTrue(deps.exists())
         self.prune()
         self.assertFalse(deps.exists())
 
@@ -673,7 +688,7 @@ class Prune(unittest.TestCase):
             self.prune()
         self.assertEqual(marker.read_text(), "new")
 
-    def check_closed_write(self, target):
+    def check_closed_write(self, target, during=2):
         (self.project / ".gitignore").write_text("node_modules/\n.next/\n")
         git(self.project, "init", "-q")
         git(self.project, "add", ".")
@@ -686,7 +701,7 @@ class Prune(unittest.TestCase):
 
         def rewrite(repo):
             result = dirty(repo)
-            if status.call_count == 2:
+            if status.call_count == during:
                 output.write_text("new")
             return result
 
@@ -694,6 +709,13 @@ class Prune(unittest.TestCase):
             self.prune()
         self.assertTrue(output.exists())
         self.assertEqual(output.read_text(), "new")
+
+    def test_next_rewrite_during_dependency_check(self):
+        build = self.project / ".next"
+        build.mkdir()
+        (build / "build-manifest.json").touch()
+        self.check_closed_write(build, during=1)
+        self.assertTrue(self.deps.exists())
 
     def test_dependency_rewritten_during_status(self):
         self.check_closed_write(self.deps)
@@ -722,6 +744,19 @@ class Prune(unittest.TestCase):
         self.prune(linked=True)
         self.assertFalse(deps.exists())
         self.assertEqual(git(clone, "rev-parse", "HEAD"), commit)
+
+    def test_install_with_external_worktree_parent(self):
+        home = self.root / "home"
+        scratch = home / "scratch"
+        scratch.mkdir(parents=True)
+        parent = self.root / "External SSD/worktrees"
+        parent.mkdir(parents=True)
+        roots = [str(scratch), str(parent)]
+        plist = subprocess.check_output([sys.executable, "-I", cleanup.__file__, "--install", *roots],
+                                        env=dict(os.environ, HOME=str(home)), text=True)
+        job = plistlib.loads(Path(plist.strip()).read_bytes())
+        self.assertEqual(job["WatchPaths"], roots)
+        self.assertEqual(job["ProgramArguments"][-3:], ["--apply", *roots])
 
     def test_agent_runs_on_directory_changes_without_a_timer(self):
         job = cleanup.job(self.root / "cleanup.py", self.root, [])

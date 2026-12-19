@@ -40,7 +40,9 @@ Run `python3 macos/build-queue/test_queue.py` on macOS to check locking with sta
 
 Use on a trusted, single-user development account with Python 3.11+.
 Start with a dry run. Supply the scratch root followed by any directories
-whose immediate children are linked Git worktrees.
+whose immediate children are linked Git worktrees. For installation, use
+absolute paths without symlinks. Keep scratch under your home directory.
+Worktree parents can be on external volumes.
 
 ```bash
 roots=("$HOME/dev/scratch" "$HOME/dev/work/project/worktrees")
@@ -56,8 +58,9 @@ a selected worktree parent. It only removes installed `node_modules`
 and Next.js build output in lockfile-backed projects. Keep source and evidence
 outside these generated directories. Put `.keep` in a task root to opt out.
 
-Worktrees and scratch roots survive cleanup. File ages, Git status and open
-files are snapshots. A write after a file was checked can be missed. Pin an
+Worktrees and scratch roots survive cleanup. File ages, Git status, open
+files and absolute paths in process arguments are snapshots.
+A write after a file was checked can be missed. Pin an
 idle workspace before resuming work or leaving a job between commands. Run with
 `--apply` for a manual sweep. To disable or update, run
 `launchctl bootout "gui/$(id -u)/local.agent-scratch-cleanup"` and remove
