@@ -263,6 +263,9 @@ class Prune(unittest.TestCase):
     def test_live_relative_require(self):
         self.check_preload("--require", "bootstrap.cjs")
 
+    def test_live_relative_bun_preload(self):
+        self.check_preload("--preload", "bootstrap.js")
+
     def test_live_relative_import(self):
         self.check_preload("--import", "server.mjs")
 
@@ -473,6 +476,33 @@ class Prune(unittest.TestCase):
         self.prune()
         self.assertFalse(self.deps.exists() or deps.exists() or build.exists())
         self.assertTrue((app / "package.json").exists())
+
+    def test_pnpm_apps_without_executables(self):
+        apps = self.project / "apps"
+        packages = (("web", "tiny"), ("admin", "@scope/tiny"))
+        for app, name in packages:
+            package = self.deps / ".pnpm" / (name.replace("/", "+") + "@1.0.0") / "node_modules" / name
+            package.mkdir(parents=True)
+            (package / "package.json").touch()
+            link = apps / app / "node_modules" / name
+            link.parent.mkdir(parents=True)
+            (apps / app / "package.json").touch()
+            link.symlink_to(os.path.relpath(package, link.parent))
+        local = apps / "local/node_modules"
+        local.mkdir(parents=True)
+        (local / "web").symlink_to(apps / "web")
+        self.age()
+        with patch("builtins.print") as report:
+            self.prune(apply=False)
+        for app, name in packages:
+            report.assert_any_call("Would remove", apps / app / "node_modules", flush=True)
+            self.assertTrue((apps / app / "node_modules" / name).exists())
+        self.prune()
+        self.assertFalse(self.deps.exists())
+        for app, _ in packages:
+            self.assertFalse((apps / app / "node_modules").exists())
+            self.assertTrue((apps / app / "package.json").exists())
+        self.assertTrue((local / "web").is_symlink())
 
     def test_protected_app_dependencies(self):
         apps = self.project / "apps"

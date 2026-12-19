@@ -158,7 +158,8 @@ def script_paths(cwds):
                 if entry.startswith(b"NODE_OPTIONS="):
                     argv.extend(node_options(entry.partition(b"=")[2]))
         for arg in argv:
-            if arg.startswith((b"--require=", b"--import=", b"--loader=", b"--experimental-loader=")):
+            if arg.startswith((b"--require=", b"--import=", b"--preload=",
+                               b"--loader=", b"--experimental-loader=")):
                 arg = arg.partition(b"=")[2]
             local = re.match(rb"file:(?://(?:localhost)?)?(/(?!/)[^?#]*)", arg, re.I)
             if local:
@@ -230,6 +231,13 @@ def eligible(project):
         else:
             markers = ("build-manifest.json", "dev/build-manifest.json")
         if any((path / marker).exists() for marker in markers):
+            paths.append(path)
+        # An app without executables may have only links into the selected pnpm store.
+        elif (path.name == "node_modules" and project / "node_modules" in paths
+              and (project / "pnpm-lock.yaml").is_file()
+              and any(link.is_symlink() and link.resolve().is_relative_to(project / "node_modules/.pnpm")
+                      and (link / "package.json").is_file()
+                      for pattern in ("[!.@]*", "@*/*") for link in path.glob(pattern))):
             paths.append(path)
         elif bun and path.name == "node_modules":
             # Isolated Bun installs link packages from the store. Check real manifests in either layout.
