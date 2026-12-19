@@ -159,6 +159,33 @@ class Prune(unittest.TestCase):
         self.age()
         self.prune()
         self.assertTrue(tracked.exists())
+        self.assertFalse(self.deps.exists())
+
+    def test_bare_git_repository(self):
+        bare = self.deps / "local.git"
+        source = self.root / "source"
+        source.mkdir()
+        git(source, "init", "-q")
+        git(source, "commit", "--allow-empty", "-qm", "private")
+        git(source, "clone", "--bare", "-q", source, bare)
+        self.age()
+        self.prune()
+        self.assertTrue((bare / "HEAD").exists())
+
+    def test_pin_during_final_scan(self):
+        self.age()
+        scan = cleanup.old_tree
+
+        def pin(path, *args):
+            result = scan(path, *args)
+            if path == self.deps and len(args) == 3:
+                (self.task / ".keep").touch()
+            return result
+
+        with patch.object(cleanup, "old_tree", side_effect=pin):
+            self.prune()
+        self.assertTrue((self.task / ".keep").exists())
+        self.assertTrue(self.deps.exists())
 
     def test_refresh_during_idle_check(self):
         output = self.deps / "pkg/index.js"

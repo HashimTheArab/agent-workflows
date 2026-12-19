@@ -18,8 +18,12 @@ def old_tree(path, cutoff, device, target_inodes, generated=False):
     info = path.lstat()
     if info.st_dev != device or info.st_uid != os.getuid() or info.st_mtime >= cutoff:
         return False
-    if generated and path.name.casefold() == ".git":
-        return False
+    if generated:
+        if path.name.casefold() == ".git":
+            return False
+        # Bare repositories have no .git entry.
+        if path.name.casefold() == "head" and (path.parent / "objects").is_dir():
+            return False
     if not stat.S_ISDIR(info.st_mode):
         return True
     generated = generated or info.st_ino in target_inodes
@@ -32,6 +36,15 @@ def busy(task):
     prefix = b"n" + bytes(task).lower()
     return any(name == prefix or name.startswith(prefix + b"/")
                for name in output.lower().split(b"\0"))
+
+
+def nested_checkout(project, path):
+    for parent in path.parents:
+        if parent == project:
+            return False
+        if os.path.lexists(parent / ".git"):
+            return True
+    return True
 
 
 def eligible(project, linked):
@@ -50,6 +63,8 @@ def eligible(project, linked):
     for path in candidates:
         if not path.is_dir() or path.resolve() != path:
             continue
+        if nested_checkout(project, path):
+            continue
         if path.name == "node_modules":
             markers = (".modules.yaml", ".package-lock.json", ".bin")
         else:
@@ -59,14 +74,10 @@ def eligible(project, linked):
     return paths
 
 
-def clean(project, paths):
-    for path in paths:
-        for parent in path.parents:
-            if parent == project:
-                break
-            if os.path.lexists(parent / ".git"):
-                return False
+def clean(project, path, linked):
     metadata = project / ".git"
+    if nested_checkout(project, path) or (linked and not metadata.is_file()):
+        return False
     if not metadata.exists():
         return not any((p / ".git").exists() for p in project.parents)
     git = ["/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", project]
@@ -81,9 +92,9 @@ def clean(project, paths):
     def folded(path):
         return unicodedata.normalize("NFD", os.fsdecode(path)).casefold() + "/"
 
-    prefixes = tuple(folded(path.relative_to(project)) for path in paths)
+    prefix = folded(path.relative_to(project))
     tracked = subprocess.check_output(git + ["ls-files", "-z"])
-    return not any(folded(name).startswith(prefixes) for name in tracked.split(b"\0"))
+    return not any(folded(name).startswith(prefix) for name in tracked.split(b"\0"))
 
 
 def prune(root, linked, apply):
@@ -103,18 +114,21 @@ def prune(root, linked, apply):
             if not linked:
                 projects.extend(p for p in task.iterdir() if p.is_dir() and not p.name.startswith("."))
             groups = {p: eligible(p, linked) for p in projects}
-            targets = {p: p.stat() for paths in groups.values() for p in paths}
-            target_inodes = {info.st_ino for info in targets.values()}
+            targets = {p: (project, p.stat()) for project, paths in groups.items() for p in paths}
+            target_inodes = {info.st_ino for _, info in targets.values()}
             if not targets or not old_tree(task, cutoff, device, target_inodes):
                 continue
-            if not all(clean(p, paths) for p, paths in groups.items() if paths):
-                continue
-            for path, original in targets.items():
+            for path, (project, original) in targets.items():
                 if busy(task) or (task / ".keep").exists() or path.resolve() != path:
                     break
                 if not old_tree(path, cutoff, device, target_inodes):
                     break
-                if not os.path.samestat(original, path.lstat()) or path.stat().st_mtime >= cutoff:
+                if not clean(project, path, linked) or busy(task):
+                    break
+                if os.path.lexists(task / ".keep") or os.path.lexists(project / ".keep"):
+                    break
+                current = path.lstat()
+                if path.resolve() != path or not os.path.samestat(original, current) or current.st_mtime >= cutoff:
                     break
                 if apply:
                     shutil.rmtree(path)
