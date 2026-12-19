@@ -6,7 +6,7 @@ import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cleanup
 
@@ -485,15 +485,18 @@ class Prune(unittest.TestCase):
         marker.touch()
         age_worktree(clone)
         scan = cleanup.old_tree
+        inject = Mock(wraps=change)
 
         def update(path, *args):
             result = scan(path, *args)
-            if path == deps and len(args) == 3:
-                change(clone)
+            if path == deps and len(args) == 3 and not inject.called:
+                inject(clone)
             return result
 
-        with patch.object(cleanup, "old_tree", side_effect=update):
+        with patch.object(cleanup, "old_tree", side_effect=update), patch("builtins.print") as report:
             self.prune(linked=True)
+        inject.assert_called_once_with(clone)
+        report.assert_not_called()
         self.assertTrue(marker.exists())
 
     def test_lock_during_scan(self):
