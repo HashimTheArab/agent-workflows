@@ -642,6 +642,21 @@ class Prune(unittest.TestCase):
     def test_assume_unchanged_edit(self):
         self.check_hidden_edit("--assume-unchanged", "h ")
 
+    def test_clean_sparse_checkout(self):
+        omitted = self.project / "docs/guide.md"
+        omitted.parent.mkdir()
+        omitted.touch()
+        commit_project(self.project, ignore_deps=True)
+        clone = self.root / "linked"
+        git(self.project, "worktree", "add", "-q", "--detach", clone)
+        git(clone, "sparse-checkout", "set", "--cone", "src")
+        self.assertFalse((clone / "docs/guide.md").exists())
+        deps = clone / "node_modules"
+        (deps / ".bin").mkdir(parents=True)
+        age_worktree(clone)
+        self.prune(linked=True)
+        self.assertFalse(deps.exists())
+
     def test_skip_worktree_edit(self):
         self.check_hidden_edit("--skip-worktree", "S ")
 

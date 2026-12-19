@@ -228,10 +228,14 @@ def clean_checkout(repo, path, cutoff, admins):
 
     # Git's icase pathspec can miss Unicode case changes on APFS.
     prefix = folded(path.relative_to(repo))
-    # Status can miss assume-unchanged (lowercase) and skip-worktree (S) edits.
-    tracked = git(repo, "ls-files", "-v", "-z")
-    return not any(entry[:1].islower() or entry.startswith(b"S ") or folded(entry[2:]).startswith(prefix)
-                   for entry in tracked.split(b"\0"))
+    for entry in git(repo, "ls-files", "-v", "-z").split(b"\0"):
+        name = entry[2:]
+        if entry[:1].islower() or folded(name).startswith(prefix):
+            return False
+        # Sparse checkout omits files. A present skip-worktree file can hide local edits.
+        if entry.startswith(b"S ") and os.path.lexists(repo / os.fsdecode(name)):
+            return False
+    return True
 
 
 def directory_entries(parent, exclude=None):
