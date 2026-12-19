@@ -4,7 +4,6 @@ import ctypes as ct
 import os
 import plistlib
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -121,6 +120,26 @@ def folded(path):
     return unicodedata.normalize("NFD", os.fsdecode(path)).casefold().rstrip("/") + "/"
 
 
+def node_options(value):
+    # Node splits on spaces. Backslash escapes the next character only inside double quotes.
+    word = bytearray()
+    quoted = False
+    chars = iter(value)
+    for char in chars:
+        if char == ord('"'):
+            quoted = not quoted
+        elif quoted and char == ord("\\"):
+            word.append(next(chars, char))
+        elif not quoted and char == ord(" "):
+            if word:
+                yield bytes(word)
+                word.clear()
+        else:
+            word.append(char)
+    if word:
+        yield bytes(word)
+
+
 def script_paths(cwds):
     # Darwin KERN_PROCARGS2 preserves spaces that ps flattens between arguments.
     sysctl = ct.CDLL(None).sysctl
@@ -135,18 +154,9 @@ def script_paths(cwds):
         args = buffer[ct.sizeof(ct.c_int):size.value].partition(b"\0")[2].lstrip(b"\0")
         argv = args.split(b"\0", argc)
         if len(argv) > argc:
-            # NODE_OPTIONS follows argv in the environment. Node groups paths with double quotes.
             for entry in argv.pop().split(b"\0"):
-                if not entry.startswith(b"NODE_OPTIONS="):
-                    continue
-                options = shlex.shlex(os.fsdecode(entry.partition(b"=")[2]), posix=True)
-                options.quotes = '"'
-                options.commenters = ""
-                options.whitespace_split = True
-                try:
-                    argv.extend(map(os.fsencode, options))
-                except ValueError:
-                    pass  # An unrelated process can inherit malformed options.
+                if entry.startswith(b"NODE_OPTIONS="):
+                    argv.extend(node_options(entry.partition(b"=")[2]))
         for arg in argv:
             if arg.startswith((b"--require=", b"--import=", b"--loader=", b"--experimental-loader=")):
                 arg = arg.partition(b"=")[2]

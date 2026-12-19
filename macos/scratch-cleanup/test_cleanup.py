@@ -278,12 +278,17 @@ class Prune(unittest.TestCase):
         self.check_preload("--import", "boot.mjs", (alias / "boot.mjs").as_uri())
 
     def test_live_node_options(self):
-        alias = self.root / "server alias"
+        self.check_node_options("server alias", '--no-warnings --require="./server alias/boot.cjs"')
+
+    def test_node_options_backslash(self):
+        self.check_node_options(r"server\alias", r"--require=./server\alias/boot.cjs")
+
+    def check_node_options(self, name, options):
+        alias = self.root / name
         alias.symlink_to(self.project)
         (self.project / "boot.cjs").touch()
         self.age()
         wait = "import sys; print('ready', flush=True); sys.stdin.read()"
-        options = '--no-warnings --require="./server alias/boot.cjs"'
         with subprocess.Popen([sys.executable, "-I", "-c", wait], cwd=self.root,
                               env=dict(os.environ, NODE_OPTIONS=options),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
