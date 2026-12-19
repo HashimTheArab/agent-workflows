@@ -14,6 +14,7 @@ import time
 import unicodedata
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from urllib.parse import unquote_to_bytes
 
 LABEL = "local.agent-scratch-cleanup"
 
@@ -134,6 +135,12 @@ def script_paths(cwds):
         for arg in args.split(b"\0", argc)[:argc]:
             if arg.startswith((b"--require=", b"--import=", b"--loader=", b"--experimental-loader=")):
                 arg = arg.partition(b"=")[2]
+            local = re.match(rb"file:(?://(?:localhost)?)?(/(?!/)[^?#]*)", arg, re.I)
+            if local:
+                path = unquote_to_bytes(local[1])
+                if b"\0" not in path:
+                    yield path
+                continue
             if arg and not arg.startswith(b"-"):
                 yield os.path.join(cwd, arg)
 
@@ -303,7 +310,7 @@ def prune(root, linked, apply, worktree_parents=()):
         device = resolved.stat().st_dev
         reserved = [folded(p.resolve()) for p in worktree_parents]
         tasks = sorted(resolved.iterdir())
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         print("Skipped", root, error, file=sys.stderr)
         return
     now = time.time()
@@ -377,7 +384,7 @@ def prune(root, linked, apply, worktree_parents=()):
                         if directory_entries(path.parent) == siblings:
                             removed_from[parent.st_ino] = parent.st_mtime_ns
                     print("Removed" if apply else "Would remove", path, flush=True)
-        except (OSError, subprocess.CalledProcessError) as error:
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
             print("Skipped", task, error, file=sys.stderr)
 
 

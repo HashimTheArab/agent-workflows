@@ -15,7 +15,8 @@ import cleanup
 def git(project, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.check_output(["git", "-C", project, "-c", "user.name=Test",
-                                    "-c", "user.email=test@example.org", *args], env=env, text=True)
+                                    "-c", "user.email=test@example.org", "-c", "commit.gpgSign=false",
+                                    "-c", "core.hooksPath=/dev/null", *args], env=env, text=True)
 
 
 def commit_project(project, *, ignore_deps=False):
@@ -174,6 +175,21 @@ class Prune(unittest.TestCase):
                 cleanup.main()
                 self.assertTrue((primary / "node_modules").exists())
 
+    def test_looping_parent(self):
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        self.age()
+        resolve = Path.resolve
+
+        def check(path):
+            if path == loop:
+                raise RuntimeError("symlink loop")
+            return resolve(path)
+
+        with patch.object(Path, "resolve", check), patch("builtins.print"):
+            cleanup.prune(self.root, False, True, [loop])
+        self.assertTrue(self.deps.exists())
+
     def test_unreadable_parent(self):
         commit_project(self.project, ignore_deps=True)
         blocked = self.root / "blocked"
@@ -256,11 +272,17 @@ class Prune(unittest.TestCase):
     def test_live_relative_experimental_loader(self):
         self.check_preload("--experimental-loader", "loader.mjs")
 
-    def check_preload(self, option, name):
+    def test_live_encoded_import(self):
+        alias = self.root / "server alias"
+        alias.symlink_to(self.project)
+        self.check_preload("--import", "boot.mjs", (alias / "boot.mjs").as_uri())
+
+    def check_preload(self, option, name, url=None):
         script = self.project / name
         script.touch()
         self.age()
-        flag = f"{option}=./{script.relative_to(self.root)}"
+        arg = url or f"./{script.relative_to(self.root)}"
+        flag = f"{option}={arg}"
         wait = "import sys; print('ready', flush=True); sys.stdin.read()"
         with subprocess.Popen([sys.executable, "-I", "-c", wait, flag], cwd=self.root,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
