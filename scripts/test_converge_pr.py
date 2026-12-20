@@ -2201,6 +2201,63 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         self.assertTrue(gate_ok["result"]["ready"], gate_ok["result"])
         self.assertIn("failed the gate", gate_ok["prompts"]["fixer r1 repair"])
 
+    def test_blank_preservation_failure_blocks_publication(self) -> None:
+        draft = self.head()
+        fx = {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}
+        failed = {"preserved": False, "results": []}
+        out = self.run_workflow(
+            [[]], codex={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+            fixers={"fixer r1": fx, "fixer r1 repair": fx},
+            closures={"closure r1": {**failed, "evidence": []}, "closure r1 repair": {**failed, "evidence": ["  "]}},
+        )
+        self.assertIn("closure r1 repair", out["calls"])
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("did not preserve", out["result"]["handBack"])
+        self.assertNotIn("publish 1", out["calls"])
+        self.assertEqual(self.head("work"), draft)
+
+    def test_bot_repair_resume_keeps_correctness_for_arbitration(self) -> None:
+        threads = [[thread(1, "**Race**"), thread(2, "**Other**")]]
+        stands = {"verdict": "finding-stands", "reason": "still broken"}
+        first = self.run_workflow(
+            threads, arbiter=stands, nulls=["arbiter B1 repair"],
+            fixers={"bot fixer": {"dispositions": [disp("B1", "rejected", correctness=True), disp("B2", "rejected")]},
+                    "bot fixer repair": {"commit": True, "dispositions": [disp("B1", "rejected"), disp("B2", "fixed", test="t")]}},
+        )
+        self.assertIn("arbiter B1", first["calls"])
+        self.assertTrue(first["result"]["resume"])
+        resumed = self.run_workflow(threads, body=(self.fake / "body.md").read_text(), arbiter=stands)
+        self.assertIn("arbiter B1 repair", resumed["calls"])
+        self.assertFalse(resumed["result"]["ready"])
+        self.assertNotIn("publish bots", resumed["calls"])
+        self.assertTrue(next(f for f in resumed["result"]["open"] if f["id"] == "B1")["correctness"])
+
+    def test_unavailable_reconciliation_resumes_without_republishing(self) -> None:
+        wrap = self.bin / "git"
+        wrap.write_text(f"""#!/bin/sh
+if [ "$1" = push ]; then
+  {shutil.which("git")} "$@" || exit 1
+  touch "$FAKE/offline"
+  exit 1
+fi
+if [ "$1" = ls-remote ] && [ -f "$FAKE/offline" ]; then exit 1; fi
+exec {shutil.which("git")} "$@"
+""")
+        wrap.chmod(0o755)
+        first = self.run_workflow(
+            [[]], codex={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}},
+        )
+        self.assertIn("reconcile publish 1", first["calls"])
+        self.assertNotIn("publish 1 retry", first["calls"])
+        self.assertFalse(first["result"]["ready"])
+        self.assertTrue(first["result"]["resume"])
+        wrap.unlink()
+        resumed = self.run_workflow([[]], body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertFalse({"publish 1", "fixer r1", "closure r1"}.intersection(resumed["calls"]))
+        self.assertEqual(self.head("work"), self.head())
+
     def test_interrupted_second_closure_resumes_directly_at_repair(self) -> None:
         self.size_repo()
         bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}

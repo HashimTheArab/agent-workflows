@@ -506,8 +506,8 @@ Return the exact checked head and one result per claim. For a revert confirm the
     if (claims.length) {
       if (checked.head !== gatedHead) throw new Error('verification returned a different head')
       if (checked.preserved !== true) {
-        const reason = Array.isArray(checked.evidence) ? checked.evidence.map(oneLine).join(' ').slice(0, 1200) : 'requested behavior or checks not preserved'
-        return { preservedFailed: reason, left: [], closureReasons: new Map(), stageRejected: [], stageFollowUps: [], stageRows: [], evidenceLines: [] }
+        const reason = Array.isArray(checked.evidence) && oneLine(checked.evidence.join(' ')).slice(0, 1200)
+        return { preservedFailed: reason || 'requested behavior or checks not preserved' }
       }
       if (!validEvidence(checked.evidence) || results.size !== claims.length || checked.results.length !== claims.length || claims.some(f => !results.has(f.id))) throw new Error('incomplete verification of the candidate')
     }
@@ -595,6 +595,11 @@ Return the exact checked head and one result per claim. For a revert confirm the
     for (let attempt = startAttempt; attempt <= 2; attempt++) {
       const suffix = attempt === 1 ? '' : ' repair'
       const fxLabel = `${label}${suffix}`
+      if (attempt === 2) {
+        // Resumed bot threads come from a fresh snapshot, without the first fixer's classifications.
+        const risks = new Set(saved[label].dispositions.filter(d => d.correctness).map(d => d.id))
+        for (const f of open) if (risks.has(f.id)) f.correctness = true
+      }
       const fx = await fixer(fxLabel, attemptIntro, open, phase)
       if (fx.handBack) {
         if (attempt === 1 && fx.retryable) {
@@ -740,7 +745,9 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
           prState: rec.output.match(/^REMOTE_PR=(.+)$/m)?.[1] || '',
         }
       }
-      let push = await sh(`publish ${r}`, publishCmd, phase)
+      interrupted = `publish ${r}`
+      saved.pendingPublish = { r, head, before }
+      let push = await sh(interrupted, publishCmd, phase)
       let ok = push.exitCode === 0 && /^PUBLISHED$/m.test(push.output)
       let confirmedPr = ok && (r !== 'bots' || push.output.split('\n').includes(head + ' ' + target + ' ' + BASE))
       if (!ok && /^SAFE_TO_PUSH$/m.test(push.output)) {
@@ -754,17 +761,13 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
         if (!ok && rec.gitHead === head) {
           ok = true
           confirmedPr = r !== 'bots' || rec.prState === `${head} ${target} ${BASE}`
-        } else if (!ok && rec.gitHead === before && rec.prState === `${before} ${target} ${BASE}`) {
-          interrupted = `publish ${r}`
-          saved.pendingPublish = { r, head, before }
-          throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
         }
       }
       if (!ok) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
       delete saved.pendingPublish
       saved.published = head
       candidate = null
-      if (r === 'bots' && !confirmedPr) interrupted = 'confirm bot head'
+      interrupted = r === 'bots' && !confirmedPr ? 'confirm bot head' : ''
     }
     if (claimed) addPublished(head, r === 1 ? 'round 1 fixes' : 'bot fixes', verifierLabel)
     for (const f of open) if (by.get(f.id).action === 'fixed') {

@@ -421,6 +421,22 @@ if (o['--pr']) {
   const activeClean = cleanLines.length === 1 && cleanLines[0][1] !== 'none yet' ? cleanLines[0][1] : ''
   const activeFork = cleanLines.length === 1 ? (cleanLines[0][2] || '') : ''
   const hasUnresolvedFollowUpOnHead = activeClean !== head && new RegExp(`^> Follow-up review — .* reviewed ${head} since `, 'm').test(old)
+  const checkUnresolvedFollowUps = () => {
+    if (hasUnresolvedFollowUpOnHead) {
+      die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
+    }
+    const unresolved = extractUnresolvedFollowUps(old, activeClean)
+    if (unresolved.heads.length) {
+      const headTree = git('rev-parse', `${head}^{tree}`)
+      for (const badHead of unresolved.heads) {
+        const bt = spawnSync('git', ['-C', root, 'rev-parse', '--verify', `${badHead}^{tree}`], { encoding: 'utf8' })
+        if (bt.status === 0 && bt.stdout.trim() === headTree) {
+          die(2, `commit tree is unchanged from unresolved follow-up ${badHead.slice(0, 12)}; fix the reported findings before re-reviewing`)
+        }
+      }
+    }
+    return unresolved
+  }
   if (since) {
     // Post-clean follow-up path: advance an existing Clean head (same merge base, linear commits, <=200 cumulative lines)
     // when no P0/P1 or correctness blocker remains. Clean follow-ups do not spend the 2-blocker repair budget, so terminal
@@ -428,6 +444,9 @@ if (o['--pr']) {
     if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
     if (cleanLines.length > 1) die(2, 'ambiguous Clean head lines in the PR review section')
     const blocks = v.findings.some((f) => f.correctness || f.severity <= 'P1')
+    const capNotice = '\n> Blocker budget exhausted.'
+    const capError = `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews and ${head.slice(0, 12)} still has blocking findings; the owner decides what runs next`
+    if (old.includes(followUpBlock + capNotice)) die(2, capError)
     const hasExactReplay = old.includes(followUpBlock)
     if (hasExactReplay && (activeClean === head ? activeFork === mergeBase : blocks)) {
       // Idempotent replay of an already-recorded follow-up review.
@@ -442,19 +461,7 @@ if (o['--pr']) {
         if (run('git', ['rev-list', '--merges', `${since}..${head}`], { cwd: root })) {
           die(2, `merge commits since Clean head ${since} need a full review or owner acceptance`)
         }
-        if (hasUnresolvedFollowUpOnHead) {
-          die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
-        }
-        const unresolved = extractUnresolvedFollowUps(old, since)
-        if (unresolved.heads.length) {
-          const headTree = git('rev-parse', `${head}^{tree}`)
-          for (const badHead of unresolved.heads) {
-            const bt = spawnSync('git', ['-C', root, 'rev-parse', '--verify', `${badHead}^{tree}`], { encoding: 'utf8' })
-            if (bt.status === 0 && bt.stdout.trim() === headTree) {
-              die(2, `commit tree is unchanged from unresolved follow-up ${badHead.slice(0, 12)}; fix the reported findings before re-reviewing`)
-            }
-          }
-        }
+        const unresolved = checkUnresolvedFollowUps()
         if (!blocks && unresolved.findings.some((f) => !promptPriorBlockers.includes(f))) {
           die(2, 'PR received an unresolved follow-up finding while this review ran; rerun to verify it')
         }
@@ -471,12 +478,10 @@ if (o['--pr']) {
             die(2, `cumulative follow-up delta from ${originClean.slice(0, 12)} is ${cumN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); a larger change needs a full review`)
           }
         }
-        if (blocks && usedFollowUps >= FOLLOWUP_MAX_ROUNDS) {
-          die(2, `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews and ${head.slice(0, 12)} still has blocking findings; the owner decides what runs next`)
-        }
       }
       const approved = !revokeFollowUp && !blocks
-      const nextFollowUps = revokeFollowUp ? Math.max(usedFollowUps, 1) : blocks ? usedFollowUps + 1 : usedFollowUps
+      const capped = !revokeFollowUp && blocks && usedFollowUps >= FOLLOWUP_MAX_ROUNDS
+      const nextFollowUps = revokeFollowUp ? Math.max(usedFollowUps, 1) : blocks && !capped ? usedFollowUps + 1 : usedFollowUps
       const nextCount = `Follow-ups used: ${nextFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`
       const endSuffix = `\n${END}`
       let inner = old.endsWith(endSuffix) ? old.slice(0, -endSuffix.length) : old
@@ -490,19 +495,20 @@ if (o['--pr']) {
       } else {
         inner = `${inner}\n\n${nextCount}`
       }
-      const section = `${inner}\n${followUpBlock}\n${END}`
+      const section = `${inner}\n${followUpBlock}${capped ? capNotice : ''}\n${END}`
       const next = [...body.slice(0, s), section, ...body.slice(end + 1)].join('\n')
       fs.writeFileSync(at('body.md'), next)
       run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
       const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
       if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
+      if (capped) die(2, capError)
     }
     fs.closeSync(bodyLock)
   } else {
   // The small path is one review and one re-review of a fixed head; the count stops converge-pr from starting over.
   // Only this script's line names a full reviewed SHA and base; printing the first review again does not count twice.
   const prev = old.match(/^(?!> ).* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
-  if (hasUnresolvedFollowUpOnHead) die(2, `this head has an unresolved follow-up review; preserve it until the fix is pushed\n${out}`)
+  checkUnresolvedFollowUps()
   if (!used && /^- (?:\[P[0-3]\] \[correctness\] |\S+ P[0-3] .+: \[correctness\] )/m.test(old)) die(2, 'an earlier correctness finding needs converge-pr on this PR')
   if (used && !prev) die(2, 'this PR already has a workflow review; the owner decides what runs next')
   const again = !o.last && used === 1 && prev === head
