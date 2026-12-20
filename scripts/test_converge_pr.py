@@ -127,6 +127,23 @@ case "$1 $2" in
     *) echo REPO_ID ;; esac ;;
   "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md"
              [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; } ;;
+  "api -X") [ ! -f "$FAKE/edit.fail" ] || exit 1; jq -j .body > "$FAKE/body.md"
+            [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; }
+            date -u +%Y-%m-%dT%H:%M:%SZ ;;
+  "api -i") : ;;
+  "api repos/"*) target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
+    if [ -f "$FAKE/real" ] && [ ! -f "$FAKE/lag" ]; then h=$(git -C "$WT" rev-parse work); else h=$(cat "$FAKE/head"); fi
+    [ ! -f "$FAKE/prhead" ] || h=$(cat "$FAKE/prhead")
+    f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
+    case "$f" in *join*) bdir=$(cat "$FAKE/fork" 2>/dev/null || echo "$WT") ;; *) bdir="$WT" ;; esac
+    case "$f" in ""|*body*) n=$(( $(cat "$FAKE/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/views"
+            [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1 ;; esac
+    if [ -f "$FAKE/fork" ]; then hr=fork/r; else hr=o/r; fi
+    jq -n --arg url "$(cat "$FAKE/url" 2>/dev/null || echo https://github.com/o/r/pull/1)" --arg h "$h" --arg t "$target" \\
+      --arg b "$(git -C "$bdir" rev-parse "$target")" --arg hr "$hr" --arg body "$(cat "$FAKE/body.md" 2>/dev/null)" \\
+      '{html_url: $url, node_id: "PR_ID", body: $body, base: {ref: $t, sha: $b, repo: {full_name: "o/r"}},
+        head: {ref: "work", sha: $h, repo: {full_name: $hr, node_id: "REPO_ID"}}}' |
+      if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
   "auth git-credential") cat > /dev/null; echo username=x-access-token; echo password=GHTOKEN ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
@@ -1492,14 +1509,13 @@ exec {shutil.which("git")} "$@"
         self.assertEqual(dirty["calls"], ["fetch base"])
         (self.wt / "dirty.txt").unlink()
 
-        gh_orig = (self.bin / "gh").read_text()
-        (self.bin / "gh").write_text(gh_orig.replace('*) echo "$h" ;;', '*) echo "' + 'a' * 40 + '" ;;'))
+        (self.fake / "prhead").write_text("a" * 40 + "\n")
         unpushed = self.run_workflow([[]], body=saved)
         self.assertFalse(unpushed["result"]["ready"])
         self.assertEqual(unpushed["result"]["roundsUsed"], 0)
         self.assertIn("HEAD does not match the PR head", unpushed["result"]["handBack"])
         self.assertEqual(unpushed["calls"], ["fetch base"])
-        (self.bin / "gh").write_text(gh_orig)
+        (self.fake / "prhead").unlink()
 
         reviewer = self.home / ".claude/plugins/marketplaces/hashim-workflows/scripts/codex-review.js"
         reviewer_src = reviewer.read_text()

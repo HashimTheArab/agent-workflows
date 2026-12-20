@@ -53,8 +53,16 @@ const query = `query($id:ID!, $endCursor:String) {
   } }
 }`
 
+/** REST path of the PR, so plain reads spend the REST quota instead of the shared GraphQL one. */
+function prPath() {
+  const url = String(pr).match(/^https:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)/)
+  return url ? `repos/${url[1]}/${url[2]}/pulls/${url[3]}` : `repos/{owner}/{repo}/pulls/${Number(pr)}`
+}
+
+let prNodeId
 function snapshot() {
-  const id = run(['pr', 'view', pr, '--json', 'id', '-q', '.id']).trim()
+  prNodeId ??= run(['api', prPath(), '--jq', '.node_id']).trim()
+  const id = prNodeId
   const pages = JSON.parse(run(['api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`, '-f', `id=${id}`]))
   if (!pages.length) throw new Error('empty PR response')
   const nodes = pages.map(p => p.data.node)
@@ -154,12 +162,32 @@ function readBots(nodes) {
   return { file, count: threads.length, threadHash, silent: silentBots(nodes[0]) }
 }
 
+const etags = new Map()
+/** True when GitHub answers 304 to a conditional REST read, which costs no rate limit. */
+function unchanged(path) {
+  const r = spawnSync('gh', ['api', '-i', ...(etags.has(path) ? ['-H', `If-None-Match: ${etags.get(path)}`] : []), path], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const out = r.stdout || ''
+  if (/^HTTP\/\S+ 304/m.test(out)) return true
+  const tag = out.match(/^etag:\s*(.+?)\s*$/im)?.[1]
+  if (tag) etags.set(path, tag)
+  return false
+}
+
+/** Checks and statuses of the reviewed head have not changed since the last poll. */
+function quiet() {
+  const repo = prPath().replace(/\/pulls\/\d+$/, '')
+  return [`${repo}/commits/${head}/check-runs?per_page=100`, `${repo}/commits/${head}/status`].map(unchanged).every(Boolean)
+}
+
 function checks() {
   const wait = op === 'record'
   const before = new Set(wait && changed === '1' ? JSON.parse(fs.readFileSync(ids, 'utf8')) : [])
   const attempts = wait ? 9 : 3
+  let last
+  if (wait) quiet()
   for (let i = 0; i < attempts; i++) {
     if (i) execFileSync('sleep', [String(wait ? 5 : i * 2)])
+    if (wait && last && i + 1 < attempts && quiet()) continue
     let data
     try { data = snapshot() } catch (e) {
       if (i + 1 < attempts) continue
@@ -173,6 +201,7 @@ function checks() {
       fs.writeFileSync(ids, JSON.stringify(data.checks.filter(record).map(c => c.id).filter(Boolean)))
       return print(op === 'bots' ? { ...ci, ...readBots(data.nodes) } : ci)
     }
+    last = data
     const status = ci.failedReq.length ? 'REQ_FAIL' : reviewStatus(data.checks, before)
     if (status !== 'PENDING' || i + 1 === attempts) return print({ ...ci, status })
   }
