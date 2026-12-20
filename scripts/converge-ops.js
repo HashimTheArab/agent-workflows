@@ -30,6 +30,7 @@ function gate(command) {
   fs.closeSync(fd)
   if (result.error) throw result.error
   if (result.status !== 0) failure(result.status ?? 1, log)
+  else fs.rmSync(log, { force: true })
 }
 
 const bots = new Set(['coderabbitai', 'cursor'])
@@ -186,9 +187,20 @@ function quiet() {
   return [path, `${repo}/commits/${head}/check-runs?per_page=100`, `${repo}/commits/${head}/status`].map(unchanged).every(Boolean)
 }
 
+function readIds() {
+  try {
+    const raw = fs.readFileSync(ids, 'utf8').trim()
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed : []
+  } catch (e) {
+    if (e.code === 'ENOENT') return []
+    throw e
+  }
+}
+
 function checks() {
   const wait = op === 'record'
-  const before = new Set(wait && changed === '1' ? JSON.parse(fs.readFileSync(ids, 'utf8')) : [])
+  const before = new Set(wait && changed === '1' ? readIds() : [])
   const attempts = wait ? 9 : 3
   let last
   if (wait) quiet()

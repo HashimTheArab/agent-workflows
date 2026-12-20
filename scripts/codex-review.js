@@ -15,8 +15,14 @@ const { spawn, spawnSync } = require('node:child_process')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
 const { SOL: MODEL, ASTRA, OPUS } = t3
-const NAMES = { astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`, codex: `Codex (${MODEL}, high)`, opus: 'Claude Opus 5.5 (high)', claude: `Claude Opus 5.5 (high; Codex was over its usage limit)` }
-const models = new Map([[NAMES.codex, MODEL], [NAMES.astra, ASTRA], [NAMES.opus, OPUS], [NAMES.claude, OPUS]])
+const NAMES = {
+  astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`,
+  bothAstra: `Codex (${ASTRA}, high, Sol and Opus were over their usage limits)`,
+  codex: `Codex (${MODEL}, high)`,
+  opus: 'Claude Opus 5.5 (high)',
+  claude: `Claude Opus 5.5 (high; Codex was over its usage limit)`
+}
+const models = new Map([[NAMES.codex, MODEL], [NAMES.astra, ASTRA], [NAMES.bothAstra, ASTRA], [NAMES.opus, OPUS], [NAMES.claude, OPUS]])
 const SMALL_LINES = 50, FOLLOWUP_MAX_LINES = 200, FOLLOWUP_MAX_ROUNDS = 2
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
@@ -253,8 +259,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     reviewer = o.opusFirst ? 'astra' : 'claude'
     review = o.opusFirst ? await codex(ASTRA, reviewer) : await opus()
     if (reviewer === 'claude' && review.limited && treeClean()) {
-      reviewer = 'astra'
-      review = await codex(ASTRA, reviewer)
+      reviewer = 'bothAstra'
+      review = await codex(ASTRA, 'astra')
     }
   }
   const r = review.result
@@ -266,7 +272,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (t3.isAvailable()) fs.writeFileSync(at('timed_out'), '3')
     return
   }
-  if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer} also failed)` : ''}: ${dir}`)
+  if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer === 'bothAstra' ? 'Opus and astra' : reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))

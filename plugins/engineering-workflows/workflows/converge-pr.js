@@ -416,6 +416,13 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   if (extra) carried = [...priorRisks, ...c1.filter(mandatory)]
   let dp = []
   if (extra) {
+    const primaryIsDeep = Boolean(host && (cx.model ? cx.model === host.deep : cx.reviewer.includes(host.deep)))
+    if (primaryIsDeep) {
+      deepReviewer = DEEP
+      followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+      history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
+      return finish(await result({ handBack: `extra review requires a distinct second model, but the primary review already fell back to ${DEEP}` }))
+    }
     // Checkpoints written before the structured model field carry only the reviewer label.
     if (opusFirst && (cx.model ? cx.model === host.primary : cx.reviewer.includes(host.primary))) {
       interrupted = 'Opus-first review'

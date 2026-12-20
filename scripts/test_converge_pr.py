@@ -728,6 +728,30 @@ signal.pause()
             self.assertGreater(log.stat().st_size, 9000)
             self.assertEqual(log.stat().st_mode & 0o077, 0)
         self.assertEqual(self.reviews(), [])
+        # A passing gate removes its temporary log file instead of leaving logs behind in .git/.
+        git_dir = Path(subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", "--absolute-git-dir"], text=True).strip())
+        before_logs = set(git_dir.glob("converge-gate-*.log"))
+        ok = self.run_workflow([[]], gate="echo pass-output")["result"]
+        self.assertTrue(ok["ready"], ok)
+        self.assertEqual(set(git_dir.glob("converge-gate-*.log")), before_logs)
+
+    def test_converge_ops_record_handles_missing_or_empty_rr_ids_file(self) -> None:
+        ops = Path(__file__).resolve().parent / "converge-ops.js"
+        git_dir = Path(subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", "--absolute-git-dir"], text=True).strip())
+        ids_file = git_dir / "converge-rr-ids.json"
+        rr_pass = {"__typename": "CheckRun", "id": "RR_NEW", "name": "Review record", "status": "COMPLETED",
+                   "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2099-01-01T00:00:05Z", "completedAt": "2099-01-01T00:00:10Z"}
+        (self.fake / "threads.json").write_text(self.snapshot([], [rr_pass]))
+        base_sha = subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", "main"], text=True).strip()
+        env = {**os.environ, "FAKE": str(self.fake), "WT": str(self.wt), "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}
+        for setup in (lambda: ids_file.unlink(missing_ok=True), lambda: ids_file.write_text("")):
+            setup()
+            r = subprocess.run(
+                ["node", str(ops), "record", "1", self.head(), "main", base_sha, "2099-01-01T00:00:00Z", "1", "10"],
+                cwd=self.wt, env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["status"], "PASS")
 
     def test_a_failed_body_read_or_write_hands_back_and_keeps_the_body(self) -> None:
         for fail in ("view.fail", "edit.fail"):
