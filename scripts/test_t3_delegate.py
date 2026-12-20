@@ -711,6 +711,20 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertTrue(result["resume"])
         self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
 
+    def test_extra_review_hands_back_when_primary_already_fell_back_to_astra(self) -> None:
+        args = {**self.prepare_workflow(), "deep": True, "opusFirst": True}
+        (self.fake / "limit-gpt-6.2-sol").write_text("You've hit your usage limit.")
+        (self.fake / "limit-claude-opus-5-5").write_text("You've hit your limit · resets 7pm (UTC)")
+        r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt,
+                           env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        result = json.loads(r.stdout)
+        self.assertFalse(result["ready"])
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["gpt-6.2-sol", "claude-opus-5-5", "gpt-6.3-astra"])
+        self.assertIn("distinct second model", result["handBack"])
+        self.assertIn("Sol and Opus were over their usage limits", result["handoff"])
+        self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
+
     def test_codex_review_worker_cancels_t3_task_on_sigterm(self) -> None:
         (self.fake / "hang").write_text("1")
         common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
