@@ -715,6 +715,9 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         args = {**self.prepare_workflow(), "deep": True, "opusFirst": True}
         (self.fake / "limit-gpt-6.2-sol").write_text("You've hit your usage limit.")
         (self.fake / "limit-claude-opus-5-5").write_text("You've hit your limit · resets 7pm (UTC)")
+        answer = json.loads((self.fake / "answer.json").read_text())
+        answer["findings"] = [{"severity": "P3", "correctness": False, "file": "a.go", "line": 2, "title": "minor nit", "scenario": "s"}]
+        (self.fake / "answer.json").write_text(json.dumps(answer))
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt,
                            env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
@@ -723,7 +726,9 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["gpt-6.2-sol", "claude-opus-5-5", "gpt-6.3-astra"])
         self.assertIn("distinct second model", result["handBack"])
         self.assertIn("Sol and Opus were over their usage limits", result["handoff"])
-        self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("Clean head: none yet", body)
+        self.assertIn("minor nit", body)
 
     def test_codex_review_worker_cancels_t3_task_on_sigterm(self) -> None:
         (self.fake / "hang").write_text("1")
