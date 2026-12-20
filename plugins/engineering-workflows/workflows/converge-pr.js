@@ -370,8 +370,8 @@ try {
     try {
       out = await gated(label, tail)
     } catch (e) {
-      // Retry once on a transient detached reviewer failure (exit 3), never on a gate failure.
-      if (e.failure || e.exitCode !== 3) throw e
+      // Retry once on a transient detached primary reviewer failure (exit 3), never on a gate failure or opus-first.
+      if (preferOpus || e.failure || e.exitCode !== 3) throw e
       out = await gated(label, tail)
     }
     const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))
