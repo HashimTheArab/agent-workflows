@@ -498,6 +498,15 @@ case "$1 $2" in
       *) echo REPO_ID ;;
     esac ;;
   "pr edit") cp "$5" "$FAKE/body.md" ;;
+  "api -X") jq -j .body > "$FAKE/body.md"; date -u +%Y-%m-%dT%H:%M:%SZ ;;
+  "api -i") : ;;
+  "api repos/"*)
+    f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
+    jq -n --arg url "file://{self.tmp}/up.git/pull/1" --arg h "{pr_head}" --arg b "{self.base}" \\
+      --arg body "$(cat "$FAKE/body.md" 2>/dev/null)" \\
+      '{{html_url: $url, node_id: "PR_ID", body: $body, base: {{ref: "main", sha: $b, repo: {{full_name: "o/r"}}}},
+        head: {{ref: "work", sha: $h, repo: {{full_name: "o/r", node_id: "REPO_ID"}}}}}}' |
+      if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
   "api graphql") jq -s . "$FAKE/threads.json" ;;
 esac
 """)

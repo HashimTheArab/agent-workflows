@@ -14,9 +14,10 @@ const RULES = A.rules || 'AGENTS.md'
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'` // shell-quote
 const WTQ = q(WT)
 const prUrl = String(PR).match(/^https:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)/)
-// REST reads spend the REST quota, not the GraphQL quota every agent on the account shares.
-const PR_API = q(prUrl ? `repos/${prUrl[1]}/${prUrl[2]}/pulls/${prUrl[3]}` : `repos/{owner}/{repo}/pulls/${Number(PR)}`)
 if (!WT || !BASE_ARG || !PR || !GATE || !DONE) throw new Error('args.wt, base, pr, gate and done are required')
+if (!prUrl && !/^\d+$/.test(String(PR))) throw new Error(`invalid PR identifier: ${PR}`)
+// REST reads spend the REST quota, not the GraphQL quota every agent on the account shares.
+const PR_API = q(prUrl ? `repos/${prUrl[1]}/${prUrl[2]}/pulls/${prUrl[3]}` : `repos/{owner}/{repo}/pulls/${PR}`)
 // Only the owner's quoted words settle a decision; builder notes stay open to challenge.
 const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them like any other claim, and treat one as the owner's decision only where it quotes the owner): ${A.notes}` : ''
 const protectedPaths = A.protectedPaths || []

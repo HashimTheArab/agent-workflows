@@ -56,7 +56,9 @@ const query = `query($id:ID!, $endCursor:String) {
 /** REST path of the PR, so plain reads spend the REST quota instead of the shared GraphQL one. */
 function prPath() {
   const url = String(pr).match(/^https:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)/)
-  return url ? `repos/${url[1]}/${url[2]}/pulls/${url[3]}` : `repos/{owner}/{repo}/pulls/${Number(pr)}`
+  if (url) return `repos/${url[1]}/${url[2]}/pulls/${url[3]}`
+  if (/^\d+$/.test(String(pr))) return `repos/{owner}/{repo}/pulls/${pr}`
+  throw new Error(`invalid PR identifier: ${pr}`)
 }
 
 let prNodeId
@@ -163,20 +165,25 @@ function readBots(nodes) {
 }
 
 const etags = new Map()
-/** True when GitHub answers 304 to a conditional REST read, which costs no rate limit. */
+/** True when GitHub answers 304 to a conditional REST read of a single-page response, which costs no rate limit. */
 function unchanged(path) {
-  const r = spawnSync('gh', ['api', '-i', ...(etags.has(path) ? ['-H', `If-None-Match: ${etags.get(path)}`] : []), path], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-  const out = r.stdout || ''
-  if (/^HTTP\/\S+ 304/m.test(out)) return true
-  const tag = out.match(/^etag:\s*(.+?)\s*$/im)?.[1]
-  if (tag) etags.set(path, tag)
+  const prev = etags.get(path)
+  const r = spawnSync('gh', ['api', '-i', ...(prev ? ['-H', `If-None-Match: ${prev.tag}`] : []), path], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const headers = (r.stdout || '').split(/\r?\n\r?\n/, 1)[0]
+  const status = headers.match(/^HTTP\/\S+\s+(\d+)/m)?.[1]
+  if (status === '304') return Boolean(prev && !prev.paginated)
+  const tag = headers.match(/^etag:\s*(.+?)\s*$/im)?.[1]
+  const paginated = /^link:.*\brel="next"/im.test(headers)
+  if (status === '200' && tag) etags.set(path, { tag, paginated })
+  else etags.delete(path)
   return false
 }
 
-/** Checks and statuses of the reviewed head have not changed since the last poll. */
+/** PR state, checks and statuses of the reviewed head have not changed since the last poll. */
 function quiet() {
-  const repo = prPath().replace(/\/pulls\/\d+$/, '')
-  return [`${repo}/commits/${head}/check-runs?per_page=100`, `${repo}/commits/${head}/status`].map(unchanged).every(Boolean)
+  const path = prPath()
+  const repo = path.replace(/\/pulls\/\d+$/, '')
+  return [path, `${repo}/commits/${head}/check-runs?per_page=100`, `${repo}/commits/${head}/status`].map(unchanged).every(Boolean)
 }
 
 function checks() {
@@ -190,6 +197,7 @@ function checks() {
     if (wait && last && i + 1 < attempts && quiet()) continue
     let data
     try { data = snapshot() } catch (e) {
+      last = null
       if (i + 1 < attempts) continue
       const log = join(dir, `converge-${op}-${randomUUID()}.log`)
       fs.writeFileSync(log, e.stderr || (e.status ? 'GitHub read failed' : e.message), { flag: 'wx', mode: 0o600 })

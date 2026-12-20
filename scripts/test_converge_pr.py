@@ -130,7 +130,7 @@ case "$1 $2" in
   "api -X") [ ! -f "$FAKE/edit.fail" ] || exit 1; jq -j .body > "$FAKE/body.md"
             [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; }
             date -u +%Y-%m-%dT%H:%M:%SZ ;;
-  "api -i") : ;;
+  "api -i") if [ -f "$FAKE/etag.sh" ]; then sh "$FAKE/etag.sh" "$@"; fi ;;
   "api repos/"*) target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
     if [ -f "$FAKE/real" ] && [ ! -f "$FAKE/lag" ]; then h=$(git -C "$WT" rev-parse work); else h=$(cat "$FAKE/head"); fi
     [ ! -f "$FAKE/prhead" ] || h=$(cat "$FAKE/prhead")
@@ -1851,6 +1851,139 @@ sys.exit(1)
         self.assertIn("Required checks failed", flipped["result"]["handoff"])
         self.assertIn("unit-tests", flipped["result"]["handoff"])
         self.assertNotIn("Pending required checks", flipped["result"]["handoff"])
+
+    def test_record_poll_uses_conditional_rest_and_handles_pagination_moves_and_retry(self) -> None:
+        sleep_bin = self.tmp / "rrsleep2"
+        sleep_bin.mkdir()
+        (sleep_bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE/rrsleeps"\n')
+        (sleep_bin / "sleep").chmod(0o755)
+        path = f"{sleep_bin}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+
+        rr_stale = {"__typename": "CheckRun", "id": "RR1", "name": "review / Review record", "status": "COMPLETED",
+                    "conclusion": "FAILURE", "isRequired": True, "startedAt": "2020-01-01T00:00:00Z", "completedAt": "2020-01-01T00:00:05Z"}
+        rr_pend = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "IN_PROGRESS",
+                   "conclusion": None, "isRequired": True, "startedAt": "2099-01-01T00:00:05Z"}
+        rr_pass = {"__typename": "CheckRun", "id": "RR2", "name": "review / Review record", "status": "COMPLETED",
+                   "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2099-01-01T00:00:05Z", "completedAt": "2099-01-01T00:00:10Z"}
+
+        def reset_fake() -> None:
+            for f in ("n", "q1.json", "q2.json", "q3.json", "q4.json", "rrsleeps", "etag.count"):
+                (self.fake / f).unlink(missing_ok=True)
+            (self.fake / "q1.json").write_text(self.snapshot([], [CODERABBIT, rr_stale]))
+
+        # 1. Unchanged 304s skip intermediate GraphQL snapshots while keeping first and final forced queries.
+        reset_fake()
+        (self.fake / "etag.sh").write_text("""#!/bin/sh
+inm=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-H" ]; then inm="$a"; fi
+  prev="$a"
+done
+if [ "$inm" = 'If-None-Match: "v1"' ]; then
+  printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: "v1"\\r\\n\\r\\n'
+  exit 1
+fi
+printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
+""")
+        stuck = self.run_workflow([[]], contexts=[CODERABBIT, rr_stale, rr_pend], path=path)
+        self.assertFalse(stuck["result"]["ready"])
+        self.assertIn("Review record check is still pending", stuck["result"]["handBack"])
+        # 1 bot read + 1 initial record snapshot + 1 final forced record snapshot = 3 GraphQL calls (not 10).
+        self.assertEqual(self.polls(), 3)
+
+        # 2. A paginated check-runs response (Link: rel="next") must not suppress GraphQL even on 304.
+        reset_fake()
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pend]))
+        (self.fake / "q3.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pass]))
+        (self.fake / "etag.sh").write_text("""#!/bin/sh
+inm=""; prev=""; p=""
+for a in "$@"; do
+  if [ "$prev" = "-H" ]; then inm="$a"; fi
+  prev="$a"; p="$a"
+done
+if [ "$inm" = 'If-None-Match: "v1"' ]; then
+  printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: "v1"\\r\\n\\r\\n'
+  exit 1
+fi
+case "$p" in
+  *check-runs*) printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\nLink: <https://api.github.com/next>; rel="next"\\r\\n\\r\\n{}' ;;
+  *) printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}' ;;
+esac
+""")
+        paginated = self.run_workflow([[]], path=path)
+        self.assertTrue(paginated["result"]["ready"], paginated["result"])
+        self.assertEqual(self.polls(), 3)
+        self.assertEqual(len((self.fake / "rrsleeps").read_text().splitlines()), 1)
+
+        # 3. PR endpoint ETag change breaks 304 so MOVED is detected immediately instead of on attempt 9.
+        reset_fake()
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pend]))
+        moved_snap = json.loads(self.snapshot([], [CODERABBIT, rr_stale, rr_pend]))
+        moved_snap["data"]["node"]["headRefOid"] = "b" * 40
+        (self.fake / "q3.json").write_text(json.dumps(moved_snap))
+        (self.fake / "etag.sh").write_text("""#!/bin/sh
+inm=""; prev=""; p=""
+for a in "$@"; do
+  if [ "$prev" = "-H" ]; then inm="$a"; fi
+  prev="$a"; p="$a"
+done
+case "$p" in
+  */pulls/*)
+    c=$(( $(cat "$FAKE/etag.count" 2>/dev/null || echo 0) + 1 ))
+    echo "$c" > "$FAKE/etag.count"
+    if [ "$c" -ge 2 ]; then
+      printf 'HTTP/2.0 200 OK\\r\\nEtag: "v2"\\r\\n\\r\\n{}'
+      exit 0
+    fi ;;
+esac
+if [ "$inm" = 'If-None-Match: "v1"' ]; then
+  printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: "v1"\\r\\n\\r\\n'
+  exit 1
+fi
+printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
+""")
+        moved = self.run_workflow([[]], path=path)
+        self.assertFalse(moved["result"]["ready"])
+        self.assertIn("PR head or base moved", moved["result"]["handBack"])
+        self.assertEqual(self.polls(), 3)
+        self.assertEqual(len((self.fake / "rrsleeps").read_text().splitlines()), 1)
+
+        # 4. A transient GraphQL failure after a changed ETag still retries on the next poll despite 304s.
+        reset_fake()
+        (self.fake / "q2.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pend]))
+        (self.fake / "q3.json").write_text("")  # fails snapshot
+        (self.fake / "q4.json").write_text(self.snapshot([], [CODERABBIT, rr_stale, rr_pass]))
+        (self.fake / "etag.sh").write_text("""#!/bin/sh
+inm=""; prev=""; p=""
+for a in "$@"; do
+  if [ "$prev" = "-H" ]; then inm="$a"; fi
+  prev="$a"; p="$a"
+done
+case "$p" in
+  *check-runs*)
+    c=$(( $(cat "$FAKE/etag.count" 2>/dev/null || echo 0) + 1 ))
+    echo "$c" > "$FAKE/etag.count"
+    if [ "$c" -eq 2 ]; then
+      printf 'HTTP/2.0 200 OK\\r\\nEtag: "v2"\\r\\n\\r\\n{}'
+      exit 0
+    fi
+    if [ "$inm" = 'If-None-Match: "v2"' ]; then
+      printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: "v2"\\r\\n\\r\\n'
+      exit 1
+    fi ;;
+esac
+if [ "$inm" = 'If-None-Match: "v1"' ]; then
+  printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: "v1"\\r\\n\\r\\n'
+  exit 1
+fi
+printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
+""")
+        recovered = self.run_workflow([[]], path=path)
+        self.assertTrue(recovered["result"]["ready"], recovered["result"])
+        self.assertEqual(self.polls(), 4)
+        self.assertEqual(len((self.fake / "rrsleeps").read_text().splitlines()), 2)
+        (self.fake / "etag.sh").unlink(missing_ok=True)
 
     def test_handoff_renders_dispositions_escapes_prior_repeats_and_deep_failure(self) -> None:
         draft = self.head()
