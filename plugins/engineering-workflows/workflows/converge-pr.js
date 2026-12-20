@@ -35,6 +35,8 @@ const opusFirst = A.opusFirst === true
 if (opusFirst && !host) throw new Error('opusFirst requires the Codex workflow launcher')
 const requestExtra = A.deep === true || opusFirst
 const DEEP = host ? host.deep : 'Opus'
+// Claude Code's native runtime cannot read files; test_models.py keeps these aliases and efforts in step with models.json.
+const JUDGE = { model: 'opus', effort: 'high' }, SHELL = { model: 'sonnet', effort: 'low' }
 const scripts = host ? q(host.scripts) : '"$HOME/.claude/plugins/marketplaces/hashim-workflows/scripts"'
 const REVIEWER = `${scripts}/codex-review.js`
 const ops = `node ${scripts}/converge-ops.js`
@@ -62,7 +64,7 @@ async function opus(prompt, label, schema, phase) {
   if (saved[label]) return saved[label]
   try {
     const input = `${contract}\n${prompt}${host ? '' : `\n${WAITS}`}`
-    return saved[label] = must(await agent(input, { label, model: 'opus', effort: 'high', schema, phase }), label)
+    return saved[label] = must(await agent(input, { label, ...JUDGE, schema, phase }), label)
   } catch {
     interrupted = label
     throw new Error(`${label} interrupted`)
@@ -85,7 +87,7 @@ async function sh(label, cmd, phase) {
 Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
-Return its exit code and the last 6000 characters of its output.`, { label, model: 'sonnet', effort: 'low', schema: SH, phase }), label)
+Return its exit code and the last 6000 characters of its output.`, { label, ...SHELL, schema: SH, phase }), label)
 }
 // A shell step's output is cut to its last 6000 characters, so a step prints the first PAGE entries of a list and the rest
 // are read PAGE at a time.
@@ -150,7 +152,7 @@ const said = (c) => `${c.lines} non-test lines (${c.added} added, ${c.deleted} d
 
 let roundsUsed = 0, reviewedHead = null, carried = []
 let gatedHead = null, primaryReview = null, extraRequested = false, deepReviewCount = null, candidate = null
-let deepReviewer = opusFirst ? 'Claude Opus 5.5' : DEEP
+let deepReviewer = opusFirst ? host.risky : DEEP
 const fixed = [], rejected = [], followUps = [], history = [], bots = [], publishedCommits = [], rows = new Map()
 const cell = (v) => oneLine(v)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -257,10 +259,10 @@ const result = async (extra) => {
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER} ] || { echo "reviewer script not found: ${REVIEWER}"; exit 1; }
 [ -f ${scripts}/converge-ops.js ] || { echo "missing converge-ops.js"; exit 1; }
-command -v codex > /dev/null || ${host ? (host.resolveT3Target('sonnet') ? 'true' : 'false') : `node -e '
+command -v codex > /dev/null || ${host ? (host.resolveT3Target(SHELL.model) ? 'true' : 'false') : `node -e '
   const t3 = require("node:module").createRequire(process.argv[1])("./t3-delegate.js")
   const caps = t3.isAvailable() && t3.callToolSync("orchestrator_capabilities", {}).data
-  if (!t3.resolveTarget(caps, { driverKinds: ["codex"], model: t3.SOL })) process.exit(1)
+  if (!t3.resolveTarget(caps, { driverKinds: ["codex"], model: t3.model("reviewPrimary").id })) process.exit(1)
 ' ${REVIEWER} 2>/dev/null`} || { echo "codex is not installed"; exit 1; }
 set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && pr="$(gh api ${PR_API})" && u="$(jq -r .html_url <<<"$pr")" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
@@ -284,7 +286,7 @@ let risks = fetched.output.split('\n').flatMap((l) => {
   return w ? [{ severity: w[1], file: w[2], title: w[2] === 'prior review' || w[3].endsWith(` (${w[2]})`) ? w[3] : `${w[3]} (${w[2]})` }] : []
 })
 
-if (host && (requestExtra || risks.length) && !host.resolveT3Target('opus')) {
+if (host && (requestExtra || risks.length) && !host.resolveT3Target(JUDGE.model)) {
   const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
   if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: 0, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
 }

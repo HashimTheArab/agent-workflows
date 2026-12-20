@@ -49,10 +49,12 @@ Both hosts run [the same workflow](plugins/engineering-workflows/workflows/conve
 
 | Role | Claude Code | Codex |
 | --- | --- | --- |
-| Extra review, fixes, closure, arbitration | Opus, high | GPT-6.3 Astra, high |
-| Shell steps | Sonnet, low | Direct bash (Node) |
-| Independent review | GPT-6.2 Sol, high | GPT-6.2 Sol, high |
-| Independent review (usage-limit fallback) | Opus 5.5, then GPT-6.3 Astra if Opus also runs out | Opus 5.5, then GPT-6.3 Astra if Opus also runs out |
+| Extra review, fixes, closure, arbitration | Opus (`judge`) | Astra (first Codex model in `reviewFallback`) |
+| Shell steps | Sonnet (`shell`) | Direct bash (Node) |
+| Independent review | Sol (`reviewPrimary`) | Sol (`reviewPrimary`) |
+| Independent review (usage-limit fallback) | Opus, then Astra if Opus also runs out (`reviewFallback`) | Opus, then Astra if Opus also runs out (`reviewFallback`) |
+
+[`models.json`](models.json) is the single source for model IDs, efforts, labels and roles. To upgrade a model, edit its entry there; the scripts and review records follow, and [`scripts/test_models.py`](scripts/test_models.py) fails if a model version appears in any other shipped file or a role uses a `banned` model. Claude Code's native workflow cannot read files, so it passes each model's `claudeAlias` and the test checks those against the manifest. The scripts read the review roles; `plan`, `panel` and `coordinatorDefault` guide agents that choose models themselves. The coordinator defaults to whichever host runs the work. The `neon-lead` profile, which makes Gemini Neon the coordinator, is opt-in for people with a Gemini plan.
 
 In Codex, pass the workflow arguments as JSON on stdin from a clean, pushed PR worktree with a trusted gate command (replace the sample values for your change):
 
@@ -62,7 +64,7 @@ jq -n --arg wt "$PWD" \
   converge-pr
 ```
 
-When the extra review should use Opus if available, run the Codex launcher with `"opusFirst": true`. It adds an independent Opus 5.5 review and automatically uses GPT-6.3 Astra at high effort if Claude reports an exhausted usage limit. The review record names the model that answered. Use the Codex launcher from the start for this fallback, since Claude Code's native workflow can pause outside the script when its usage runs out.
+When the extra review should use Opus if available, run the Codex launcher with `"opusFirst": true`. It adds an independent `reviewRisky` (Opus) review and automatically uses Astra if Claude reports an exhausted usage limit. The review record names the model that answered. Use the Codex launcher from the start for this fallback, since Claude Code's native workflow can pause outside the script when its usage runs out.
 
 See [`delivery-loop/SKILL.md#review`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#review) for arguments, review selection, finding dispositions, and publication rules.
 
@@ -127,7 +129,7 @@ Keep these logs private and remove them when no longer needed.
 <summary>Codex runner permissions, sandboxes, and exit codes</summary>
 
 - Codex runs shell steps directly in Node and starts fresh `codex exec` sessions for AI steps with explicit sandbox modes: `read-only` for review and arbitration, `danger-full-access` for fixes and closure (so `git commit` and throwaway worktrees can write to `.git`), with one retry on untouched rate limits.
-- Independent reviews run through [`scripts/codex-review.js`](scripts/codex-review.js) (GPT-6.2 Sol primary, Claude Opus 5.5 fallback on usage limit).
+- Independent reviews run through [`scripts/codex-review.js`](scripts/codex-review.js) (`reviewPrimary` first, then `reviewFallback` on usage limits).
 - Inside T3 Code (`T3_ACP_MCP_NODE` or `T3_ACP_MCP_CALL`), [`scripts/t3-delegate.js`](scripts/t3-delegate.js) queries `orchestrator_capabilities` and routes `codex-review.js` and `converge-pr.js` model steps through T3 Code's enabled providers (such as `codexProxy` and `claudeProxy`) via `delegate_task`, falling back to the standalone CLIs outside T3 Code or when `AGENT_WORKFLOWS_NO_T3=1`.
 - Verify that standalone `codex exec` sessions can write to the worktree and `.git`, and that Node has access to the gate command, `git push`, network, and `gh`. Permissions granted only to the parent session do not carry over. If a step lacks access, report the missing permission and leave the PR open.
 - [`scripts/converge-pr.js`](scripts/converge-pr.js) prints JSON on stdout and exits `0` when ready, `1` on handoff, or `2` on a runner error.
@@ -148,8 +150,8 @@ Keep these logs private and remove them when no longer needed.
 
 - [`scripts/codex-review.js`](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
 - After a PR already has a `Clean head: <sha> from <base>` and a small CI, lint or bot fix moves `HEAD` linearly on the same merge base, run `node scripts/codex-review.js <base> --since <clean head> --pr <n> --done "<outcomes>"`. Up to 2 clean follow-up reviews of small deltas (`<=200` non-test lines) advance `Clean head:` in place while preserving the original review record; larger deltas, findings, rebases, merges, retargets or a 3rd follow-up leave `Clean head:` unadvanced for the owner.
-- For a design or approach check, start with `node scripts/codex-review.js <base> --approach --done "<brief>"` on a clean checkout when the host permits standalone reviewers. Include a proposed design in the brief or commit the change locally. Opus 5.5 high runs first. Only a structured Opus error reporting a usage limit sends the same brief to GPT-6.3 Astra high. Each reviewer has five minutes by default, configurable with `--approach-timeout <seconds>`. A timeout, generic HTTP 429, log output or an unknown error leaves the check incomplete. Name the returned `reviewer` and summarize the `approach` outside the PR's review section. Keep any example review markers quoted. The independent review is still required.
-- Both hosts run GPT-6.2 Sol primary; `--opus-first` remains available for explicit Opus-first CLI runs (with GPT-6.3 Astra fallback on usage limit).
+- For a design or approach check, start with `node scripts/codex-review.js <base> --approach --done "<brief>"` on a clean checkout when the host permits standalone reviewers. Include a proposed design in the brief or commit the change locally. The `reviewRisky` model (Opus) runs first. Only a structured Opus error reporting a usage limit sends the same brief to Astra. Each reviewer has five minutes by default, configurable with `--approach-timeout <seconds>`. A timeout, generic HTTP 429, log output or an unknown error leaves the check incomplete. Name the returned `reviewer` and summarize the `approach` outside the PR's review section. Keep any example review markers quoted. The independent review is still required.
+- Both hosts run `reviewPrimary` (Sol) first; `--opus-first` remains available for explicit Opus-first CLI runs (with Astra fallback on usage limit).
 - Exit `75` means the detached worker is still active. Repeat the same command to collect its output. The cache includes the outcomes.
 - Use `converge-pr` for delivery, including small PRs.
 

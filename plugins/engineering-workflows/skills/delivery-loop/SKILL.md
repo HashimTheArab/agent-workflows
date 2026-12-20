@@ -74,8 +74,8 @@ Record the returned reviewer and recommendation when the check succeeds.
 
 ## Review
 
-Use the installed commands or run `node <marketplace>/scripts/<command>.js`. The default marketplace is
-`~/.codex/.tmp/marketplaces/hashim-workflows` in Codex or `~/.claude/plugins/marketplaces/hashim-workflows` in Claude Code.
+Use the installed commands or `node <marketplace>/scripts/<command>.js` (`~/.codex/.tmp/marketplaces/hashim-workflows` in Codex, `~/.claude/plugins/marketplaces/hashim-workflows` in Claude Code).
+Its `models.json` alone sets every model, effort and role; its `neon-lead` profile (Gemini Neon coordinates) is opt-in.
 
 - Pass `wt` (absolute path), `base` (target branch), `pr` (number), `gate` (trusted shell command) and
   `done` (current PR outcomes, one per line, including compatibility and acceptance checks). Put rationale

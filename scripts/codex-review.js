@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // codex-review <base> [--done <outcomes>] [--approach | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
-// Review the pushed, clean HEAD with Sol or, with --opus-first, Opus 5.5. Only usage limits trigger a fallback. Prints
-// {head, base, since, evidence, reviewer, risky, risk, counted, findings}; --approach checks a clean local commit with Opus 5.5
-// (quota-only Astra fallback) and prints {head, base, reviewer, approach}. --since and --pr also include handoff and beforeReply;
+// Review the pushed, clean HEAD with models.json's reviewPrimary or, with --opus-first, reviewRisky. Only usage limits
+// trigger a fallback along reviewFallback. Prints {head, base, since, evidence, reviewer, risky, risk, counted, findings};
+// --approach checks a clean local commit with reviewRisky (quota-only fallback to the last reviewFallback model) and
+// prints {head, base, reviewer, approach}. --since and --pr also include handoff and beforeReply;
 // reviewer names the one that ran, and counted leaves out only non-correctness P3s. --since reviews only what changed after that commit.
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
 // Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
@@ -14,22 +15,26 @@ const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-const { SOL: MODEL, ASTRA, OPUS } = t3
+const die = (code, msg) => { process.stderr.write(`${msg}\n`); process.exit(code) }
+// The chain's drivers are fixed (Codex, then Claude, then Codex); models.json picks each model.
+const { reviewPrimary, reviewRisky, reviewFallback: [CLAUDE_KEY, LAST_KEY] } = t3.ROLES
+const PRIMARY = t3.MODELS[reviewPrimary], RISKY = t3.MODELS[reviewRisky], CLAUDE = t3.MODELS[CLAUDE_KEY], LAST = t3.MODELS[LAST_KEY]
+if ([PRIMARY, RISKY, CLAUDE, LAST].map((m) => m?.driver).join() !== 'codex,claudeAgent,claudeAgent,codex') die(2, 'models.json: reviewPrimary, reviewRisky and reviewFallback must be Codex, Claude and [Claude, Codex] models')
+const nick = (key) => key[0].toUpperCase() + key.slice(1)
 const NAMES = {
-  astra: `Codex (${ASTRA}, high, Opus was over its usage limit)`,
-  bothAstra: `Codex (${ASTRA}, high, Sol and Opus were over their usage limits)`,
-  codex: `Codex (${MODEL}, high)`,
-  opus: 'Claude Opus 5.5 (high)',
-  claude: `Claude Opus 5.5 (high; Codex was over its usage limit)`
+  astra: `Codex (${LAST.id}, ${LAST.effort}, ${nick(reviewRisky)} was over its usage limit)`,
+  bothAstra: `Codex (${LAST.id}, ${LAST.effort}, ${nick(reviewPrimary)} and ${nick(CLAUDE_KEY)} were over their usage limits)`,
+  codex: `Codex (${PRIMARY.id}, ${PRIMARY.effort})`,
+  opus: `${RISKY.label} (${RISKY.effort})`,
+  claude: `${CLAUDE.label} (${CLAUDE.effort}; Codex was over its usage limit)`
 }
-const models = new Map([[NAMES.codex, MODEL], [NAMES.astra, ASTRA], [NAMES.bothAstra, ASTRA], [NAMES.opus, OPUS], [NAMES.claude, OPUS]])
+const models = new Map([[NAMES.codex, PRIMARY.id], [NAMES.astra, LAST.id], [NAMES.bothAstra, LAST.id], [NAMES.opus, RISKY.id], [NAMES.claude, CLAUDE.id]])
 const SMALL_LINES = 50, FOLLOWUP_MAX_LINES = 200, FOLLOWUP_MAX_ROUNDS = 2
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
   ['*_test.*', '*.test.*', '*.spec.*', 'test_*.py', '*Test.*', '*Tests.*', '*.snap', '*.lock', '*.lockb', 'package-lock.json', 'pnpm-lock.yaml', 'go.sum', '*.pb.go', '*_pb2.py', '*.gen.*', '*.generated.*', '*_generated.*', '*.min.js'].map((f) => `**/${f}`))
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 const HISTORY = '<!-- codex-review:history:start -->', HISTORY_END = '<!-- codex-review:history:end -->'
-const die = (code, msg) => { process.stderr.write(`${msg}\n`); process.exit(code) }
 const run = (cmd, args, opts = {}) => {
   const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28, ...opts })
   if (r.status !== 0) die(2, `${cmd} ${args.join(' ')} failed: ${(r.stderr || r.error || '').toString().trim()}`)
@@ -176,9 +181,10 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (r.ok) t3Caps = r.data
     return t3Caps
   }
-  const runViaT3 = async ({ driverKinds, model, allowAnyDriver = false, name }) => {
+  const runViaT3 = async (m, name) => {
     const caps = await getT3Caps()
-    const target = caps && t3.resolveTarget(caps, { driverKinds, model, effort: 'high', allowAnyDriver })
+    const claude = m.driver === 'claudeAgent'
+    const target = caps && t3.resolveTarget(caps, { driverKinds: [m.driver], model: m.id, effort: m.effort, allowAnyDriver: claude })
     if (!target) return null
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
@@ -190,7 +196,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
         prompt,
         schema: REVIEW,
         role: o.approach ? 'design' : 'review',
-        title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${model})`,
+        title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${m.id})`,
         cwd: tree,
         readOnly: true,
         timeoutMs: processDeadline.timeout,
@@ -219,30 +225,30 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
       fs.writeFileSync(answer, JSON.stringify(res.result))
       return { result: res.result, timedOut: false, limited: false }
     }
-    const limited = !res.timedOut && res.status !== 'completed' && (model === OPUS
+    const limited = !res.timedOut && res.status !== 'completed' && (claude
       ? ['failed', 'error'].includes(res.status) && isClaudeUsageLimit(res.text || res.error)
       : limit.test(res.text || res.error || ''))
     return { result: null, timedOut: Boolean(res.timedOut), limited }
   }
-  const codex = async (model, name) => {
-    const viaT3 = await runViaT3({ driverKinds: ['codex'], model, name })
+  const codex = async (m, name) => {
+    const viaT3 = await runViaT3(m, name)
     if (viaT3) return viaT3
     const answer = at(`${name}.json`)
     fs.rmSync(answer, { force: true })
     const log = fs.openSync(at(`${name}.log`), 'w')
-    const c = spawnSync('codex', ['exec', '--ephemeral', '--sandbox', 'read-only', '-m', model, '-c', 'model_reasoning_effort="high"', '-C', tree, '--output-schema', at('schema.json'), '-o', answer, '--', prompt],
+    const c = spawnSync('codex', ['exec', '--ephemeral', '--sandbox', 'read-only', '-m', m.id, '-c', `model_reasoning_effort="${m.effort}"`, '-C', tree, '--output-schema', at('schema.json'), '-o', answer, '--', prompt],
       { stdio: ['ignore', 'ignore', log], ...processDeadline })
     fs.closeSync(log)
     const result = c.status === 0 ? usable(parse(read(answer))) : null
     return { result, timedOut: timedOut(c), limited: !result && limit.test(read(at(`${name}.log`))) }
   }
-  const opus = async () => {
-    const viaT3 = await runViaT3({ driverKinds: ['claudeAgent'], model: OPUS, allowAnyDriver: true, name: 'claude' })
+  const opus = async (m) => {
+    const viaT3 = await runViaT3(m, 'claude')
     if (viaT3) return viaT3
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
     // hooks and code-running tools, and dontAsk denies anything the git read rules below do not allow.
     const log = fs.openSync(at('claude.log'), 'w')
-    const c = spawnSync('claude', ['-p', '--model', OPUS, '--effort', 'high', '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
+    const c = spawnSync('claude', ['-p', '--model', m.id, '--effort', m.effort, '--output-format', 'json', '--no-session-persistence', '--json-schema', JSON.stringify(REVIEW),
       '--restricted', '--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob,Bash',
       '--allowedTools', 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(git status:*)', '--', prompt],
     { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', log], ...processDeadline })
@@ -252,15 +258,15 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const limited = !c.error && !c.signal && response?.is_error === true && isClaudeUsageLimit(response.result)
     return { result, timedOut: timedOut(c), limited }
   }
-  const primary = o.opusFirst ? await opus() : await codex(MODEL, 'codex')
+  const primary = o.opusFirst ? await opus(RISKY) : await codex(PRIMARY, 'codex')
   let reviewer = o.opusFirst ? 'opus' : 'codex'
   let review = primary
   if (primary.limited && treeClean()) {
     reviewer = o.opusFirst ? 'astra' : 'claude'
-    review = o.opusFirst ? await codex(ASTRA, reviewer) : await opus()
+    review = o.opusFirst ? await codex(LAST, reviewer) : await opus(CLAUDE)
     if (reviewer === 'claude' && review.limited && treeClean()) {
       reviewer = 'bothAstra'
-      review = await codex(ASTRA, 'astra')
+      review = await codex(LAST, 'astra')
     }
   }
   const r = review.result
@@ -272,7 +278,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (t3.isAvailable()) fs.writeFileSync(at('timed_out'), '3')
     return
   }
-  if (!r) die(3, `no usable review${primary.limited ? ` (${o.opusFirst ? 'Opus' : 'Sol'} was over its usage limit, ${reviewer === 'bothAstra' ? 'Opus and astra' : reviewer} also failed)` : ''}: ${dir}`)
+  if (!r) die(3, `no usable review${primary.limited ? ` (${nick(o.opusFirst ? reviewRisky : reviewPrimary)} was over its usage limit, ${reviewer === 'bothAstra' ? `${nick(CLAUDE_KEY)} and ${LAST_KEY}` : reviewer} also failed)` : ''}: ${dir}`)
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
@@ -282,7 +288,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 } else {
 ;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? OPUS : MODEL}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? RISKY.id : PRIMARY.id}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
