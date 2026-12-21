@@ -337,7 +337,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
   let usedSharedFallback = false
   const starting = (async () => {
     const first = await launch(readOnly ? { isolation: 'worktree' } : {})
-    if (!readOnly || !allowSharedFallback || first.ok || first.timedOut || !NON_GIT_WORKSPACE.test(String(first.error || ''))) return first
+    if (!readOnly || !allowSharedFallback || first.ok || first.timedOut || !first.rejected || !NON_GIT_WORKSPACE.test(String(first.error || ''))) return first
     usedSharedFallback = true
     return launch({})
   })()
@@ -353,7 +353,10 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
         return Boolean(late?.settled)
       }
       const { data } = startRes || {}
-      if (!data?.taskId) return true
+      if (!data?.taskId) {
+        if (!startRes?.rejected && onLateCancel) onLateCancel({ settled: false, taskId: '' })
+        return Boolean(startRes?.rejected)
+      }
       const res = callToolSync('task_cancel', { taskId: data.taskId, reason }, { env, timeout: 10000 })
       if (res.ok && res.data?.cancelled === true) return true
       for (let i = 0; i < 3; i++) {

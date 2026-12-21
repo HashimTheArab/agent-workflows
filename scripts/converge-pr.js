@@ -90,19 +90,46 @@ async function main() {
     return g.status === 0 ? g.stdout.trim() : ''
   })()
   const unsettledFile = gitDir ? path.join(gitDir, 'converge-unsettled.json') : ''
-  const recordUnsettled = (taskId = '') => {
-    if (unsettledFile) fs.writeFileSync(unsettledFile, JSON.stringify({ taskId }))
+  const readUnsettled = () => {
+    if (!unsettledFile || !fs.existsSync(unsettledFile)) return []
+    try {
+      const parsed = JSON.parse(fs.readFileSync(unsettledFile, 'utf8'))
+      if (Array.isArray(parsed?.tasks)) return parsed.tasks
+      if (parsed && typeof parsed === 'object' && 'taskId' in parsed) return [{ key: '', taskId: parsed.taskId || '' }]
+    } catch {}
+    return [{ key: '', taskId: '' }]
+  }
+  const writeUnsettled = (tasks) => {
+    if (!unsettledFile) return
+    if (!tasks.length) { fs.rmSync(unsettledFile, { force: true }); return }
+    fs.writeFileSync(unsettledFile, JSON.stringify({ tasks }))
+  }
+  const recordUnsettled = (taskId = '', key = '') => {
+    if (!unsettledFile) return
+    const tasks = readUnsettled().filter((t) => !(key && t.key === key) && !(taskId && t.taskId === taskId))
+    tasks.push({ key, taskId })
+    writeUnsettled(tasks)
+  }
+  const clearUnsettledKey = (key) => {
+    if (!unsettledFile || !key || !fs.existsSync(unsettledFile)) return
+    writeUnsettled(readUnsettled().filter((t) => t.key !== key))
   }
   const checkUnsettled = () => {
     if (!unsettledFile || !fs.existsSync(unsettledFile)) return
-    let pendingId = ''
-    try { pendingId = JSON.parse(fs.readFileSync(unsettledFile, 'utf8')).taskId || '' } catch {}
-    const settled = pendingId && t3.isAvailable() && (() => {
-      const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
-      return Boolean(st.ok && t3.isTaskDone(st.data))
-    })()
-    if (!settled) throw Object.assign(new Error(`previous T3 task ${pendingId || 'unknown'} in ${args.wt} has unconfirmed cancellation; retry once it settles`), { settled: false })
-    fs.rmSync(unsettledFile, { force: true })
+    const remaining = []
+    for (const entry of readUnsettled()) {
+      const pendingId = entry?.taskId || ''
+      const settled = pendingId && t3.isAvailable() && (() => {
+        const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
+        return Boolean(st.ok && t3.isTaskDone(st.data))
+      })()
+      if (!settled) remaining.push(entry)
+    }
+    writeUnsettled(remaining)
+    if (remaining.length) {
+      const ids = remaining.map((t) => t?.taskId || 'unknown').join(', ')
+      throw Object.assign(new Error(`previous T3 task(s) ${ids} in ${args.wt} have unconfirmed cancellation; retry once settled`), { settled: false })
+    }
   }
   checkUnsettled()
   const agent = async (prompt, { label, model, schema }) => {
@@ -120,7 +147,8 @@ async function main() {
       }
       if (t3Target) {
         checkUnsettled()
-        let retryTimer = null, signaled = false, errTail = ''
+        let retryTimer = null, signaled = false, errTail = '', lateSettled = false
+        const pendingKey = `${label}:${Date.now()}:${Math.random().toString(16).slice(2)}`
         const sigCleanup = () => { signaled = true; if (retryTimer) clearTimeout(retryTimer) }
         activeCleanups.add(sigCleanup)
         try {
@@ -140,10 +168,15 @@ async function main() {
               return () => activeCleanups.delete(fn)
             },
             onLateCancel: ({ settled, taskId }) => {
-              if (!settled) recordUnsettled(taskId)
+              if (settled) {
+                lateSettled = true
+                clearUnsettledKey(pendingKey)
+              } else {
+                recordUnsettled(taskId || '', pendingKey)
+              }
             },
           })
-          if (res.settled === false && (res.taskId || !res.timedOut)) recordUnsettled(res.taskId || '')
+          if (res.settled === false && !lateSettled) recordUnsettled(res.taskId || '', pendingKey)
           if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
           if (res.ok) return res.result
           errTail = res.text || res.error || ''

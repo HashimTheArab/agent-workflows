@@ -65,6 +65,9 @@ if tool == "delegate_task":
     if (fake / "slow-review").exists():
         time.sleep(float((fake / "slow-review").read_text()))
     if (fake / "drop-launch-reply").exists():
+        msg = (fake / "drop-launch-reply").read_text().strip()
+        if msg:
+            sys.stderr.write(msg + "\\n")
         sys.exit(1)
     if (fake / "mutate-parent").exists():
         Path("a.go").write_text("formatted")
@@ -1171,6 +1174,70 @@ t3.runTaskAsync({{
         )
         self.assertEqual(r5.returncode, 0, r5.stderr + r5.stdout)
         self.assertTrue(json.loads(r5.stdout)["ready"])
+
+    def test_concurrent_unsettled_tasks_and_unconfirmed_rejection_fail_closed(self) -> None:
+        # 1) Non-git wording on stderr from a crashed launcher (no MCP isError) must NOT trigger shared fallback.
+        (self.fake / "drop-launch-reply").write_text("not a git repository")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "crash-stderr"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual([c.get("isolation") for c in self.t3_calls()], ["worktree"])
+
+        # 2) cancel() during a pre-timeout lost launch reply must resolve False (unsettled), not True.
+        (self.fake / "slow-review").write_text("0.4")
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+let stop
+const p = t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 5000, pollMs: 100,
+  onCancelRegister: (fn) => {{ stop = fn; return () => {{}} }},
+}})
+setTimeout(() => stop('SIGTERM').then((s) => console.log(JSON.stringify({{ cancelSettled: s }}))), 100)
+p.then(() => {{}})
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertFalse(out["cancelSettled"])
+        (self.fake / "slow-review").unlink()
+        (self.fake / "drop-launch-reply").unlink()
+
+        # 3) Concurrent unsettled tasks in converge-unsettled.json: settling only one must still block resume.
+        args = self.prepare_workflow()
+        git_dir = Path(subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", "--absolute-git-dir"], text=True).strip())
+        # Create two recorded tasks: task-1 (still hanging) and task-2 (done).
+        for tid in ("task-1", "task-2"):
+            (self.fake / f"{tid}.req.json").write_text(json.dumps({
+                "title": "converge-pr: arbiter", "role": "review",
+                "target": {"providerInstanceId": "codexProxy", "model": PRIMARY["id"]},
+                "task": f"Work ONLY in {self.wt}. Use git.",
+            }))
+            (self.fake / f"{tid}.polls").write_text("2")
+        (self.fake / "hang").touch()
+        (git_dir / "converge-unsettled.json").write_text(json.dumps({
+            "tasks": [{"key": "a", "taskId": "task-1"}, {"key": "b", "taskId": "task-2"}],
+        }))
+        # Mark only task-1 as still active by keeping hang on, then check both remain; then drop hang and check clear.
+        r_block = subprocess.run(
+            ["node", str(CONVERGE_PR)], input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_block.returncode, 2, r_block.stderr)
+        self.assertIn("task-1, task-2", r_block.stderr)
+        # Keep task-1 active via polls=0 (<2) while task-2 completes (polls=2): task-2 clears, task-1 still blocks!
+        (self.fake / "hang").unlink()
+        (self.fake / "task-1.polls").write_text("0")
+        r_partial = subprocess.run(
+            ["node", str(CONVERGE_PR)], input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_partial.returncode, 2, r_partial.stderr)
+        self.assertIn("task-1", r_partial.stderr)
+        self.assertNotIn("task-2", r_partial.stderr)
+        remaining = json.loads((git_dir / "converge-unsettled.json").read_text())["tasks"]
+        self.assertEqual([t["taskId"] for t in remaining], ["task-1"])
 
 
 if __name__ == "__main__":
