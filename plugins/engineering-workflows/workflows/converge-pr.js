@@ -751,6 +751,9 @@ Return the exact checked head and one result per claim. For a revert confirm the
           const sameHead = await sh('check local state', `cd ${WTQ} && ${clean} && test "$(git rev-parse HEAD)" = ${before}`, phase)
           if (sameHead.exitCode === 0) {
             const reason = oneLine(fx.blockedReason || 'advisory bot threads deferred')
+            restoreRows()
+            candidate = null
+            if (saved[fxLabel]) saved[fxLabel].head = before
             const fallbackBy = new Map()
             for (const f of open) {
               fallbackBy.set(f.id, { id: f.id, correctness: Boolean(f.correctness), action: 'follow-up', reason })

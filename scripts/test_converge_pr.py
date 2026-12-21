@@ -634,6 +634,30 @@ signal.pause()
         self.assertFalse(blocked_p1["result"]["ready"])
         self.assertIn("bot fixer blocked: out of scope", blocked_p1["result"]["handBack"])
 
+        # Advisory bot fix fails gate on attempt 1, repair resets to baseline and returns blocked (empty head):
+        # stale candidate is cleared and a post-CI-failure checkpoint resumes cleanly.
+        draft = self.head()
+        gate_cmd = 'test "$(git log -1 --format=%s)" != bad-bot-fix'
+        fail_ci = {"__typename": "CheckRun", "id": "F1", "name": "ci", "status": "COMPLETED",
+                   "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        pass_ci = {**fail_ci, "conclusion": "SUCCESS"}
+        gate_blocked = self.run_workflow(
+            [[thread(1, "**Advisory refactor**")]], gate=gate_cmd, contexts=[CODERABBIT, fail_ci],
+            fixers={
+                "bot fixer": {"commit": True, "msg": "bad-bot-fix", "dispositions": [disp("B1", "fixed", test="t")]},
+                "bot fixer repair": {"reset": draft, "outcome": "blocked", "reason": "reverted advisory attempt", "head": ""},
+            },
+        )
+        self.assertFalse(gate_blocked["result"]["ready"])
+        self.assertNotIn("Local unpushed candidate:", gate_blocked["result"]["handoff"])
+        self.assertTrue(gate_blocked["result"]["resume"])
+        resumed_ok = self.run_workflow(
+            [[thread(1, "**Advisory refactor**")]], gate=gate_cmd, contexts=[CODERABBIT, pass_ci],
+            body=(self.fake / "body.md").read_text(),
+        )
+        self.assertTrue(resumed_ok["result"]["ready"], resumed_ok["result"])
+        self.assertNotIn("Local unpushed candidate:", resumed_ok["result"]["handoff"])
+
     def test_cosmetic_bot_nits_are_listed_after_triage(self) -> None:
         out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True,
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
