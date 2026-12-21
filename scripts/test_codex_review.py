@@ -343,8 +343,9 @@ echo "$c"'''))
             shutil.copy(SCRIPT.parent / f, checkout / "scripts")
         manifest = json.loads((SCRIPT.parents[1] / "models.json").read_text())
         roles = manifest["roles"]
+        effort = "low" if PRIMARY["effort"] == "xhigh" else "xhigh"
         # The primary's effort, then a fallback model, each change what a review would run.
-        for key, field, value in ((roles["reviewPrimary"], "effort", "xhigh"), (roles["reviewFallback"][-1], "id", "next-codex-model")):
+        for key, field, value in ((roles["reviewPrimary"], "effort", effort), (roles["reviewFallback"][-1], "id", "next-codex-model")):
             with self.subTest(change=f"{key}.{field}"):
                 before = len(self.calls())
                 manifest["models"][key][field] = value

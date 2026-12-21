@@ -10,9 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = json.loads((ROOT / "models.json").read_text(encoding="utf-8"))
 WORKFLOW = ROOT / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
-# A model family with a version, as in an ID ("<family>-6") or a label ("<Family> 5.5"), not a count ("Opus 3").
-_FAMILIES = "|".join([*MANIFEST["models"], *MANIFEST["banned"], "gpt", "claude", "gemini"])
-VERSIONED = re.compile(rf"\b(?:{_FAMILIES})(?:-\d+|[ ]\d+[.-]\d+)", re.I)
+# A versioned model name: a vendor and a number ("<Vendor> 4", "<vendor>-6"), or a family with an ID-style or
+# dotted version ("<family>-5", "<Family> 5.5"). A bare count ("Opus 3") is not one.
+_FAMILIES = "|".join([*MANIFEST["models"], *MANIFEST["banned"]])
+VERSIONED = re.compile(rf"\b(?:(?:gpt|claude|gemini)[- ]\d+|(?:{_FAMILIES})(?:-\d+|[ ]\d+[.-]\d+))", re.I)
 
 # The review chain as other tests expect it, so a models.json upgrade needs no test edits.
 _M, _R = MANIFEST["models"], MANIFEST["roles"]
@@ -61,12 +62,14 @@ class ModelsManifestTest(unittest.TestCase):
                 self.assertIsNone(banned.search(line), f"{f.relative_to(ROOT)}:{n}")
 
     def test_model_versions_live_only_in_manifest(self) -> None:
-        ids = [m["id"] for m in MANIFEST["models"].values()]
+        names = [n for m in MANIFEST["models"].values() for n in (m["id"], m["label"])]
+        for name in names:
+            self.assertIsNotNone(VERSIONED.search(name), f"the drift pattern misses {name}")
         for f in checked_files():
             for n, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 where = f"{f.relative_to(ROOT)}:{n}"
                 self.assertIsNone(VERSIONED.search(line), where)
-                self.assertFalse([i for i in ids if i in line], where)
+                self.assertFalse([i for i in names if i in line], where)
 
     def test_native_workflow_aliases_match_manifest(self) -> None:
         source = WORKFLOW.read_text(encoding="utf-8")
