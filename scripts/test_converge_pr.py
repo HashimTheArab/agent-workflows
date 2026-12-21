@@ -309,7 +309,8 @@ schema = json.loads(Path(arg("--output-schema")).read_text())
 check_schema(schema)
 props = schema["properties"]
 assert "exitCode" not in props, "shell steps should run directly in Node, not via codex exec"
-if model == "@PRIMARY.id@":
+if "risky" in props:
+    assert model == "@PRIMARY.id@" and arg("-c") == 'model_reasoning_effort="@PRIMARY.effort@"'
     assert arg("--sandbox") == "read-only"
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
     role = "review"
@@ -318,18 +319,8 @@ else:
     prompt = sys.stdin.read()
     assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
     assert "original outcome" in prompt
-    assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
-    if "findings" in props:
-        role = "deep"
-        assert arg("--sandbox") == "read-only"
-        first = not Path(os.environ["FAKE"], "deep-seen").exists()
-        Path(os.environ["FAKE"], "deep-seen").write_text("1")
-        head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
-        answer = dict(head=head, findings=[
-            dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
-            dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
-        ] if first else [])
-    elif "dispositions" in props:
+    if "dispositions" in props:
+        assert model == "@PRIMARY.id@" and arg("-c") == 'model_reasoning_effort="@PRIMARY.effort@"'
         role = "fixer"
         assert arg("--sandbox") == "danger-full-access"
         wt = Path(arg("-C"))
@@ -341,13 +332,26 @@ else:
             dict(id="D1.1", correctness=True, action="rejected", reason="not real", test="", causedBy=""),
             dict(id="D1.2", correctness=False, action="fixed", reason="fixed", test="t", causedBy=""),
         ])
+    elif "findings" in props:
+        assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
+        role = "deep"
+        assert arg("--sandbox") == "read-only"
+        first = not Path(os.environ["FAKE"], "deep-seen").exists()
+        Path(os.environ["FAKE"], "deep-seen").write_text("1")
+        head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+        answer = dict(head=head, findings=[
+            dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
+            dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+        ] if first else [])
     elif "results" in props:
+        assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
         role = "closure"
         assert arg("--sandbox") == "danger-full-access"
         ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
         head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
         answer = dict(head=head, preserved=True, evidence=["checked"], results=[dict(id=i, closed=True, reason="ok") for i in ids])
     elif "verdict" in props:
+        assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
         role = "arbiter"
         assert arg("--sandbox") == "read-only"
         flag = Path(os.environ["FAKE"], "arbiter-limited")
@@ -2109,7 +2113,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 4)
+        self.assertEqual(ident[0], 5)
         ident[0] = 2
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))

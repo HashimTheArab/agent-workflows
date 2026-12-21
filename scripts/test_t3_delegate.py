@@ -125,6 +125,10 @@ if tool == "task_status":
     cwd = m.group(1) if m else os.getcwd()
     if req["title"] == "converge-pr: fixer r1" and (fake / "fix").exists():
         subprocess.run(["git", "-C", cwd, "commit", "-q", "--allow-empty", "-m", "fix"], check=True)
+    if req["title"].startswith("converge-pr: closure") and (fake / "mutate-wt-on-closure").exists():
+        m_wt = re.search(r"Verify ([^\\n]+?) without changing it\\.", req["task"])
+        if m_wt:
+            Path(m_wt.group(1), "stray-closure.txt").write_text("mutated\\n")
     head = subprocess.check_output(["git", "-C", cwd, "rev-parse", "HEAD"], text=True).strip()
     if (fake / f"answer-{tid}.json").exists():
         body = (fake / f"answer-{tid}.json").read_text().replace("HEAD_SHA", head)
@@ -533,13 +537,16 @@ case "$1 $2" in
   "api -X") jq -j .body > "$FAKE/body.md"; date -u +%Y-%m-%dT%H:%M:%SZ ;;
   "api -i") : ;;
   "api repos/"*)
+    h="$(git -C "{self.tmp}/up.git" rev-parse refs/heads/work)"
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
-    jq -n --arg url "file://{self.tmp}/up.git/pull/1" --arg h "{pr_head}" --arg b "{self.base}" \\
+    jq -n --arg url "file://{self.tmp}/up.git/pull/1" --arg h "$h" --arg b "{self.base}" \\
       --arg body "$(cat "$FAKE/body.md" 2>/dev/null)" \\
       '{{html_url: $url, node_id: "PR_ID", body: $body, base: {{ref: "main", sha: $b, repo: {{full_name: "o/r"}}}},
         head: {{ref: "work", sha: $h, repo: {{full_name: "o/r", node_id: "REPO_ID"}}}}}}' |
       if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
-  "api graphql") jq -s . "$FAKE/threads.json" ;;
+  "api graphql")
+    h="$(git -C "{self.tmp}/up.git" rev-parse refs/heads/work)"
+    jq --arg h "$h" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h | [.]' "$FAKE/threads.json" ;;
 esac
 """)
         (self.bin / "gh").chmod(0o755)
@@ -579,6 +586,9 @@ esac
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertIn("stop before publishing", r.stdout, r.stderr)
         review, fixer, closure, repair = self.t3_calls()
+        self.assertEqual((fixer["target"]["providerInstanceId"], fixer["target"]["model"]), ("codexProxy", PRIMARY["id"]))
+        self.assertEqual((repair["target"]["providerInstanceId"], repair["target"]["model"]), ("codexProxy", PRIMARY["id"]))
+        self.assertEqual((closure["target"]["providerInstanceId"], closure["target"]["model"]), ("claudeProxy", RISKY["id"]))
         self.assertIn("Work ONLY in", review["task"])
         self.assertIn("Work ONLY in", fixer["task"])
         self.assertIn("Work ONLY in", repair["task"])
@@ -614,18 +624,34 @@ esac
         self.assertEqual(self.t3_calls(), [])
         self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
 
-    def test_missing_astra_runs_standalone_despite_t3_opus(self) -> None:
+    def test_missing_astra_uses_t3_opus_and_standalone_fallback_uses_codex_judge(self) -> None:
+        # 1) When T3 has claudeAgent Opus (even without Astra in T3), deep review routes through T3 Opus (no CLI needed).
         args = self.prepare_workflow()
+        self.without_clis()
         caps = json.loads((self.fake / "caps.json").read_text())
-        caps["providers"][1]["models"].pop(0)
+        caps["providers"][1]["models"].pop(0)  # remove Astra from codexProxy, keep Sol + claudeProxy Opus
+        (self.fake / "caps.json").write_text(json.dumps(caps))
+        (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
+        r1 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+        self.assertFalse((self.fake / "cli-called").exists())
+        self.assertEqual({(c["target"]["providerInstanceId"], c["target"]["model"]) for c in self.t3_calls()}, {
+            ("codexProxy", PRIMARY["id"]),
+            ("claudeProxy", RISKY["id"]),
+        })
+        # 2) When T3 lacks BOTH claudeAgent Opus AND codex Astra, standalone codex exec runs HOST_JUDGE (never Claude ID).
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        caps["providers"] = [caps["providers"][1]]  # Sol only, no claudeProxy
         (self.fake / "caps.json").write_text(json.dumps(caps))
         (self.bin / "codex").write_text("""#!/bin/sh
 echo "$*" > "$FAKE/cli-called"
 while [ "$1" != -o ]; do shift; done
 printf '{"head":"%s","findings":[]}\n' "$(git -C "$PWD" rev-parse HEAD)" > "$2"
 """)
-        r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.bin / "codex").chmod(0o755)
+        r2 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "done": "outcome two"}), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
         self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [PRIMARY["id"]])
         self.assertIn(f"-m {HOST_JUDGE['id']}", (self.fake / "cli-called").read_text())
 
@@ -663,8 +689,8 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         (self.bin / "codex").chmod(0o755)
         self.interrupt_workflow(args)
         calls = self.t3_calls()
-        self.assertEqual(calls[0]["target"]["providerInstanceId"], "codexProxy")
-        self.assertEqual(calls[0]["target"]["model"], HOST_JUDGE["id"])
+        self.assertEqual(calls[0]["target"]["providerInstanceId"], "claudeProxy")
+        self.assertEqual(calls[0]["target"]["model"], RISKY["id"])
         cancels = self.t3_cancels()
         self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
 
@@ -704,7 +730,7 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         pr_head = self.git("rev-parse", "HEAD")
         self.without_clis()
         (self.fake / "limit-once").touch()
-        (self.fake / f"limit-{HOST_JUDGE['id']}").write_text("HTTP 429 rate limit exceeded, retry-after 1s")
+        (self.fake / f"limit-{RISKY['id']}").write_text("HTTP 429 rate limit exceeded, retry-after 1s")
         (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
         r = subprocess.run(
             ["node", str(CONVERGE_PR)],
@@ -716,11 +742,11 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertTrue(out["ready"])
         self.assertEqual(out["reviewedHead"], pr_head)
         calls = self.t3_calls()
-        self.assertEqual(sorted(c["target"]["model"] for c in calls), sorted([PRIMARY["id"], HOST_JUDGE["id"], HOST_JUDGE["id"]]))
+        self.assertEqual(sorted(c["target"]["model"] for c in calls), sorted([PRIMARY["id"], RISKY["id"], RISKY["id"]]))
         self.assertIn("retrying once in 1s", r.stderr)
         self.assertEqual({(c["target"]["providerInstanceId"], c["target"]["model"]) for c in calls}, {
             ("codexProxy", PRIMARY["id"]),
-            ("codexProxy", HOST_JUDGE["id"]),
+            ("claudeProxy", RISKY["id"]),
         })
         self.assertIn(f"Clean head: {pr_head} from {self.base}", (self.fake / "body.md").read_text())
 
@@ -1167,10 +1193,12 @@ t3.runTaskAsync({{
         # Once the stuck fixer settles without mutating HEAD, resuming clears converge-unsettled.json and completes cleanly.
         (self.fake / "status-rate-limit-impl").unlink()
         (self.fake / "fail-cancel").unlink()
-        (self.fake / f"answer-{HOST_JUDGE['id']}.json").write_text(json.dumps({
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
             "outcome": "done", "reason": "not a bug", "head": "HEAD_SHA",
             "dispositions": [{"id": "C1.1", "correctness": False, "action": "rejected", "reason": "false positive", "test": "", "causedBy": ""}],
-            "verdict": "rejection-valid",
+        }))
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
+            "verdict": "rejection-valid", "reason": "confirmed",
         }))
         r5 = subprocess.run(
             ["node", str(CONVERGE_PR)],
@@ -1349,6 +1377,97 @@ t3.runTaskAsync({{
         (self.fake / "executed-model-all").unlink()
         self.assertEqual(r_sub.returncode, 1, r_sub.stderr + r_sub.stdout)
         self.assertIn("distinct second model", json.loads(r_sub.stdout)["handBack"])
+
+    def test_b2_semantic_roles_fallback_closure_immutability_and_checkpoint_identity(self) -> None:
+        # 1) Fixer runs Sol (execute), closure runs Opus (claudeProxy), and arbiter falls back Opus -> Astra on strict usage limit.
+        args = self.require_fix()
+        self.without_clis()
+        answer = json.loads((self.fake / "answer.json").read_text())
+        answer["findings"] = [
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "real bug", "scenario": "s"},
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 2, "title": "false alarm", "scenario": "s"},
+        ]
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        (self.fake / "fix").touch()
+        (self.fake / "answer-task-2.json").write_text(json.dumps({
+            "outcome": "done", "reason": "settled", "head": "HEAD_SHA",
+            "dispositions": [
+                {"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""},
+                {"id": "C1.2", "action": "rejected", "correctness": False, "test": "", "reason": "not real", "causedBy": ""},
+            ],
+        }))
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
+            "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+        }))
+        # Put a strict Claude usage limit on arbiter (after closure starts or via answer-task-4? Use limit-RISKY only on arbiter?
+        # Simpler: test arbiter fallback directly on a single rejected finding, and closure Opus in the same test!).
+        (self.fake / "answer-task-4.json").write_text(json.dumps({"verdict": "rejection-valid", "reason": "ok"}))
+        r1 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+        by_title = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in self.t3_calls()}
+        self.assertEqual(by_title["converge-pr: fixer r1"], ("codexProxy", PRIMARY["id"], "implementation"))
+        self.assertEqual(by_title["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
+        self.assertEqual(by_title["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))
+
+        # 2) Strict Claude usage limit on deep review falls back to Astra (codexProxy); non-limit Claude error does NOT fall back.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        for p in self.fake.glob("answer-task-*.json"):
+            p.unlink()
+        (self.fake / "fix").unlink(missing_ok=True)
+        answer["findings"] = []
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
+        (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
+        r2 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "deep": True, "done": "b2 fallback"}), cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+        deep_models = [c["target"]["model"] for c in self.t3_calls() if c["title"] == "converge-pr: deep review r1"]
+        self.assertEqual(deep_models, [RISKY["id"], HOST_JUDGE["id"]])
+        self.assertIn(f"{HOST_JUDGE['id']} 0", (self.fake / "body.md").read_text())
+
+        # Non-usage-limit Claude error must NOT fall back to Astra.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / f"limit-{RISKY['id']}").write_text("internal server error")
+        r3 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "deep": True, "done": "b2 no fallback"}), cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r3.returncode, 1, r3.stderr + r3.stdout)
+        deep_models_err = [c["target"]["model"] for c in self.t3_calls() if c["title"] == "converge-pr: deep review r1"]
+        self.assertEqual(deep_models_err, [RISKY["id"]])
+        # 3) Checkpoint identity includes roleConfig: removing claudeProxy between interruption and resume invalidates checkpoint.
+        self.assertTrue(json.loads(r3.stdout)["resume"])
+        caps = json.loads((self.fake / "caps.json").read_text())
+        caps["providers"] = [p for p in caps["providers"] if p["providerInstanceId"] != "claudeProxy"]
+        (self.fake / "caps.json").write_text(json.dumps(caps))
+        r3_resume = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "deep": True, "done": "b2 no fallback"}), cwd=self.wt, env=self.env, capture_output=True, text=True)
+        self.assertEqual(r3_resume.returncode, 1, r3_resume.stderr + r3_resume.stdout)
+        self.assertIn("same worktree, head, base", json.loads(r3_resume.stdout)["handBack"])
+        (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
+        (self.fake / "caps.json").write_text(json.dumps(DEFAULT_CAPS))
+
+        # 4) Closure mutating the worktree must be caught and rejected (verifyUntouched=true).
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        answer["findings"] = [{"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"}]
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        (self.fake / "fix").touch()
+        (self.fake / "mutate-wt-on-closure").touch()
+        (self.fake / "answer-task-2.json").write_text(json.dumps({
+            "outcome": "done", "reason": "fixed", "head": "HEAD_SHA",
+            "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""}],
+        }))
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
+            "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+        }))
+        r4 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "deep": False, "done": "b2 closure immutable"}), cwd=self.wt, env=self.env, capture_output=True, text=True)
+        (self.fake / "mutate-wt-on-closure").unlink(missing_ok=True)
+        (self.wt / "stray-closure.txt").unlink(missing_ok=True)
+        self.assertEqual(r4.returncode, 1, r4.stderr + r4.stdout)
+        self.assertIn("worktree changed during isolated-worktree task", r4.stderr)
 
 
 if __name__ == "__main__":

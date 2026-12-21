@@ -60,11 +60,11 @@ const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : '
 const WAITS = 'Limit each foreground wait to 4 minutes (Bash timeout 240000 ms for foreground calls only). Start anything that may take longer, such as the gate, once in the background without a 4-minute cap, then check on that same job in bounded 3–4 minute intervals (no rapid polling or sleep loops) until it finishes. Confirm its final exit status, never restart it merely because a wait expired, and never return while a job you still need is running.'
 // Completed roles are replayed only after a provider interruption on this exact worktree and request.
 let saved = {}, interrupted = ''
-async function opus(prompt, label, schema, phase) {
+async function opus(prompt, label, schema, phase, role = 'judge') {
   if (saved[label]) return saved[label]
   try {
     const input = `${contract}\n${prompt}${host ? '' : `\n${WAITS}`}`
-    return saved[label] = must(await agent(input, { label, ...JUDGE, schema, phase }), label)
+    return saved[label] = must(await agent(input, { label, role, ...JUDGE, schema, phase }), label)
   } catch {
     interrupted = label
     throw new Error(`${label} interrupted`)
@@ -275,7 +275,7 @@ const result = async (extra) => {
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER} ] || { echo "reviewer script not found: ${REVIEWER}"; exit 1; }
 [ -f ${scripts}/converge-ops.js ] || { echo "missing converge-ops.js"; exit 1; }
-command -v codex > /dev/null || ${host ? (host.resolveT3Target(SHELL.model) ? 'true' : 'false') : `node -e '
+command -v codex > /dev/null || ${host ? (host.canRunRoleInT3('execute') ? 'true' : 'false') : `node -e '
   const t3 = require("node:module").createRequire(process.argv[1])("./t3-delegate.js")
   const caps = t3.isAvailable() && t3.callToolSync("orchestrator_capabilities", {}).data
   if (!t3.resolveTarget(caps, { driverKinds: ["codex"], model: t3.model("reviewPrimary").id })) process.exit(1)
@@ -302,7 +302,7 @@ let risks = fetched.output.split('\n').flatMap((l) => {
   return w ? [{ severity: w[1], file: w[2], title: w[2] === 'prior review' || w[3].endsWith(` (${w[2]})`) ? w[3] : `${w[3]} (${w[2]})` }] : []
 })
 
-if (host && (requestExtra || risks.length) && !host.resolveT3Target(JUDGE.model)) {
+if (host && (requestExtra || risks.length) && !host.canRunRoleInT3('reviewRisky')) {
   const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
   if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: 0, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
 }
@@ -315,7 +315,7 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([4, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : [])])
+const identity = JSON.stringify([5, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : [])])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
@@ -407,7 +407,7 @@ try {
     const res = await opus(`Review PR ${PR} in ${WT}: git diff ${BASE}...${targetHead}. Read-only: never edit, commit or push. Return head: the full 40-char HEAD SHA ${targetHead} you reviewed, and findings. Check the outcomes against the code.
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
-A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review')
+A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review', 'reviewRisky')
     if (res.head !== targetHead) {
       delete saved['deep review r1']
       throw new Error(`deep review r1 reviewed ${res.head || 'unknown'}, expected ${targetHead}`)
@@ -432,6 +432,9 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       if (!dModel || !pModel) return 'extra review requires a distinct second model, but distinctness could not be established'
       if (pModel === dModel) {
         return `extra review requires a distinct second model, but the primary review already fell back to ${extraReviewer || DEEP}`
+      }
+      if (!parallelDeep && opusFirst && host.deepFallback && pModel === host.deepFallback) {
+        return `extra review requires a distinct second model, but the primary review already fell back to ${host.deepFallback}`
       }
       return ''
     }
@@ -537,10 +540,10 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       deepReviewer = second.reviewer
       dp = second.findings.map((f, i) => ({ ...f, scenario: `The full finding is .findings[${i}] in ${second.out}` }))
     } else {
-      deepReviewer = DEEP
       const deepRes = parallelDeep || await deepReview(cx.head)
       if (deepRes.head !== cx.head) throw new Error(`deep review r1 reviewed ${deepRes.head || 'unknown'}, expected ${cx.head}`)
-      const postDistinctProblem = sameModelHandBack(cx, saved.deepModel || host?.deep, DEEP)
+      deepReviewer = saved.deepModel || DEEP
+      const postDistinctProblem = sameModelHandBack(cx, saved.deepModel || host?.deep, deepReviewer)
       if (postDistinctProblem) {
         followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
         history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
@@ -559,7 +562,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   const arbiter = (f, reason, phase = 'Review', suffix = '') => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
 The implementer rejected it: ${reason}${NOTES}
-Check the code and every use the public contract allows. A single consumer cannot establish an API guarantee. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}${suffix}`, VERDICT, phase)
+Check the code and every use the public contract allows. A single consumer cannot establish an API guarantee. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}${suffix}`, VERDICT, phase, 'arbiter')
 
   // Up to two local fix attempts per batch; independent closure checks and arbiters judge the full cumulative diff.
   async function fixer(label, intro, open, phase) {
@@ -572,7 +575,7 @@ For each id pick one action. Only fix concrete defects. Simplification and style
 - follow-up: advisory only. Never for correctness or P0/P1.
 - reverted: ONLY undo a verified earlier fix from this run. Eligible IDs: ${fixed.map(f => f.id).join(', ') || 'none. Reverted is unavailable'}. Supply its exact ID in causedBy. Restoring the requested behavior from the draft counts as fixed.
 - rejected: not real; give concrete evidence.
-Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase)
+Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase, 'execute')
     if (fx.outcome !== 'done') return { handBack: `${label} blocked: ${fx.reason}` }
     if (!/^[0-9a-f]{40}$/.test(fx.head)) return { handBack: `${label} returned no head SHA`, retryable: true }
     const known = new Set(open.map((f) => f.id)), by = new Map()
@@ -599,7 +602,7 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       async () => claims.length ? opus(`Independently verify the entire candidate ${gatedHead} in ${WT}. Never edit, commit or push there.
 Read git diff ${before}..${gatedHead}, including every change outside the claims. Compare with the original draft ${cx.head}. Return exactly ${outcomes.length} short public evidence strings, one per requested line in order, including the concrete reason for any failure. No private details. Set preserved=false on uncertainty, unrelated edits, any new correctness risk for a permitted caller, an unrequested change of behavior, or a weakened check. Compare old assertions and fixtures even when the gate passed.
 Claims: ${JSON.stringify(claims.map(f => ({ ...f, ...by.get(f.id) })))}
-Return the exact checked head and one result per claim. For a revert confirm the named fix is completely undone and the regression gone. For a fix run the named test in a throwaway copy (git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}, remove after use), then restore the prior implementation from before and reproduce the assertion failure. Set closed=false for missing proof, build or setup failure, or a P2 fix adding state, a timer, flag, lock or layer. Cite a short reason without private details.`, `closure r${r}${suffix}`, CLOSURE, phase) : null,
+Return the exact checked head and one result per claim. For a revert confirm the named fix is completely undone and the regression gone. For a fix run the named test in a throwaway copy (git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}, remove after use), then restore the prior implementation from before and reproduce the assertion failure. Set closed=false for missing proof, build or setup failure, or a P2 fix adding state, a timer, flag, lock or layer. Cite a short reason without private details.`, `closure r${r}${suffix}`, CLOSURE, phase, 'closure') : null,
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase, suffix)),
     )
     const results = new Map((checked?.results || []).map(c => [c.id, c]))

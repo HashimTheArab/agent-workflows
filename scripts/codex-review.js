@@ -204,15 +204,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   }
   const parse = (text) => { try { return JSON.parse(text) } catch { return null } }
   const limit = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
-  const isClaudeUsageLimit = (raw) => {
-    if (typeof raw !== 'string' || !raw.trim()) return false
-    const trimmed = raw.trim()
-    const message = trimmed.replace(/ · resets [^\r\n]+$/i, '')
-    const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
-    const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
-    const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
-    return usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(trimmed)
-  }
+  const isClaudeUsageLimit = t3.isClaudeUsageLimit
   const processDeadline = o.approach
     ? { timeout: approachTimeout * 1000, killSignal: 'SIGKILL' }
     : { timeout: 3 * 3600000 }
