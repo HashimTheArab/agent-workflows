@@ -110,7 +110,11 @@ async function main() {
       if (!name.endsWith('.json')) continue
       const file = path.join(unsettledDir, name)
       let pendingId = ''
-      try { pendingId = JSON.parse(fs.readFileSync(file, 'utf8')).taskId || '' } catch {}
+      try {
+        pendingId = JSON.parse(fs.readFileSync(file, 'utf8')).taskId || ''
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue
+      }
       const settled = pendingId && t3.isAvailable() && (() => {
         const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
         return Boolean(st.ok && t3.isTaskDone(st.data))
