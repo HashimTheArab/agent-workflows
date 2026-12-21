@@ -107,6 +107,11 @@ class CodexReviewTest(unittest.TestCase):
         (self.fake / "prhead").write_text(head)
         return head
 
+    def push_empty_commit(self) -> None:
+        self.git("commit", "-q", "--allow-empty", "-m", "same blocked tree")
+        self.git("push", "-q", "origin", "main")
+        (self.fake / "prhead").write_text(self.git("rev-parse", "HEAD"))
+
     def answer(self, findings: list, risky: bool = False) -> None:
         (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "risky": risky, "risk": "none", "evidence": ["checked a.go"], "findings": findings}))
 
@@ -906,7 +911,7 @@ exec {real} "$@"
         self.assertEqual(r.returncode, 0, r.stderr)
         body = (self.fake / "body.md").read_text()
         self.assertIn("Rounds used: 1 of 1. Ready.", body)
-        self.assertIn("Follow-ups used: 1 of 2.", body)
+        self.assertIn("Follow-ups used: 0 of 2.", body)
         self.assertIn(f"Clean head: {fixed_head} from {self.base}", body)
         self.assertIn(f"> Follow-up review — {CODEX_NAME} reviewed {fixed_head} since {clean_head}", body)
         self.assertTrue(check(body, fixed_head, [self.base], str(self.wt))[0])
@@ -943,26 +948,90 @@ exec {real} "$@"
         self.assertEqual(shop.returncode, 2)
         self.assertIn("unresolved follow-up review", shop.stderr)
         self.assertEqual((self.fake / "body.md").read_text(), body1)
-        # Fixing the finding and re-reviewing since the clean head spends follow-up 2 and advances Clean head.
+        # Fixing the finding and re-reviewing since the clean head advances Clean head without spending blocker slot 2.
         (self.wt / "a.go").write_text("good fix\n")
         good_head = self.commit("good fix")
-        self.answer([])
+        self.answer([P2])  # Advisory non-correctness P2 does not block post-clean advancement.
         r2 = self.review("--since", clean_head, "--pr", "1")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         body2 = (self.fake / "body.md").read_text()
-        self.assertIn("Follow-ups used: 2 of 2.", body2)
+        self.assertIn("Follow-ups used: 1 of 2.", body2)
         self.assertIn(f"Clean head: {good_head} from {self.base}", body2)
         self.assertTrue(check(body2, good_head, [self.base], str(self.wt))[0])
         self.assertIn("P3 &#91;correctness&#93; lint fix dropped guard", json.loads(r2.stdout)["handoff"])
-        # A third post-clean follow-up is refused and hands back to the owner with handoff JSON.
-        (self.wt / "a.go").write_text("third tweak\n")
-        self.commit("third")
-        self.answer([])
+        # The unresolved prior blocker was passed explicitly into the reviewer prompt.
+        self.assertIn("lint fix dropped guard", (self.fake / "codex-args").read_text())
+        # Second blocker spends 2 of 2; a 3rd blocker is refused, while a clean terminal verification succeeds even at 2 of 2.
+        (self.wt / "a.go").write_text("bad fix 2\n")
+        self.commit("bad fix 2")
+        self.answer([{**P2, "correctness": True, "title": "second regression"}])
         r3 = self.review("--since", good_head, "--pr", "1")
-        self.assertEqual(r3.returncode, 2)
-        self.assertIn("used all 2 post-clean follow-up reviews", r3.stderr)
-        self.assertIn("Independent reviewer status", r3.stdout)
-        self.assertEqual((self.fake / "body.md").read_text(), body2)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        body3 = (self.fake / "body.md").read_text()
+        self.assertIn("Follow-ups used: 2 of 2.", body3)
+        self.assertIn(f"Clean head: {good_head} from {self.base}", body3)
+        # Empty commit with unchanged tree cannot launder the unresolved blocker.
+        self.push_empty_commit()
+        self.answer([])
+        launder = self.review("--since", good_head, "--pr", "1")
+        self.assertEqual(launder.returncode, 2)
+        self.assertIn("commit tree is unchanged", launder.stderr)
+        # Another blocking commit at 2 of 2 is refused with handoff JSON.
+        (self.wt / "a.go").write_text("bad fix 3\n")
+        third = self.commit("bad fix 3")
+        self.answer([{**P2, "severity": "P1", "title": "third blocker"}])
+        r4 = self.review("--since", good_head, "--pr", "1")
+        self.assertEqual(r4.returncode, 2)
+        self.assertIn("used all 2 post-clean follow-up reviews", r4.stderr)
+        self.assertIn("Independent reviewer status", r4.stdout)
+        body4 = (self.fake / "body.md").read_text()
+        self.assertEqual(body4.split(f"> Follow-up review — {CODEX_NAME} reviewed {third} since {good_head}")[0],
+                         body3.split("<!-- converge-pr:review:end -->")[0])
+        self.assertIn("> - [P1] third blocker", body4)
+        self.assertFalse(check(body4, third, [self.base], str(self.wt))[0])
+        replay = self.review("--since", good_head, "--pr", "1")
+        self.assertEqual(replay.returncode, 2)
+        self.assertEqual((self.fake / "body.md").read_text(), body4)
+        self.push_empty_commit()
+        self.answer([])
+        unchanged = self.review("--since", good_head, "--pr", "1")
+        self.assertEqual(unchanged.returncode, 2)
+        self.assertIn("commit tree is unchanged", unchanged.stderr)
+        self.assertEqual((self.fake / "body.md").read_text(), body4)
+        # Terminal clean verification of the repaired head succeeds even when Follow-ups used is already 2 of 2.
+        (self.wt / "a.go").write_text("final clean fix\n")
+        final_head = self.commit("final clean fix")
+        self.answer([])
+        (self.fake / "codex-args").unlink()
+        r5 = self.review("--since", good_head, "--pr", "1")
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        prompt = (self.fake / "codex-args").read_text()
+        self.assertIn("second regression", prompt)
+        self.assertIn("third blocker", prompt)
+        body5 = (self.fake / "body.md").read_text()
+        self.assertIn("Follow-ups used: 2 of 2.", body5)
+        self.assertIn(f"Clean head: {final_head} from {self.base}", body5)
+        self.assertTrue(check(body5, final_head, [self.base], str(self.wt))[0])
+
+    def test_unavailable_blocked_tree_prevents_clean_review(self) -> None:
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        clean = self.git("rev-parse", "HEAD")
+        (self.wt / "a.go").write_text("bad fix\n")
+        bad = self.commit("bad fix")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--since", clean, "--pr", "1").returncode, 0)
+        body = self.fake / "body.md"
+        missing = "f" * 40
+        blocked = body.read_text().replace(bad, missing)
+        self.push_empty_commit()
+        self.answer([])
+        for mode in (("--since", clean), ("--last",)):
+            with self.subTest(mode=mode):
+                body.write_text(blocked)
+                result = self.review(*mode, "--pr", "1")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(missing, result.stderr)
+                self.assertEqual(body.read_text(), blocked)
 
     def test_post_clean_followup_guards_size_ancestry_retarget_and_base_clean_head(self) -> None:
         clean_head = self.git("rev-parse", "HEAD")
@@ -1087,29 +1156,39 @@ exec {real} "$@"
         self.assertEqual(bypass.returncode, 2)
         self.assertIn("unresolved follow-up review", bypass.stderr)
         self.assertEqual((self.fake / "body.md").read_text(), body_bad)
-        # 2) Fix and advance with follow-up 2; late P1 blocker on that same head can revoke Clean head.
+        # 2) Fix and advance cleanly, then burn blocker 2; trailing whitespace on Follow-ups used must not reset the cap.
         (self.wt / "a.go").write_text("fix2\n")
         clean2 = self.commit("fix2")
         self.answer([])
         self.assertEqual(self.review("--since", clean1, "--pr", "1").returncode, 0)
         body_clean2 = (self.fake / "body.md").read_text()
         self.assertIn(f"Clean head: {clean2} from {self.base}", body_clean2)
-        self.assertIn("Follow-ups used: 2 of 2.", body_clean2)
-        # Trailing whitespace on Follow-ups used must not reset the cap.
-        (self.fake / "body.md").write_text(body_clean2.replace("Follow-ups used: 2 of 2.", "Follow-ups used: 2 of 2.   "))
+        self.assertIn("Follow-ups used: 1 of 2.", body_clean2)
+        (self.fake / "body.md").write_text(body_clean2.replace("Follow-ups used: 1 of 2.", "Follow-ups used: 2 of 2.   "))
         (self.wt / "a.go").write_text("fix3\n")
-        head3 = self.commit("fix3")
-        self.answer([])
+        self.commit("fix3")
+        self.answer([{**P2, "severity": "P1", "title": "still broken"}])
         self.assertEqual(self.review("--since", clean2, "--pr", "1").returncode, 2)
-        # Running whole-PR --last on head3 preserves Follow-ups used: 2 of 2. so a 3rd follow-up still fails.
+        # The capped blocker also prevents switching to --last until the fix is pushed.
+        self.answer([])
+        blocked = self.review("--pr", "1", "--last")
+        self.assertEqual(blocked.returncode, 2)
+        self.assertIn("unresolved follow-up review", blocked.stderr)
+        self.push_empty_commit()
+        unchanged = self.review("--pr", "1", "--last")
+        self.assertEqual(unchanged.returncode, 2)
+        self.assertIn("commit tree is unchanged", unchanged.stderr)
+        (self.wt / "a.go").write_text("repaired fix3\n")
+        head3 = self.commit("repaired fix3")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         body_after_whole = (self.fake / "body.md").read_text()
         self.assertIn("Follow-ups used: 2 of 2.", body_after_whole)
         self.assertIn(f"Clean head: {head3} from {self.base}", body_after_whole)
         (self.wt / "a.go").write_text("fix4\n")
         self.commit("fix4")
+        self.answer([{**P2, "severity": "P1", "title": "another blocker"}])
         self.assertEqual(self.review("--since", head3, "--pr", "1").returncode, 2)
-        # 3) Late blocker revokes a clean follow-up on the same head.
+        # 3) Late P1 blocker revokes a clean follow-up on the same head, while an advisory P2 does not.
         self.git("reset", "--hard", clean2)
         self.git("push", "-q", "--force", "origin", "main")
         (self.fake / "prhead").write_text(clean2)
@@ -1128,6 +1207,23 @@ exec {real} "$@"
         r_ambig = self.review("--since", clean2, "--pr", "1")
         self.assertEqual(r_ambig.returncode, 2)
         self.assertIn("ambiguous Clean head", r_ambig.stderr)
+
+    def test_post_clean_followup_caps_cumulative_lines_across_clean_edits(self) -> None:
+        clean_head = self.git("rev-parse", "HEAD")
+        wf_body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Rounds used: 1 of 1. Ready.\nClean head: {clean_head} from {self.base}\n<!-- converge-pr:review:end -->\n"
+        )
+        (self.fake / "body.md").write_text(wf_body)
+        (self.wt / "part1.go").write_text("x\n" * 120)
+        head1 = self.commit("part1")
+        self.answer([])
+        self.assertEqual(self.review("--since", clean_head, "--pr", "1").returncode, 0)
+        (self.wt / "part2.go").write_text("y\n" * 120)
+        self.commit("part2")
+        r_cum = self.review("--since", head1, "--pr", "1")
+        self.assertEqual(r_cum.returncode, 2)
+        self.assertIn("cumulative follow-up delta", r_cum.stderr)
 
 
 if __name__ == "__main__":
