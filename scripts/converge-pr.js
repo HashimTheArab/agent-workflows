@@ -84,6 +84,49 @@ async function main() {
     const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain'], { encoding: 'utf8' })
     return h.status === 0 && s.status === 0 ? `${h.stdout.trim()}\n${s.stdout}` : null
   }
+  const gitDir = (() => {
+    if (!args.wt) return ''
+    const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
+    return g.status === 0 ? g.stdout.trim() : ''
+  })()
+  const unsettledDir = gitDir ? path.join(gitDir, 'converge-unsettled') : ''
+  const entryPath = (key) => path.join(unsettledDir, `${String(key || 'task').replace(/[^a-zA-Z0-9._-]/g, '_')}.json`)
+  const recordUnsettled = (taskId = '', key = '') => {
+    if (!unsettledDir) return
+    fs.mkdirSync(unsettledDir, { recursive: true })
+    const target = entryPath(key || taskId || `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+    const tmp = `${target}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify({ key, taskId }))
+    fs.renameSync(tmp, target)
+  }
+  const clearUnsettledKey = (key) => {
+    if (!unsettledDir || !key) return
+    fs.rmSync(entryPath(key), { force: true })
+  }
+  const checkUnsettled = () => {
+    if (!unsettledDir || !fs.existsSync(unsettledDir)) return
+    const remaining = []
+    for (const name of fs.readdirSync(unsettledDir)) {
+      if (!name.endsWith('.json')) continue
+      const file = path.join(unsettledDir, name)
+      let pendingId = ''
+      try {
+        pendingId = JSON.parse(fs.readFileSync(file, 'utf8')).taskId || ''
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue
+      }
+      const settled = pendingId && t3.isAvailable() && (() => {
+        const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
+        return Boolean(st.ok && t3.isTaskDone(st.data))
+      })()
+      if (settled) fs.rmSync(file, { force: true })
+      else remaining.push(pendingId || 'unknown')
+    }
+    if (remaining.length) {
+      throw Object.assign(new Error(`previous T3 task(s) ${remaining.join(', ')} in ${args.wt} have unconfirmed cancellation; retry once settled`), { settled: false })
+    }
+  }
+  checkUnsettled()
   const agent = async (prompt, { label, model, schema }) => {
     if (!Object.hasOwn(models, model)) throw new Error(`Unknown model for ${label}: ${model}`)
     const { id, effort } = models[model]
@@ -98,7 +141,9 @@ async function main() {
         throw new Error(`${label} returned no usable result\nworktree changed before rate-limit retry`)
       }
       if (t3Target) {
-        let retryTimer = null, signaled = false, errTail = ''
+        checkUnsettled()
+        let retryTimer = null, signaled = false, errTail = '', lateSettled = false
+        const pendingKey = `${label}:${Date.now()}:${Math.random().toString(16).slice(2)}`
         const sigCleanup = () => { signaled = true; if (retryTimer) clearTimeout(retryTimer) }
         activeCleanups.add(sigCleanup)
         try {
@@ -117,14 +162,23 @@ async function main() {
               activeCleanups.add(fn)
               return () => activeCleanups.delete(fn)
             },
+            onLateCancel: ({ settled, taskId }) => {
+              if (settled) {
+                lateSettled = true
+                clearUnsettledKey(pendingKey)
+              } else {
+                recordUnsettled(taskId || '', pendingKey)
+              }
+            },
           })
+          if (res.settled === false && !lateSettled) recordUnsettled(res.taskId || '', pendingKey)
           if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
           if (res.ok) return res.result
           errTail = res.text || res.error || ''
-          throw new Error(`${label} failed (${res.status}: ${res.error})`)
+          throw Object.assign(new Error(`${label} failed (${res.status}: ${res.error})`), { settled: res.settled !== false })
         } catch (error) {
           const untouched = initial !== null && wtState() === initial
-          if (attempt === 0 && !signaled && untouched && LIMIT.test(errTail)) {
+          if (attempt === 0 && !signaled && error.settled !== false && untouched && LIMIT.test(errTail)) {
             const m = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
             const delayMs = Math.min(30, Math.max(1, Number(m?.[1] || 2))) * 1000
             console.error(`${label} hit rate limit; retrying once in ${delayMs / 1000}s`)

@@ -149,7 +149,11 @@ if (o['--now']) {
       if (exiting) return
       exiting = true
       Promise.allSettled([...activeCancels].map((fn) => fn(`interrupted by ${sig}`)))
-        .finally(() => { removeTree(); process.exit(sig === 'SIGINT' ? 130 : 143) })
+        .then((rs) => {
+          const unsettled = rs.some((r) => r.status !== 'fulfilled' || r.value === false) || fs.existsSync(at('unsettled'))
+          if (!unsettled) removeTree()
+        })
+        .finally(() => { process.exit(sig === 'SIGINT' ? 130 : 143) })
     })
   }
   function moveTree(from, to) {
@@ -222,6 +226,9 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (r.ok) t3Caps = r.data
     return t3Caps
   }
+  const recordUnsettled = (taskId = '') => {
+    fs.writeFileSync(at('unsettled'), JSON.stringify({ taskId }))
+  }
   const runViaT3 = async (m, name) => {
     const caps = await getT3Caps()
     const claude = m.driver === 'claudeAgent'
@@ -240,19 +247,29 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
         title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${m.id})`,
         cwd: tree,
         readOnly: true,
+        // Safe only here because codex-review runs inside its own detached git worktree and checks treeClean() + parent status.
+        allowSharedFallback: true,
         timeoutMs: processDeadline.timeout,
         validate: (v) => Boolean(usable(v)),
         onCancelRegister: (cancel) => {
           activeCancels.add(cancel)
           return () => activeCancels.delete(cancel)
         },
+        onLateCancel: ({ settled, taskId }) => {
+          if (!settled) recordUnsettled(taskId)
+          else if (!exiting) removeTree()
+        },
       })
     } finally {
       fs.rmSync(at('t3.active'), { force: true })
     }
+    if (res.settled === false && (res.taskId || !res.timedOut)) recordUnsettled(res.taskId || '')
+    if (res.isolation === 'shared-fallback') {
+      console.error(`t3-delegate: worktree isolation unavailable in non-git parent workspace; ran in detached review tree ${tree}`)
+    }
     const logLines = [
-      `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)}`,
-      `taskId=${res.taskId || ''} status=${res.status || ''} ok=${res.ok}`,
+      `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)} isolation=${res.isolation || ''}`,
+      `taskId=${res.taskId || ''} status=${res.status || ''} ok=${res.ok} settled=${res.settled}`,
       res.error ? `error=${res.error}` : '',
       res.text ? `--- summary ---\n${res.text}` : '',
     ].filter(Boolean).join('\n') + '\n'
@@ -260,16 +277,16 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     // A T3 child can still reach the original checkout by absolute path.
     const parent = spawnSync('git', ['-C', root, 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none'], { encoding: 'utf8' })
     if (!treeClean() || parent.status !== 0 || !parent.stdout.startsWith(`# branch.oid ${head}\n`) || /^[^#]/m.test(parent.stdout)) {
-      return { result: null, timedOut: res.timedOut, limited: false }
+      return { result: null, timedOut: res.timedOut, limited: false, unsettled: res.settled === false }
     }
     if (res.ok && res.result) {
       fs.writeFileSync(answer, JSON.stringify(res.result))
-      return { result: res.result, timedOut: false, limited: false }
+      return { result: res.result, timedOut: false, limited: false, unsettled: false }
     }
-    const limited = !res.timedOut && res.status !== 'completed' && (claude
+    const limited = !res.timedOut && res.status !== 'completed' && res.settled !== false && (claude
       ? ['failed', 'error'].includes(res.status) && isClaudeUsageLimit(res.text || res.error)
       : limit.test(res.text || res.error || ''))
-    return { result: null, timedOut: Boolean(res.timedOut), limited }
+    return { result: null, timedOut: Boolean(res.timedOut), limited, unsettled: res.settled === false }
   }
   const codex = async (m, name) => {
     const viaT3 = await runViaT3(m, name)
@@ -311,7 +328,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     }
   }
   const r = review.result
-  if (!r || !treeClean() || !moveTree(tree, idle)) removeTree()
+  if (!review.unsettled && (!r || !treeClean() || !moveTree(tree, idle))) removeTree()
   if (review.timedOut && (o.approach || t3.isAvailable())) {
     // The caller can report failure while a late launcher still owes us a task id.
     process.exitCode = 3
@@ -336,8 +353,28 @@ const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 
 fs.mkdirSync(dir, { recursive: true })
 const lock = acquire(at('lock'))
 const same = read(at('key')) === key
-if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
+const running = () => Boolean(read(at('pid')) && !read(at('exit')) && alive())
+if (running()) {
+  if (read(at('seen')) || read(at('timed_out')) === '3') {
+    const settleUntil = Date.now() + Math.min(30000, Number(o['--wait'] || 540) * 1000)
+    while (running() && Date.now() < settleUntil) await sleep(200)
+    if (running()) die(2, `previous review in ${dir} is still settling; retry once it exits`)
+  } else if (!same) {
+    die(2, `another review is running in ${dir}`)
+  }
+}
+if (fs.existsSync(at('unsettled'))) {
+  let pendingId = ''
+  try { pendingId = JSON.parse(read(at('unsettled'))).taskId || '' } catch {}
+  const settled = pendingId && t3.isAvailable() && (() => {
+    const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
+    return Boolean(st.ok && t3.isTaskDone(st.data))
+  })()
+  if (!settled) die(2, `previous T3 review task ${pendingId || 'unknown'} in ${dir} has unconfirmed cancellation; retry once it settles`)
+  fs.rmSync(at('unsettled'), { force: true })
+}
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
+  if (running()) die(2, `another review is running in ${dir}`)
   for (const f of ['exit', 'exit.tmp', 'timed_out', 't3.active', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
   const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })

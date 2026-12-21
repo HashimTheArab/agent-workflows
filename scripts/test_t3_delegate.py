@@ -50,7 +50,10 @@ if tool == "delegate_task":
     with calls.open("a") as f:
         f.write(json.dumps(payload) + "\\n")
     if (fake / "reject-worktree").exists() and payload.get("isolation") == "worktree":
-        emit("isolation: worktree requires a git repository", is_error=True)
+        if (fake / "slow-review").exists():
+            time.sleep(float((fake / "slow-review").read_text()))
+        msg = (fake / "reject-worktree").read_text().strip()
+        emit(msg if msg and msg != "1" else "isolation: worktree requires a git repository", is_error=True)
         sys.exit(0)
     seq_file = fake / "seq"
     n = int(seq_file.read_text()) + 1 if seq_file.exists() else 1
@@ -63,6 +66,11 @@ if tool == "delegate_task":
         time.sleep(0.6)
     if (fake / "slow-review").exists():
         time.sleep(float((fake / "slow-review").read_text()))
+    if (fake / "drop-launch-reply").exists():
+        msg = (fake / "drop-launch-reply").read_text().strip()
+        if msg:
+            sys.stderr.write(msg + "\\n")
+        sys.exit(1)
     if (fake / "mutate-parent").exists():
         Path("a.go").write_text("formatted")
     if (fake / "mutate-tree").exists():
@@ -80,12 +88,25 @@ if tool == "task_status":
     req = json.loads((fake / f"{tid}.req.json").read_text())
     model = req["target"]["model"]
     provider = req["target"]["providerInstanceId"]
+    if (fake / "status-rate-limit-impl").exists() and req["role"] == "implementation":
+        if polls == 1:
+            emit("rate limit 429; retry-after 1s", is_error=True)
+            sys.exit(0)
+        emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
+        sys.exit(0)
     if (fake / "hang").exists():
         (fake / "t3-started").write_text(tid)
         emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
         sys.exit(0)
     if polls < 2:
         emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
+        sys.exit(0)
+    if (fake / "pending-children-once").exists() and polls == 2:
+        emit({
+            "taskId": tid, "status": "completed", "latestTerminalStatus": "completed",
+            "workState": "result_available", "hasPendingChildRuns": True,
+            "providerInstanceId": provider, "model": model, "summary": "{}",
+        })
         sys.exit(0)
     if (fake / "slow-status").exists():
         time.sleep(1.2)
@@ -123,6 +144,12 @@ if tool == "task_status":
 if tool == "task_cancel":
     with (fake / "t3-cancels.jsonl").open("a") as f:
         f.write(json.dumps(payload) + "\\n")
+    if (fake / "ambiguous-cancel").exists():
+        emit({"taskId": payload["taskId"]})
+        sys.exit(0)
+    if (fake / "fail-cancel").exists():
+        emit({"taskId": payload["taskId"], "cancelled": False})
+        sys.exit(0)
     emit({"taskId": payload["taskId"], "cancelled": True})
     sys.exit(0)
 
@@ -772,6 +799,10 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.t3_calls()
         self.assertEqual([c.get("isolation") for c in calls], ["worktree", None])
+        log = next((self.wt / ".git" / "codex-review").glob("*/codex.log")).read_text()
+        self.assertIn("isolation=shared-fallback", log)
+        worker_log = next((self.wt / ".git" / "codex-review").glob("*/log")).read_text()
+        self.assertIn("worktree isolation unavailable", worker_log)
 
     def test_unfenced_final_null_does_not_reuse_fenced_draft(self) -> None:
         script = f"""
@@ -841,6 +872,412 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
             time.sleep(0.05)
         self.assertEqual((review / "exit").read_text().strip(), "0", (review / "log").read_text())
         self.assertEqual(json.loads((review / "out").read_text())["head"], self.head)
+
+    def test_is_task_done_waits_for_pending_children_even_when_result_available(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+console.log(JSON.stringify({{
+  pendingWithResult: t3.isTaskDone({{ status: 'completed', workState: 'result_available', hasPendingChildRuns: true }}),
+  waitingForChildren: t3.isTaskDone({{ status: 'completed', workState: 'waiting_for_children', hasPendingChildRuns: false }}),
+  workingCompleted: t3.isTaskDone({{ status: 'completed', workState: 'working', hasPendingChildRuns: false }}),
+  doneResult: t3.isTaskDone({{ status: 'completed', workState: 'result_available', hasPendingChildRuns: false }}),
+}}))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], text=True))
+        self.assertFalse(out["pendingWithResult"])
+        self.assertFalse(out["waitingForChildren"])
+        self.assertFalse(out["workingCompleted"])
+        self.assertTrue(out["doneResult"])
+        (self.fake / "pending-children-once").touch()
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(int((self.fake / "task-1.polls").read_text()), 3)
+
+    def test_read_only_isolation_fails_closed_on_worktree_errors_and_by_default(self) -> None:
+        # Even with allowSharedFallback (codex-review), an arbitrary worktree error must not retry in shared mode.
+        (self.fake / "reject-worktree").write_text("worktree creation failed: disk full")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual([c.get("isolation") for c in self.t3_calls()], ["worktree"])
+        # Default runTaskAsync (allowSharedFallback=false, used by converge-pr) never falls back to shared checkout.
+        (self.fake / "t3-calls.jsonl").unlink()
+        (self.fake / "reject-worktree").write_text("isolation: worktree requires a git repository")
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))}, readOnly: true,
+}}).then((res) => console.log(JSON.stringify(res)))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertFalse(out["ok"])
+        self.assertEqual([c.get("isolation") for c in self.t3_calls()], ["worktree"])
+
+    def test_polling_does_not_accelerate_near_timeout(self) -> None:
+        (self.fake / "hang").touch()
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 1100, pollMs: 400,
+}}).then((res) => console.log(JSON.stringify(res)))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertTrue(out["timedOut"])
+        self.assertTrue(out["settled"])
+        polls = int((self.fake / "task-1.polls").read_text())
+        self.assertLessEqual(polls, 4, f"polling accelerated near timeout: {polls} polls in 1.1s")
+
+    def test_timeout_retry_blocks_overlap_while_previous_worker_is_still_settling(self) -> None:
+        # Worker 1 times out at 1s while its late delegate_task launcher takes 7s; a fast retry with --wait 1 must
+        # refuse to overlap instead of spawning a second worker in the same directory.
+        (self.fake / "slow-review").write_text("7")
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        r1 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "4", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 3, r1.stderr)
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "1", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertIn("still settling", r2.stderr)
+        # Once worker 1 settles its late cancellation, a retry runs cleanly.
+        (self.fake / "slow-review").unlink()
+        r3 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "15", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(json.loads(r3.stdout)["approach"], "Keep it small.")
+        self.assertTrue(any(c["taskId"] == "task-1" for c in self.t3_cancels()))
+
+    def test_unconfirmed_cancellation_blocks_retry_until_task_settles_and_awaits_cancel(self) -> None:
+        # 1) Direct runTaskAsync: cancel() awaits verification and returns settled=False when task stays active.
+        (self.fake / "hang").touch()
+        (self.fake / "fail-cancel").touch()
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+let stop
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 10000, pollMs: 100,
+  onCancelRegister: (fn) => {{ stop = fn; return () => {{}} }},
+}}).then((res) => console.log(JSON.stringify(res)))
+setTimeout(() => stop('SIGTERM'), 250)
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertEqual(out["status"], "cancelled")
+        self.assertFalse(out["settled"])
+        # 2) codex-review: when timeout cancellation fails and task remains active, retry is refused until settled.
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "t3-cancels.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        r1 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "5", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 3, r1.stderr)
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertIn("unconfirmed cancellation", r2.stderr)
+        # Once the stuck task completes/settles, the retry clears the unsettled marker and succeeds.
+        (self.fake / "hang").unlink()
+        (self.fake / "fail-cancel").unlink()
+        r3 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "10", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(json.loads(r3.stdout)["approach"], "Keep it small.")
+        # 3) SIGTERM on a worker whose cancellation fails must preserve its checkout and persist unsettled marker.
+        (self.fake / "hang").touch()
+        (self.fake / "fail-cancel").touch()
+        (self.fake / "t3-started").unlink(missing_ok=True)
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        review_dir = common / "codex-review" / f"{self.head[:12]}-{self.base[:12]}"
+        review_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            ["node", str(CODEX_REVIEW), self.base, "--now", self.head],
+            cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 15
+            while time.time() < deadline and not (self.fake / "t3-started").exists():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue((self.fake / "t3-started").exists())
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        self.assertTrue((review_dir / "tree").exists(), "unsettled worker deleted active checkout on SIGTERM")
+        self.assertTrue((review_dir / "unsettled").exists(), "unsettled worker did not persist unsettled marker on SIGTERM")
+        (self.fake / "hang").unlink()
+        (self.fake / "fail-cancel").unlink()
+        r4 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        # 4) SIGTERM arriving AFTER launch timeout while late launcher is still alive must wait for late cancellation.
+        (self.fake / "t3-cancels.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / "slow-review").write_text("2.5")
+        (self.fake / "fail-cancel").touch()
+        (self.fake / "hang").touch()
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        app_dir = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['late-sig'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        proc2 = subprocess.Popen(
+            ["node", str(CODEX_REVIEW), self.base, "--now", self.head, "--approach", "--approach-timeout", "1", "--done", "late-sig"],
+            cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not (app_dir / "timed_out").exists():
+                if proc2.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue((app_dir / "timed_out").exists(), "worker did not hit launch timeout")
+            proc2.send_signal(signal.SIGTERM)
+            proc2.communicate(timeout=10)
+            self.assertEqual(proc2.returncode, 143)
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.communicate(timeout=5)
+            (self.fake / "slow-review").unlink(missing_ok=True)
+            (self.fake / "fail-cancel").unlink(missing_ok=True)
+            (self.fake / "hang").unlink(missing_ok=True)
+        self.assertTrue(any(c["taskId"] == "task-1" for c in self.t3_cancels()), self.t3_cancels())
+        self.assertTrue((app_dir / "unsettled").exists(), "post-timeout SIGTERM lost unsettled marker")
+        self.assertTrue((app_dir / "tree").exists(), "post-timeout SIGTERM deleted active checkout")
+
+    def test_lost_launch_reply_ambiguous_cancel_and_unsettled_converge_retry(self) -> None:
+        # 1) Ambiguous task_cancel reply (omitting cancelled: true) must verify status and return settled=False while active.
+        (self.fake / "hang").touch()
+        (self.fake / "ambiguous-cancel").touch()
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 300, pollMs: 100,
+}}).then((res) => console.log(JSON.stringify(res)))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertFalse(out["settled"])
+        (self.fake / "ambiguous-cancel").unlink()
+        (self.fake / "hang").unlink()
+
+        # 2) Lost late launcher reply (exits without taskId after timeout) must persist unsettled marker, keep tree, and block retry.
+        (self.fake / "slow-review").write_text("1.8")
+        (self.fake / "drop-launch-reply").touch()
+        r1 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "5", "--done", "lost-reply"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 3, r1.stderr)
+        common = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=self.wt, text=True).strip())
+        app_dir = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['lost-reply'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        deadline = time.time() + 10
+        while time.time() < deadline and not (app_dir / "exit").exists():
+            time.sleep(0.05)
+        self.assertTrue((app_dir / "unsettled").exists(), "lost launcher reply did not persist unsettled marker")
+        self.assertEqual(json.loads((app_dir / "unsettled").read_text())["taskId"], "")
+        self.assertTrue((app_dir / "tree").exists(), "lost launcher reply deleted active checkout")
+        (self.fake / "slow-review").unlink()
+        (self.fake / "drop-launch-reply").unlink()
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "lost-reply"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertIn("unconfirmed cancellation", r2.stderr)
+
+        # 2b) Lost launcher reply BEFORE timeout must also fail closed, persist unsettled, preserve tree, and block retry.
+        (self.fake / "drop-launch-reply").touch()
+        r2b = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "pre-timeout-lost"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2b.returncode, 3, r2b.stderr)
+        app_dir_pre = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['pre-timeout-lost'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        self.assertTrue((app_dir_pre / "unsettled").exists(), "pre-timeout lost reply did not persist unsettled marker")
+        self.assertTrue((app_dir_pre / "tree").exists(), "pre-timeout lost reply deleted active checkout")
+        (self.fake / "drop-launch-reply").unlink()
+        r2c = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "pre-timeout-lost"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2c.returncode, 2, r2c.stderr)
+        self.assertIn("unconfirmed cancellation", r2c.stderr)
+
+        # 3) converge-pr must NOT retry a rate-limited task_status error OR resume while the unsettled fixer is still active.
+        args = self.prepare_workflow()
+        args.pop("deep", None)
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / "answer.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "risky": False, "risk": "none", "evidence": ["checked"],
+            "findings": [{"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "boom"}],
+        }))
+        (self.fake / "status-rate-limit-impl").touch()
+        (self.fake / "fail-cancel").touch()
+        r3 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 1, r3.stderr + r3.stdout)
+        fixer_calls = [c for c in self.t3_calls() if c.get("title") == "converge-pr: fixer r1"]
+        self.assertEqual(len(fixer_calls), 1, f"converge-pr retried unsettled fixer: {fixer_calls}")
+        # Resume while the previous fixer is still unsettled must refuse immediately without launching another fixer.
+        r4 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r4.returncode, 2, r4.stderr + r4.stdout)
+        self.assertIn("unconfirmed cancellation", r4.stderr)
+        fixer_calls_after = [c for c in self.t3_calls() if c.get("title") == "converge-pr: fixer r1"]
+        self.assertEqual(len(fixer_calls_after), 1, f"resume launched overlapping fixer: {fixer_calls_after}")
+        # Once the stuck fixer settles without mutating HEAD, resuming clears converge-unsettled.json and completes cleanly.
+        (self.fake / "status-rate-limit-impl").unlink()
+        (self.fake / "fail-cancel").unlink()
+        (self.fake / f"answer-{HOST_JUDGE['id']}.json").write_text(json.dumps({
+            "outcome": "done", "reason": "not a bug", "head": "HEAD_SHA",
+            "dispositions": [{"id": "C1.1", "correctness": False, "action": "rejected", "reason": "false positive", "test": "", "causedBy": ""}],
+            "verdict": "rejection-valid",
+        }))
+        r5 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r5.returncode, 0, r5.stderr + r5.stdout)
+        self.assertTrue(json.loads(r5.stdout)["ready"])
+
+    def test_concurrent_unsettled_tasks_and_unconfirmed_rejection_fail_closed(self) -> None:
+        # 1) Non-git wording on stderr from a crashed launcher (no MCP isError) must NOT trigger shared fallback.
+        (self.fake / "drop-launch-reply").write_text("not a git repository")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "crash-stderr"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual([c.get("isolation") for c in self.t3_calls()], ["worktree"])
+
+        # 2) cancel() during a pre-timeout lost launch reply must resolve False (unsettled), not True.
+        (self.fake / "slow-review").write_text("0.4")
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+let stop
+const p = t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 5000, pollMs: 100,
+  onCancelRegister: (fn) => {{ stop = fn; return () => {{}} }},
+}})
+setTimeout(() => stop('SIGTERM').then((s) => console.log(JSON.stringify({{ cancelSettled: s }}))), 100)
+p.then(() => {{}})
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertFalse(out["cancelSettled"])
+        (self.fake / "slow-review").unlink()
+        (self.fake / "drop-launch-reply").unlink()
+
+        # 3) Concurrent unsettled tasks in converge-unsettled/: settling only one removes only its file.
+        args = self.prepare_workflow()
+        git_dir = Path(subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", "--absolute-git-dir"], text=True).strip())
+        unsettled_dir = git_dir / "converge-unsettled"
+        unsettled_dir.mkdir(parents=True, exist_ok=True)
+        # Create two recorded tasks: task-1 (still hanging) and task-2 (done).
+        for tid in ("task-1", "task-2"):
+            (self.fake / f"{tid}.req.json").write_text(json.dumps({
+                "title": "converge-pr: arbiter", "role": "review",
+                "target": {"providerInstanceId": "codexProxy", "model": PRIMARY["id"]},
+                "task": f"Work ONLY in {self.wt}. Use git.",
+            }))
+            (self.fake / f"{tid}.polls").write_text("2")
+            (unsettled_dir / f"{tid}.json").write_text(json.dumps({"key": tid, "taskId": tid}))
+        (self.fake / "hang").touch()
+        r_block = subprocess.run(
+            ["node", str(CONVERGE_PR)], input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_block.returncode, 2, r_block.stderr)
+        self.assertIn("task-1", r_block.stderr)
+        self.assertIn("task-2", r_block.stderr)
+        # Keep task-1 active via polls=0 (<2) while task-2 completes (polls=2): task-2 file is removed, task-1 stays!
+        (self.fake / "hang").unlink()
+        (self.fake / "task-1.polls").write_text("0")
+        r_partial = subprocess.run(
+            ["node", str(CONVERGE_PR)], input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_partial.returncode, 2, r_partial.stderr)
+        self.assertIn("task-1", r_partial.stderr)
+        self.assertNotIn("task-2", r_partial.stderr)
+        self.assertEqual(sorted(p.name for p in unsettled_dir.glob("*.json")), ["task-1.json"])
+
+        # 4) Late explicit MCP rejection after launch timeout confirms non-acceptance (settled=True) and does not block retries.
+        (unsettled_dir / "task-1.json").unlink(missing_ok=True)
+        # 5) Launcher spawn error (ENOENT) must settle cleanly without firing onLateCancel(settled=False).
+        bad_env = {**self.env, "T3_ACP_MCP_CALL": str(self.fake / "does-not-exist")}
+        spawn_script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+let late = 0
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 2000, onLateCancel: () => {{ late++ }},
+}}).then((res) => setTimeout(() => console.log(JSON.stringify({{ settled: res.settled, late }})), 100))
+"""
+        spawn_out = json.loads(subprocess.check_output(["node", "-e", spawn_script], env=bad_env, text=True))
+        self.assertTrue(spawn_out["settled"])
+        self.assertEqual(spawn_out["late"], 0)
+        (self.fake / "slow-review").write_text("1.5")
+        (self.fake / "reject-worktree").write_text("worktree creation failed: disk full")
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        r_late_rej = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "5", "--done", "late-reject"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_late_rej.returncode, 3, r_late_rej.stderr)
+        common = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=self.wt, text=True).strip())
+        app_dir_rej = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['late-reject'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        deadline = time.time() + 10
+        while time.time() < deadline and not (app_dir_rej / "exit").exists():
+            time.sleep(0.05)
+        self.assertFalse((app_dir_rej / "unsettled").exists(), "late explicit MCP rejection should settle cleanly")
+        (self.fake / "slow-review").unlink()
+        (self.fake / "reject-worktree").unlink()
+        r_late_retry = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "10", "--done", "late-reject"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_late_retry.returncode, 0, r_late_retry.stderr)
+        self.assertEqual(json.loads(r_late_retry.stdout)["approach"], "Keep it small.")
 
 
 if __name__ == "__main__":
