@@ -128,6 +128,8 @@ if tool == "task_status":
     head = subprocess.check_output(["git", "-C", cwd, "rev-parse", "HEAD"], text=True).strip()
     if (fake / f"answer-{tid}.json").exists():
         body = (fake / f"answer-{tid}.json").read_text().replace("HEAD_SHA", head)
+    elif req.get("title") == "converge-pr: deep review r1" and (fake / "answer-deep.json").exists():
+        body = (fake / "answer-deep.json").read_text().replace("HEAD_SHA", head)
     elif (fake / f"answer-{model}.json").exists():
         body = (fake / f"answer-{model}.json").read_text().replace("HEAD_SHA", head)
     else:
@@ -619,7 +621,7 @@ esac
         (self.bin / "codex").write_text("""#!/bin/sh
 echo "$*" > "$FAKE/cli-called"
 while [ "$1" != -o ]; do shift; done
-echo '{"findings":[]}' > "$2"
+printf '{"head":"%s","findings":[]}\n' "$(git -C "$PWD" rev-parse HEAD)" > "$2"
 """)
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -702,7 +704,7 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.without_clis()
         (self.fake / "limit-once").touch()
         (self.fake / f"limit-{HOST_JUDGE['id']}").write_text("HTTP 429 rate limit exceeded, retry-after 1s")
-        (self.fake / f"answer-{HOST_JUDGE['id']}.json").write_text(json.dumps({"findings": []}))
+        (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
         r = subprocess.run(
             ["node", str(CONVERGE_PR)],
             input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True,
@@ -713,7 +715,7 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertTrue(out["ready"])
         self.assertEqual(out["reviewedHead"], pr_head)
         calls = self.t3_calls()
-        self.assertEqual([c["target"]["model"] for c in calls], [PRIMARY["id"], HOST_JUDGE["id"], HOST_JUDGE["id"]])
+        self.assertEqual(sorted(c["target"]["model"] for c in calls), sorted([PRIMARY["id"], HOST_JUDGE["id"], HOST_JUDGE["id"]]))
         self.assertIn("retrying once in 1s", r.stderr)
         self.assertEqual({(c["target"]["providerInstanceId"], c["target"]["model"]) for c in calls}, {
             ("codexProxy", PRIMARY["id"]),
@@ -1278,6 +1280,53 @@ t3.runTaskAsync({{
         )
         self.assertEqual(r_late_retry.returncode, 0, r_late_retry.stderr)
         self.assertEqual(json.loads(r_late_retry.stdout)["approach"], "Keep it small.")
+
+    def test_parallel_r1_same_model_handback_and_dual_sigterm_cancel(self) -> None:
+        # 1) Non-opusFirst deep review runs codex r1 and deep review r1 in parallel, and still hands back if primary falls back to Astra.
+        args = {**self.prepare_workflow(), "deep": True}
+        (self.fake / f"limit-{PRIMARY['id']}").write_text("You've hit your usage limit.")
+        (self.fake / f"limit-{CLAUDE['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
+        (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
+        r = subprocess.run(
+            ["node", str(CONVERGE_PR)], input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        out = json.loads(r.stdout)
+        self.assertFalse(out["ready"])
+        self.assertIn("distinct second model", out["handBack"])
+        # 2) SIGTERM during parallel codex r1 || deep review r1 cancels BOTH active T3 tasks.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / f"limit-{PRIMARY['id']}").unlink(missing_ok=True)
+        (self.fake / f"limit-{CLAUDE['id']}").unlink(missing_ok=True)
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "t3-cancels.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / "hang").touch()
+        proc = subprocess.Popen(
+            ["node", str(CONVERGE_PR)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=self.wt, env=self.env, text=True,
+        )
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps({**args, "done": "outcome two"}))
+            proc.stdin.close()
+            deadline = time.time() + 15
+            while time.time() < deadline and len(self.t3_calls()) < 2:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(self.t3_calls()), 2, f"both parallel reviews should launch concurrently: {self.t3_calls()}")
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+            (self.fake / "hang").unlink(missing_ok=True)
+        cancelled_ids = {c["taskId"] for c in self.t3_cancels()}
+        self.assertEqual(cancelled_ids, {"task-1", "task-2"}, f"expected both parallel tasks cancelled, got {cancelled_ids}")
 
 
 if __name__ == "__main__":
