@@ -1644,7 +1644,9 @@ from pathlib import Path
 def arg(flag):
     return sys.argv[sys.argv.index(flag) + 1]
 model = arg("-m")
-if model == "@PRIMARY.id@":
+props = json.loads(Path(arg("--output-schema")).read_text())["properties"]
+assert model == "@PRIMARY.id@"
+if "risky" in props:
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
     Path(arg("-o")).write_text(json.dumps({
         "head": head, "risky": False, "risk": "none", "evidence": ["checked"],
