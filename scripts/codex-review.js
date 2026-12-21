@@ -43,14 +43,16 @@ const run = (cmd, args, opts = {}) => {
 }
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
-const prApiPath = (ref) => {
-  const url = String(ref || '').match(/^https:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#]|$)/)
-  if (url) return `repos/${url[1]}/${url[2]}/pulls/${url[3]}`
-  if (/^\d+$/.test(String(ref || ''))) return `repos/{owner}/{repo}/pulls/${ref}`
+const prApiTarget = (ref) => {
+  const url = String(ref || '').match(/^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#]|$)/)
+  if (url) return { host: url[1], path: `repos/${url[2]}/${url[3]}/pulls/${url[4]}` }
+  if (/^\d+$/.test(String(ref || ''))) return { host: '', path: `repos/{owner}/{repo}/pulls/${ref}` }
   die(2, `invalid PR identifier: ${ref}`)
 }
+const ghHostArgs = (host) => (host && host !== 'github.com' ? ['--hostname', host] : [])
 const readPrRest = (ref, { bestEffort = false } = {}) => {
-  const args = ['api', prApiPath(ref), '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha}']
+  const { host, path: apiPath } = prApiTarget(ref)
+  const args = ['api', ...ghHostArgs(host), apiPath, '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha}']
   if (bestEffort) {
     const r = spawnSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 28 })
     if (r.status !== 0) return null
@@ -59,7 +61,8 @@ const readPrRest = (ref, { bestEffort = false } = {}) => {
   return JSON.parse(run('gh', args))
 }
 const writePrBodyRest = (ref, bodyFile) => {
-  run('gh', ['api', '-X', 'PATCH', prApiPath(ref), '--input', '-'], {
+  const { host, path: apiPath } = prApiTarget(ref)
+  run('gh', ['api', ...ghHostArgs(host), '-X', 'PATCH', apiPath, '--input', '-'], {
     input: JSON.stringify({ body: fs.readFileSync(bodyFile, 'utf8') }),
   })
 }
@@ -400,8 +403,10 @@ if (t3.isAvailable() && worker > 1) {
     })
   }
 }
+const rawWait = o['--wait'] != null ? Number(o['--wait']) : 540
+if (!Number.isFinite(rawWait) || rawWait < 0) die(2, `invalid --wait: ${o['--wait']}`)
 const pollSteps = [250, 500, 1000, 2000]
-for (let poll = 0, until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exit')); poll++) {
+for (let poll = 0, until = Date.now() + rawWait * 1000; !read(at('exit')); poll++) {
   if (poll > 0) {
     const rem = until - Date.now()
     if (rem > 0) await sleep(Math.min(pollSteps[Math.min(poll - 1, pollSteps.length - 1)], rem))

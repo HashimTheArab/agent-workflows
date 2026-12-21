@@ -120,7 +120,9 @@ async function readAll(label, file, list, firstLines, n, fields, phase) {
     if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
     return xs
   }
-  const xs = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+  const initial = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+  // If the 6000-char shell tail truncated the initial page, discard the partial suffix and read cleanly from index 0.
+  const xs = initial.length === Math.min(n, PAGE) ? initial : []
   const slicer = `const fs = require('fs'), raw = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'))
 const isF = process.argv[2] === '.findings', list = isF ? (raw.findings || []) : raw
 const start = Number(process.argv[3]), budget = Number(process.argv[4])
@@ -128,7 +130,7 @@ const clip = (s, k) => Array.from(String(s || '')).slice(0, k).join('')
 let used = 0, i = start
 for (; i < list.length; i++) {
   const x = list[i]
-  const out = JSON.stringify(isF ? { severity: x.severity, correctness: x.correctness, file: x.file, line: x.line, title: clip(x.title, 120) } : { id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: x.file, line: x.line, title: clip(x.title, 80) })
+  const out = JSON.stringify(isF ? { severity: x.severity, correctness: x.correctness, file: clip(x.file, 260), line: x.line, title: clip(x.title, 120) } : { id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 260), line: x.line, title: clip(x.title, 80) })
   const bytes = Buffer.byteLength(out, 'utf8') + 1
   if (i > start && used + bytes > budget) break
   console.log(out)

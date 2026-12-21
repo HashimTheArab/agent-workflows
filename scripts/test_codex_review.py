@@ -40,10 +40,10 @@ sed "s/HEAD_SHA/$(git rev-parse HEAD)/" "$FAKE/answer.json" | jq -c '{is_error: 
 """
 GH = """#!/bin/sh
 echo "$*" >> "$FAKE/gh-calls"
-case "$1 $2" in
-  "api -X")
+case "$*" in
+  *"api "*"-X PATCH"*)
     jq -j .body > "$FAKE/body.md" ;;
-  "api repos/"*)
+  "api "*)
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
     jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" \\
       '{body: $b, head: {sha: $h}, base: {sha: $o}}' |
@@ -1259,11 +1259,17 @@ exec {real} "$@"
         r_bad = self.review("--pr", "not-a-pr")
         self.assertEqual(r_bad.returncode, 2)
         self.assertIn("invalid PR identifier", r_bad.stderr)
+        r_wait = self.review("--wait", "abc")
+        self.assertEqual(r_wait.returncode, 2)
+        self.assertIn("invalid --wait", r_wait.stderr)
         r_url = self.review("--pr", "https://github.com/acme/repo/pull/42")
         self.assertEqual(r_url.returncode, 0, r_url.stderr)
+        r_ghe = self.review("--pr", "https://ghe.example.com/acme/repo/pull/7")
+        self.assertEqual(r_ghe.returncode, 0, r_ghe.stderr)
         gh_calls = (self.fake / "gh-calls").read_text().splitlines()
         self.assertTrue(any("api repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
         self.assertTrue(any("api -X PATCH repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
+        self.assertTrue(any("api --hostname ghe.example.com repos/acme/repo/pulls/7" in c for c in gh_calls), gh_calls)
         self.assertFalse(any("pr view" in c or "pr edit" in c for c in gh_calls), gh_calls)
 
 
