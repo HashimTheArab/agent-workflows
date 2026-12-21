@@ -117,6 +117,20 @@ async function main() {
     }]
   }))
   const defaultDeepEntry = resolveRolePlan('reviewRisky').entries[0]
+  const gitDir = (() => {
+    if (!args.wt) return ''
+    const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
+    return g.status === 0 ? g.stdout.trim() : ''
+  })()
+  const readJson = (filePath) => {
+    if (!gitDir) throw new Error('gitDir unavailable for readJson')
+    const baseDir = fs.realpathSync(gitDir)
+    const resolved = fs.realpathSync(filePath)
+    if (resolved !== baseDir && !resolved.startsWith(`${baseDir}${path.sep}`)) {
+      throw new Error(`refusing to read JSON outside git directory: ${filePath}`)
+    }
+    return JSON.parse(fs.readFileSync(resolved, 'utf8'))
+  }
   const host = {
     scripts: __dirname,
     primary: t3.model('reviewPrimary').id,
@@ -126,6 +140,7 @@ async function main() {
     canRunRoleInT3,
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
+    readJson,
     sh: runShell,
   }
   const wtState = () => {
@@ -134,11 +149,6 @@ async function main() {
     const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' })
     return h.status === 0 && s.status === 0 ? `${h.stdout.trim()}\n${s.stdout}` : null
   }
-  const gitDir = (() => {
-    if (!args.wt) return ''
-    const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
-    return g.status === 0 ? g.stdout.trim() : ''
-  })()
   const unsettledDir = gitDir ? path.join(gitDir, 'converge-unsettled') : ''
   const entryPath = (key) => path.join(unsettledDir, `${String(key || 'task').replace(/[^a-zA-Z0-9._-]/g, '_')}.json`)
   const recordUnsettled = (taskId = '', key = '') => {
@@ -276,7 +286,7 @@ async function main() {
           fs.rmSync(dir, { recursive: true, force: true })
         }
         activeCleanups.add(cleanup)
-        let errTail = ''
+        let errTail = '', exitCode = null
         try {
           const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
           fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
@@ -293,6 +303,7 @@ async function main() {
           child.stdin.on('error', () => { if (child.pid) try { process.kill(-child.pid, 'SIGTERM') } catch {} })
           child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
           const [code, signal] = await once(child, 'close')
+          exitCode = code
           if (signal) signaled = true
           checkUntouched()
           if (code === 0) {
@@ -311,6 +322,9 @@ async function main() {
           }
           throw new Error(`${label} returned no usable result\n${error.message}`)
         } finally {
+          if (child?.pid && (signaled || exitCode !== 0)) {
+            try { process.kill(-child.pid, 'SIGTERM') } catch {}
+          }
           activeCleanups.delete(cleanup)
           fs.rmSync(dir, { recursive: true, force: true })
         }

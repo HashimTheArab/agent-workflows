@@ -205,7 +205,7 @@ function checks() {
   let last
   if (wait) quiet()
   for (let i = 0; i < attempts; i++) {
-    if (i) execFileSync('sleep', [String(wait ? 5 : i * 2)])
+    if (i) execFileSync('sleep', [String(wait ? (i === 1 ? 2 : i === 2 ? 3 : 5) : i * 2)])
     if (wait && last && i + 1 < attempts && quiet()) continue
     let data
     try { data = snapshot() } catch (e) {
