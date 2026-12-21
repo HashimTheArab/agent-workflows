@@ -359,10 +359,16 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
     })()
   }
   const unregister = onCancelRegister?.(cancel)
-  let polls = 0
+  let polls = 0, keepCancelRegistered = false
   try {
     const start = await starting
-    if (start.timedOut) return { ok: false, timedOut: true, settled: false, status: 'timed_out', error: start.error, text: '' }
+    if (start.timedOut) {
+      if (start.closed) {
+        keepCancelRegistered = true
+        start.closed.finally(() => { if (unregister) unregister() })
+      }
+      return { ok: false, timedOut: true, settled: false, status: 'timed_out', error: start.error, text: '' }
+    }
     if (!start.ok || !start.data?.taskId) {
       return { ok: false, timedOut: false, settled: true, status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
     }
@@ -402,7 +408,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       cur = polled.data
     }
   } finally {
-    if (unregister) unregister()
+    if (unregister && !keepCancelRegistered) unregister()
   }
 }
 

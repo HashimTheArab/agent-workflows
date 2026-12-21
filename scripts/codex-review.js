@@ -257,6 +257,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
         },
         onLateCancel: ({ settled, taskId }) => {
           if (!settled) recordUnsettled(taskId)
+          else if (!exiting) removeTree()
         },
       })
     } finally {

@@ -1018,6 +1018,39 @@ setTimeout(() => stop('SIGTERM'), 250)
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(r4.returncode, 0, r4.stderr)
+        # 4) SIGTERM arriving AFTER launch timeout while late launcher is still alive must wait for late cancellation.
+        (self.fake / "t3-cancels.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / "slow-review").write_text("2.5")
+        (self.fake / "fail-cancel").touch()
+        (self.fake / "hang").touch()
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        app_dir = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['late-sig'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        proc2 = subprocess.Popen(
+            ["node", str(CODEX_REVIEW), self.base, "--now", self.head, "--approach", "--approach-timeout", "1", "--done", "late-sig"],
+            cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not (app_dir / "timed_out").exists():
+                if proc2.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue((app_dir / "timed_out").exists(), "worker did not hit launch timeout")
+            proc2.send_signal(signal.SIGTERM)
+            proc2.communicate(timeout=10)
+            self.assertEqual(proc2.returncode, 143)
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.communicate(timeout=5)
+            (self.fake / "slow-review").unlink(missing_ok=True)
+            (self.fake / "fail-cancel").unlink(missing_ok=True)
+            (self.fake / "hang").unlink(missing_ok=True)
+        self.assertTrue(any(c["taskId"] == "task-1" for c in self.t3_cancels()), self.t3_cancels())
+        self.assertTrue((app_dir / "unsettled").exists(), "post-timeout SIGTERM lost unsettled marker")
+        self.assertTrue((app_dir / "tree").exists(), "post-timeout SIGTERM deleted active checkout")
 
 
 if __name__ == "__main__":
