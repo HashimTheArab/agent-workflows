@@ -6,7 +6,10 @@ const { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-const models = { opus: t3.ASTRA, sonnet: t3.SOL }
+// Codex cannot run Claude: the workflow's judge steps go to the first Codex model on the review fallback chain.
+const judge = [t3.ROLES.judge, ...t3.ROLES.reviewFallback].map((k) => t3.MODELS[k]).find((m) => m.driver === 'codex')
+// Keyed by the Claude aliases the workflow passes to agent().
+const models = { [t3.model('judge').claudeAlias]: judge, [t3.model('shell').claudeAlias]: t3.model('execute') }
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -73,20 +76,21 @@ async function main() {
     const res = await t3.callToolAsync('orchestrator_capabilities', {})
     if (res.ok) t3Caps = res.data
   }
-  const resolveT3Target = (model, effort) => t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model], effort })
-  const host = { scripts: __dirname, primary: t3.SOL, deep: models.opus, resolveT3Target, sh: runShell }
+  const resolveT3Target = (model) => t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model].id, effort: models[model].effort })
+  const host = { scripts: __dirname, primary: t3.model('reviewPrimary').id, deep: judge.id, risky: t3.model('reviewRisky').label, resolveT3Target, sh: runShell }
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
     const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain'], { encoding: 'utf8' })
     return h.status === 0 && s.status === 0 ? `${h.stdout.trim()}\n${s.stdout}` : null
   }
-  const agent = async (prompt, { label, model, effort, schema }) => {
+  const agent = async (prompt, { label, model, schema }) => {
     if (!Object.hasOwn(models, model)) throw new Error(`Unknown model for ${label}: ${model}`)
+    const { id, effort } = models[model]
     const readOnly = Boolean(schema.properties.findings || schema.properties.verdict)
     // workspace-write protects .git, blocking git commit (fixer) and git worktree add (closure).
     const sandboxArgs = readOnly ? ['--sandbox', 'read-only'] : ['--sandbox', 'danger-full-access']
-    const t3Target = resolveT3Target(model, effort)
+    const t3Target = resolveT3Target(model)
     const initial = wtState()
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0 && (initial === null || wtState() !== initial)) {
@@ -145,8 +149,8 @@ async function main() {
       try {
         const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
         fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
-        console.error(`${label} (${models[model]}, ${effort})${attempt ? ' [retry]' : ''}`)
-        child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', models[model],
+        console.error(`${label} (${id}, ${effort})${attempt ? ' [retry]' : ''}`)
+        child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', id,
           '-c', `model_reasoning_effort="${effort}"`, ...sandboxArgs,
           '--output-schema', spec, '-o', out, '-'], { stdio: ['pipe', 'ignore', 'pipe'], detached: true, timeout: 3 * 3600000 })
         child.stderr.setEncoding('utf8')

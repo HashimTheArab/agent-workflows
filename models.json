@@ -1,0 +1,24 @@
+{
+  "models": {
+    "sol": { "id": "gpt-6.2-sol", "driver": "codex", "effort": "high", "label": "GPT-6.2 Sol" },
+    "astra": { "id": "gpt-6.3-astra", "driver": "codex", "effort": "high", "label": "GPT-6.3 Astra" },
+    "opus": { "id": "claude-opus-5-5", "driver": "claudeAgent", "effort": "high", "label": "Claude Opus 5.5", "claudeAlias": "opus" },
+    "sonnet": { "id": "claude-sonnet-5-5", "driver": "claudeAgent", "effort": "low", "label": "Claude Sonnet 5.5", "claudeAlias": "sonnet" },
+    "neon": { "id": "gemini-4-neon", "driver": "antigravity", "effort": "high", "label": "Gemini 4 Neon" }
+  },
+  "roles": {
+    "execute": "sol",
+    "plan": "astra",
+    "reviewPrimary": "sol",
+    "reviewFallback": ["opus", "astra"],
+    "reviewRisky": "opus",
+    "judge": "opus",
+    "panel": ["opus", "astra", "neon"],
+    "shell": "sonnet",
+    "coordinatorDefault": "host"
+  },
+  "profiles": {
+    "neon-lead": { "coordinator": "neon", "backfillEfficiency": "neon" }
+  },
+  "banned": ["fable", "haiku"]
+}

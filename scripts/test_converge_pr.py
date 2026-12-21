@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
+from test_models import HOST_JUDGE, PRIMARY, fill
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
@@ -288,7 +289,7 @@ class ConvergeBotsTest(unittest.TestCase):
 
     def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
         codex = self.bin / "codex"
-        codex.write_text(r"""#!/usr/bin/env python3
+        codex.write_text(fill(r"""#!/usr/bin/env python3
 import json, os, re, subprocess, sys
 from pathlib import Path
 
@@ -308,7 +309,7 @@ schema = json.loads(Path(arg("--output-schema")).read_text())
 check_schema(schema)
 props = schema["properties"]
 assert "exitCode" not in props, "shell steps should run directly in Node, not via codex exec"
-if model == "gpt-6.2-sol":
+if model == "@PRIMARY.id@":
     assert arg("--sandbox") == "read-only"
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
     role = "review"
@@ -317,7 +318,7 @@ else:
     prompt = sys.stdin.read()
     assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
     assert "original outcome" in prompt
-    assert model == "gpt-6.3-astra" and arg("-c") == 'model_reasoning_effort="high"'
+    assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
     if "findings" in props:
         role = "deep"
         assert arg("--sandbox") == "read-only"
@@ -359,7 +360,7 @@ else:
 with Path(os.environ["FAKE"], "roles").open("a") as log:
     print(role, file=log)
 Path(arg("-o")).write_text(json.dumps(answer))
-""")
+"""))
         codex.chmod(0o755)
         claude = self.bin / "claude"
         claude.write_text("#!/bin/sh\necho 'claude should not run when Sol succeeds' >&2\nexit 1\n")
@@ -384,9 +385,9 @@ Path(arg("-o")).write_text(json.dumps(answer))
         self.assertTrue(json.loads(run.stdout)["ready"])
         final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         body = (self.fake / "body.md").read_text()
-        self.assertIn("gpt-6.3-astra 2", body)
+        self.assertIn(f"{HOST_JUDGE['id']} 2", body)
         self.assertIn(f"Clean head: {final_head} from {self.head('main')}", body)
-        self.assertIn("Codex (gpt-6.2-sol, high) 0", body)
+        self.assertIn(f"Codex ({PRIMARY['id']}, {PRIMARY['effort']}) 0", body)
 
         (self.bin / "gh").write_text("#!/bin/sh\necho 'network denied' >&2\nexit 1\n")
         denied = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
@@ -398,12 +399,12 @@ Path(arg("-o")).write_text(json.dumps(answer))
 
     def test_codex_host_sigterm_kills_active_codex_child_and_cleans_tmpdir(self) -> None:
         codex = self.bin / "codex"
-        codex.write_text(r"""#!/usr/bin/env python3
+        codex.write_text(fill(r"""#!/usr/bin/env python3
 import json, os, signal, subprocess, sys
 from pathlib import Path
 def arg(flag):
     return sys.argv[sys.argv.index(flag) + 1]
-if arg("-m") == "gpt-6.2-sol":
+if arg("-m") == "@PRIMARY.id@":
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
     Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "none", "evidence": ["checked"], "findings": []}))
     sys.exit(0)
@@ -412,7 +413,7 @@ tmp = Path(os.environ["FAKE"], "codex.started.tmp")
 tmp.write_text(json.dumps({"pid": os.getpid(), "dir": str(spec.parent)}))
 os.replace(tmp, Path(os.environ["FAKE"], "codex.started"))
 signal.pause()
-""")
+"""))
         codex.chmod(0o755)
         subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
         subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/main"], check=True, capture_output=True)
@@ -1632,13 +1633,13 @@ exec {shutil.which("git")} "$@"
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
         codex = self.bin / "codex"
-        codex.write_text(r"""#!/usr/bin/env python3
+        codex.write_text(fill(r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
 def arg(flag):
     return sys.argv[sys.argv.index(flag) + 1]
 model = arg("-m")
-if model == "gpt-6.2-sol":
+if model == "@PRIMARY.id@":
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
     Path(arg("-o")).write_text(json.dumps({
         "head": head, "risky": False, "risk": "none", "evidence": ["checked"],
@@ -1655,7 +1656,7 @@ else:
     (Path(arg("-C")) / "partial.txt").write_text("dirty\n")
 print("ERROR: 429 rate limit exceeded; retry-after 2s", file=sys.stderr)
 sys.exit(1)
-""")
+"""))
         codex.chmod(0o755)
         args = dict(wt=str(wt2), base="main", pr=1, gate="true", done="x")
         base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}

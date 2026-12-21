@@ -4,9 +4,12 @@
 // Outside T3 Code (or when no enabled T3 provider matches), callers fall back to
 // the standalone codex/claude CLIs.
 const crypto = require('node:crypto')
+const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 
-const SOL = 'gpt-6.2-sol', ASTRA = 'gpt-6.3-astra', OPUS = 'claude-opus-5-5'
+// models.json at the repo root is the only place model IDs, efforts and labels live.
+const { models: MODELS, roles: ROLES } = require(path.join(__dirname, '..', 'models.json'))
+const model = (role) => MODELS[ROLES[role]]
 const EFFORT_OPTION_IDS = ['reasoningEffort', 'effort', 'reasoning_effort', 'thought_level']
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'interrupted', 'timed_out'])
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -365,7 +368,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
 }
 
 module.exports = {
-  SOL, ASTRA, OPUS,
+  MODELS, ROLES, model,
   isAvailable,
   callToolSync,
   callToolAsync,
