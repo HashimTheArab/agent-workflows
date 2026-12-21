@@ -149,7 +149,11 @@ if (o['--now']) {
       if (exiting) return
       exiting = true
       Promise.allSettled([...activeCancels].map((fn) => fn(`interrupted by ${sig}`)))
-        .finally(() => { removeTree(); process.exit(sig === 'SIGINT' ? 130 : 143) })
+        .then((rs) => {
+          const unsettled = rs.some((r) => r.status !== 'fulfilled' || r.value === false) || fs.existsSync(at('unsettled'))
+          if (!unsettled) removeTree()
+        })
+        .finally(() => { process.exit(sig === 'SIGINT' ? 130 : 143) })
     })
   }
   function moveTree(from, to) {

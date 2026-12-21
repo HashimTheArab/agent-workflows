@@ -85,6 +85,8 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
       env: spec.env,
     })
     let stdout = '', stderr = '', done = false
+    let resolveClosed
+    const closed = new Promise((r) => { resolveClosed = r })
     const finish = (res) => {
       if (done) return
       done = true
@@ -94,16 +96,20 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
     const timer = setTimeout(() => {
       // A late launcher reply is the only way to cancel an accepted task.
       if (toolName !== 'delegate_task') try { child.kill('SIGTERM') } catch {}
-      finish({ ok: false, timedOut: true, error: `${toolName} timed out after ${timeout}ms` })
+      finish({ ok: false, timedOut: true, closed, error: `${toolName} timed out after ${timeout}ms` })
     }, timeout)
     timer.unref()
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
-    child.on('error', (err) => finish({ ok: false, error: err.message }))
+    child.on('error', (err) => {
+      resolveClosed({ settled: true, taskId: '' })
+      finish({ ok: false, error: err.message })
+    })
     child.on('close', (code) => {
       const reply = parseMcpOutput(stdout, stderr, code ?? 1)
+      let lateResult = { settled: true, taskId: reply.data?.taskId || '' }
       if (done && toolName === 'delegate_task' && reply.data?.taskId) {
         const taskId = reply.data.taskId
         const res = callToolSync('task_cancel', { taskId, reason: 'timed out' }, { env, timeout: 10000 })
@@ -112,8 +118,10 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
           const st = callToolSync('task_status', { taskId }, { env, timeout: 5000 })
           settled = Boolean(st.ok && isTaskDone(st.data))
         }
-        if (onLateCancel) onLateCancel({ settled, taskId })
+        lateResult = { settled, taskId }
+        if (onLateCancel) onLateCancel(lateResult)
       }
+      resolveClosed(lateResult)
       finish(reply)
     })
     if (spec.input !== undefined) {
@@ -332,7 +340,12 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
     cancelled = true
     return cancelPromise ||= (async () => {
       // A signal can arrive after T3 accepted the request but before it returned the id.
-      const { data } = await starting
+      const startRes = await starting
+      if (startRes?.timedOut && startRes.closed) {
+        const late = await startRes.closed
+        return Boolean(late?.settled)
+      }
+      const { data } = startRes || {}
       if (!data?.taskId) return true
       const res = callToolSync('task_cancel', { taskId: data.taskId, reason }, { env, timeout: 10000 })
       if (res.ok && res.data?.cancelled !== false) return true
@@ -341,6 +354,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
         const st = callToolSync('task_status', { taskId: data.taskId }, { env, timeout: 5000 })
         if (st.ok && isTaskDone(st.data)) return true
       }
+      if (onLateCancel) onLateCancel({ settled: false, taskId: data.taskId })
       return false
     })()
   }

@@ -984,6 +984,40 @@ setTimeout(() => stop('SIGTERM'), 250)
         )
         self.assertEqual(r3.returncode, 0, r3.stderr)
         self.assertEqual(json.loads(r3.stdout)["approach"], "Keep it small.")
+        # 3) SIGTERM on a worker whose cancellation fails must preserve its checkout and persist unsettled marker.
+        (self.fake / "hang").touch()
+        (self.fake / "fail-cancel").touch()
+        (self.fake / "t3-started").unlink(missing_ok=True)
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        review_dir = common / "codex-review" / f"{self.head[:12]}-{self.base[:12]}"
+        review_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            ["node", str(CODEX_REVIEW), self.base, "--now", self.head],
+            cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 15
+            while time.time() < deadline and not (self.fake / "t3-started").exists():
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue((self.fake / "t3-started").exists())
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        self.assertTrue((review_dir / "tree").exists(), "unsettled worker deleted active checkout on SIGTERM")
+        self.assertTrue((review_dir / "unsettled").exists(), "unsettled worker did not persist unsettled marker on SIGTERM")
+        (self.fake / "hang").unlink()
+        (self.fake / "fail-cancel").unlink()
+        r4 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
 
 
 if __name__ == "__main__":
