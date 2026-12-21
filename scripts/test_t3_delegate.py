@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+from test_models import CLAUDE, HOST_JUDGE, LAST, PRIMARY, RISKY, SHELL
+
 
 SCRIPTS = Path(__file__).resolve().parent
 T3_MOD = SCRIPTS / "t3-delegate.js"
@@ -142,8 +144,8 @@ DEFAULT_CAPS = {
             "driverKind": "codex",
             "canRunChildTask": True,
             "models": [
-                {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
-                {"id": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
+                {"id": HOST_JUDGE["id"], "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
+                {"id": PRIMARY["id"], "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
             ],
         },
         {
@@ -158,8 +160,8 @@ DEFAULT_CAPS = {
             "driverKind": "claudeAgent",
             "canRunChildTask": True,
             "models": [
-                {"id": "claude-opus-5-5", "options": [{"id": "effort", "values": ["low", "medium", "high"]}]},
-                {"id": "claude-sonnet-5-5", "options": [{"id": "effort", "values": ["low", "medium", "high"]}]},
+                {"id": CLAUDE["id"], "options": [{"id": "effort", "values": ["low", "medium", "high"]}]},
+                {"id": SHELL["id"], "options": [{"id": "effort", "values": ["low", "medium", "high"]}]},
             ],
         },
         {
@@ -167,7 +169,7 @@ DEFAULT_CAPS = {
             "driverKind": "antigravity",
             "canRunChildTask": True,
             "models": [
-                {"id": "claude-opus-5-5", "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]},
+                {"id": CLAUDE["id"], "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]},
             ],
         },
     ]
@@ -256,18 +258,18 @@ class T3DelegateTest(unittest.TestCase):
         script = f"""
 const t3 = require({json.dumps(str(T3_MOD))})
 const caps = {json.dumps(DEFAULT_CAPS)}
-const sol = t3.resolveTarget(caps, {{ driverKinds: ['codex'], model: 'gpt-6.2-sol', effort: 'high' }})
-const opus = t3.resolveTarget(caps, {{ driverKinds: ['claudeAgent'], model: 'claude-opus-5-5', effort: 'high', allowAnyDriver: true }})
+const sol = t3.resolveTarget(caps, {{ driverKinds: ['codex'], model: {json.dumps(PRIMARY["id"])}, effort: 'high' }})
+const opus = t3.resolveTarget(caps, {{ driverKinds: ['claudeAgent'], model: {json.dumps(CLAUDE["id"])}, effort: 'high', allowAnyDriver: true }})
 const noClaude = {{ providers: caps.providers.filter(p => p.providerInstanceId !== 'claudeProxy') }}
-const opusFallback = t3.resolveTarget(noClaude, {{ driverKinds: ['claudeAgent'], model: 'claude-opus-5-5', effort: 'high', allowAnyDriver: true }})
+const opusFallback = t3.resolveTarget(noClaude, {{ driverKinds: ['claudeAgent'], model: {json.dumps(CLAUDE["id"])}, effort: 'high', allowAnyDriver: true }})
 const extracted = t3.extractJson('Note {{bad}}\\n```json\\n{{"ok":true,"n":2}}\\n```', v => v.ok === true)
 console.log(JSON.stringify({{ sol, opus, opusFallback, extracted }}))
 """
         r = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
         out = json.loads(r.stdout)
-        self.assertEqual(out["sol"], {"providerInstanceId": "codexProxy", "driverKind": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "high"}})
-        self.assertEqual(out["opus"], {"providerInstanceId": "claudeProxy", "driverKind": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "high"}})
-        self.assertEqual(out["opusFallback"], {"providerInstanceId": "antigravity", "driverKind": "antigravity", "model": "claude-opus-5-5", "options": {"thought_level": "high"}})
+        self.assertEqual(out["sol"], {"providerInstanceId": "codexProxy", "driverKind": "codex", "model": PRIMARY["id"], "options": {"reasoningEffort": "high"}})
+        self.assertEqual(out["opus"], {"providerInstanceId": "claudeProxy", "driverKind": "claudeAgent", "model": CLAUDE["id"], "options": {"effort": "high"}})
+        self.assertEqual(out["opusFallback"], {"providerInstanceId": "antigravity", "driverKind": "antigravity", "model": CLAUDE["id"], "options": {"thought_level": "high"}})
         self.assertEqual(out["extracted"], {"ok": True, "n": 2})
 
     def test_omitted_models_do_not_claim_an_unlisted_model(self) -> None:
@@ -278,7 +280,7 @@ caps.providers[1].omittedModels = 10
 caps.providers[3].omittedModels = 10
 caps.providers[3].models = []
 const missing = t3.resolveTarget(caps, {{ driverKinds: ['codex'], model: 'missing' }})
-const opus = t3.resolveTarget(caps, {{ driverKinds: ['claudeAgent'], model: 'claude-opus-5-5', allowAnyDriver: true }})
+const opus = t3.resolveTarget(caps, {{ driverKinds: ['claudeAgent'], model: {json.dumps(CLAUDE["id"])}, allowAnyDriver: true }})
 console.log(JSON.stringify([missing, opus.providerInstanceId]))
 """
         self.assertEqual(json.loads(subprocess.check_output(["node", "-e", script])), [None, "antigravity"])
@@ -344,17 +346,17 @@ console.log(JSON.stringify([{{severity: 'P1'}}, {{severity: 'P1', extra: 1}}, {{
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["target"], {
             "providerInstanceId": "codexProxy",
-            "model": "gpt-6.2-sol",
-            "options": {"reasoningEffort": "high"},
+            "model": PRIMARY["id"],
+            "options": {"reasoningEffort": PRIMARY["effort"]},
         })
         self.assertEqual(calls[0]["role"], "review")
         v = json.loads(r.stdout)
-        self.assertEqual(v["reviewer"], "Codex (gpt-6.2-sol, high)")
+        self.assertEqual(v["reviewer"], f"Codex ({PRIMARY['id']}, {PRIMARY['effort']})")
         self.assertEqual(v["head"], self.head)
         self.assertIn(f"Clean head: {self.head} from {self.base}", (self.fake / "body.md").read_text())
 
     def test_codex_review_falls_back_from_codex_proxy_to_claude_proxy_on_usage_limit(self) -> None:
-        (self.fake / "limit-gpt-6.2-sol").write_text("You've hit your usage limit.")
+        (self.fake / f"limit-{PRIMARY['id']}").write_text("You've hit your usage limit.")
         r = subprocess.run(
             ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
             cwd=self.wt, env=self.env, capture_output=True, text=True,
@@ -363,9 +365,9 @@ console.log(JSON.stringify([{{severity: 'P1'}}, {{severity: 'P1', extra: 1}}, {{
         self.assertFalse((self.fake / "cli-called").exists())
         calls = self.t3_calls()
         self.assertEqual([c["target"]["providerInstanceId"] for c in calls], ["codexProxy", "claudeProxy"])
-        self.assertEqual([c["target"]["model"] for c in calls], ["gpt-6.2-sol", "claude-opus-5-5"])
+        self.assertEqual([c["target"]["model"] for c in calls], [PRIMARY["id"], CLAUDE["id"]])
         v = json.loads(r.stdout)
-        self.assertEqual(v["reviewer"], "Claude Opus 5.5 (high; Codex was over its usage limit)")
+        self.assertEqual(v["reviewer"], f"{CLAUDE['label']} ({CLAUDE['effort']}; Codex was over its usage limit)")
 
     def test_one_second_approach_polls_with_default_interval(self) -> None:
         del self.env["T3_DELEGATE_POLL_MS"]
@@ -424,24 +426,24 @@ t3.runTaskAsync({{ target: {{}}, prompt: 'check', schema: {{}}, timeoutMs: 1000 
         self.assertEqual(self.t3_cancels(), [{"taskId": "task-1", "reason": "timed out"}])
 
     def test_approach_check_uses_strict_usage_limit_fallback_under_t3(self) -> None:
-        (self.fake / "answer-gpt-6.3-astra.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        (self.fake / f"answer-{LAST['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
         # Generic 429 must NOT trigger Astra fallback under --approach.
-        (self.fake / "limit-claude-opus-5-5").write_text("API Error: 429 Too Many Requests")
+        (self.fake / f"limit-{RISKY['id']}").write_text("API Error: 429 Too Many Requests")
         r = subprocess.run(
             ["node", str(CODEX_REVIEW), self.base, "--approach", "--done", "brief"],
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(r.returncode, 3)
-        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["claude-opus-5-5"])
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [RISKY["id"]])
         # Strict usage-limit notice DOES fall back to Astra.
-        (self.fake / "limit-claude-opus-5-5").write_text("You've hit your limit · resets 7pm (UTC)")
+        (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
         r2 = subprocess.run(
             ["node", str(CODEX_REVIEW), self.base, "--approach", "--done", "brief 2"],
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
         v = json.loads(r2.stdout)
-        self.assertEqual(v["reviewer"], "Codex (gpt-6.3-astra, high, Opus was over its usage limit)")
+        self.assertEqual(v["reviewer"], f"Codex ({LAST['id']}, {LAST['effort']}, Opus was over its usage limit)")
         self.assertEqual(v["approach"], "Keep it small.")
 
     def test_parent_edit_invalidates_review(self) -> None:
@@ -589,8 +591,8 @@ echo '{"findings":[]}' > "$2"
 """)
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["gpt-6.2-sol"])
-        self.assertIn("-m gpt-6.3-astra", (self.fake / "cli-called").read_text())
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [PRIMARY["id"]])
+        self.assertIn(f"-m {HOST_JUDGE['id']}", (self.fake / "cli-called").read_text())
 
     def test_sigterm_during_primary_review(self) -> None:
         args = self.prepare_workflow()
@@ -627,7 +629,7 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.interrupt_workflow(args)
         calls = self.t3_calls()
         self.assertEqual(calls[0]["target"]["providerInstanceId"], "codexProxy")
-        self.assertEqual(calls[0]["target"]["model"], "gpt-6.3-astra")
+        self.assertEqual(calls[0]["target"]["model"], HOST_JUDGE["id"])
         cancels = self.t3_cancels()
         self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
 
@@ -667,8 +669,8 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         pr_head = self.git("rev-parse", "HEAD")
         self.without_clis()
         (self.fake / "limit-once").touch()
-        (self.fake / "limit-gpt-6.3-astra").write_text("HTTP 429 rate limit exceeded, retry-after 1s")
-        (self.fake / "answer-gpt-6.3-astra.json").write_text(json.dumps({"findings": []}))
+        (self.fake / f"limit-{HOST_JUDGE['id']}").write_text("HTTP 429 rate limit exceeded, retry-after 1s")
+        (self.fake / f"answer-{HOST_JUDGE['id']}.json").write_text(json.dumps({"findings": []}))
         r = subprocess.run(
             ["node", str(CONVERGE_PR)],
             input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True,
@@ -679,42 +681,42 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertTrue(out["ready"])
         self.assertEqual(out["reviewedHead"], pr_head)
         calls = self.t3_calls()
-        self.assertEqual([c["target"]["model"] for c in calls], ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-astra"])
+        self.assertEqual([c["target"]["model"] for c in calls], [PRIMARY["id"], HOST_JUDGE["id"], HOST_JUDGE["id"]])
         self.assertIn("retrying once in 1s", r.stderr)
         self.assertEqual({(c["target"]["providerInstanceId"], c["target"]["model"]) for c in calls}, {
-            ("codexProxy", "gpt-6.2-sol"),
-            ("codexProxy", "gpt-6.3-astra"),
+            ("codexProxy", PRIMARY["id"]),
+            ("codexProxy", HOST_JUDGE["id"]),
         })
         self.assertIn(f"Clean head: {pr_head} from {self.base}", (self.fake / "body.md").read_text())
 
     def test_opus_first_converge_records_astra_after_claude_usage_limit(self) -> None:
         args = {**self.prepare_workflow(), "deep": False, "opusFirst": True}
-        (self.fake / "limit-claude-opus-5-5").write_text("You've hit your limit · resets 7pm (UTC)")
+        (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt,
                            env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         result = json.loads(r.stdout)
         models = [c["target"]["model"] for c in self.t3_calls()]
-        self.assertEqual(models, ["gpt-6.2-sol", "claude-opus-5-5", "gpt-6.3-astra"])
+        self.assertEqual(models, [PRIMARY["id"], RISKY["id"], LAST["id"]])
         self.assertEqual(result["roundsUsed"], 1)
-        self.assertIn("Extra review: Codex (gpt-6.3-astra, high, Opus was over its usage limit)", result["handoff"])
-        self.assertIn("gpt-6.3-astra, high, Opus was over its usage limit", (self.fake / "body.md").read_text())
+        self.assertIn(f"Extra review: Codex ({LAST['id']}, {LAST['effort']}, Opus was over its usage limit)", result["handoff"])
+        self.assertIn(f"{LAST['id']}, {LAST['effort']}, Opus was over its usage limit", (self.fake / "body.md").read_text())
 
     def test_opus_first_converge_hands_back_on_other_claude_failure(self) -> None:
         args = {**self.prepare_workflow(), "opusFirst": True}
-        (self.fake / "limit-claude-opus-5-5").write_text("API Error: 429 Too Many Requests")
+        (self.fake / f"limit-{RISKY['id']}").write_text("API Error: 429 Too Many Requests")
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt,
                            env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
         result = json.loads(r.stdout)
-        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["gpt-6.2-sol", "claude-opus-5-5"])
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [PRIMARY["id"], RISKY["id"]])
         self.assertTrue(result["resume"])
         self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
 
     def test_extra_review_hands_back_when_primary_already_fell_back_to_astra(self) -> None:
         args = {**self.prepare_workflow(), "deep": True, "opusFirst": True}
-        (self.fake / "limit-gpt-6.2-sol").write_text("You've hit your usage limit.")
-        (self.fake / "limit-claude-opus-5-5").write_text("You've hit your limit · resets 7pm (UTC)")
+        (self.fake / f"limit-{PRIMARY['id']}").write_text("You've hit your usage limit.")
+        (self.fake / f"limit-{CLAUDE['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
         answer = json.loads((self.fake / "answer.json").read_text())
         answer["findings"] = [{"severity": "P3", "correctness": False, "file": "a.go", "line": 2, "title": "minor nit", "scenario": "s"}]
         (self.fake / "answer.json").write_text(json.dumps(answer))
@@ -723,7 +725,7 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
         result = json.loads(r.stdout)
         self.assertFalse(result["ready"])
-        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], ["gpt-6.2-sol", "claude-opus-5-5", "gpt-6.3-astra"])
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [PRIMARY["id"], CLAUDE["id"], LAST["id"]])
         self.assertIn("distinct second model", result["handBack"])
         self.assertIn("Sol and Opus were over their usage limits", result["handoff"])
         body = (self.fake / "body.md").read_text()
@@ -783,7 +785,7 @@ console.log(JSON.stringify({{ v1, v2, v3 }}))
 
     def test_retry_after_late_launch_timeout_runs_fresh_attempt(self) -> None:
         (self.fake / "slow-review").write_text("1.5")
-        (self.fake / "answer-claude-opus-5-5.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
         r1 = subprocess.run(
             ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
             cwd=self.wt, env=self.env, capture_output=True, text=True,

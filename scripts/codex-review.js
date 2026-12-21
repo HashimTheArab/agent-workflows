@@ -288,7 +288,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 } else {
 ;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${o.opusFirst ? RISKY.id : PRIMARY.id}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify((o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]).map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.

@@ -13,23 +13,25 @@ import unittest
 from pathlib import Path
 
 from review_record import check
+from test_models import CLAUDE as FALLBACK, LAST, PRIMARY, RISKY, fill
 
 
 SCRIPT = Path(__file__).resolve().parent / "codex-review.js"
 WORKFLOW = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
-CODEX_NAME, CLAUDE_NAME = "Codex (gpt-6.2-sol, high)", "Claude Opus 5.5 (high; Codex was over its usage limit)"
+CODEX_NAME = f"Codex ({PRIMARY['id']}, {PRIMARY['effort']})"
+CLAUDE_NAME = f"{FALLBACK['label']} ({FALLBACK['effort']}; Codex was over its usage limit)"
 # Answers with $FAKE/answer.json, HEAD_SHA replaced by the checkout's HEAD, and logs the directory it reviewed.
-CODEX = """#!/bin/sh
+CODEX = fill("""#!/bin/sh
 case " $* " in *" --ephemeral "*) ;; *) exit 1 ;; esac
 echo "$*" | tr '\n' ' ' >> "$FAKE/codex-args"
 while [ $# -gt 0 ]; do case "$1" in -m) model="$2"; shift ;; -o) o="$2"; shift ;; -C) c="$2"; shift ;; esac; shift; done
 echo "$c" >> "$FAKE/calls"
 echo "$model" >> "$FAKE/models"
-[ "$model" = gpt-6.3-astra ] || [ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
+[ "$model" = @LAST.id@ ] || [ ! -f "$FAKE/limit" ] || { echo "ERROR: $(cat "$FAKE/limit")" >&2; exit 1; }
 [ ! -f "$FAKE/sleep" ] || sleep "$(cat "$FAKE/sleep")"
 h="$(git -C "$c" rev-parse HEAD)"; [ ! -f "$FAKE/wrong" ] || h=0000
 sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
-"""
+""")
 # Answers like `claude -p --output-format json` with the same answer as structured_output, and logs its arguments.
 CLAUDE = """#!/bin/sh
 echo "$*" | tr '\\n' ' ' >> "$FAKE/claude-calls"; echo >> "$FAKE/claude-calls"
@@ -306,13 +308,13 @@ echo "$c"'''))
         del legacy["model"]
         cached.write_text(json.dumps(legacy))
         replay = self.review("--done", "show the requested value")
-        self.assertEqual(json.loads(replay.stdout).get("model"), "claude-opus-5-5")
+        self.assertEqual(json.loads(replay.stdout).get("model"), FALLBACK["id"])
         self.assertEqual(len(self.calls()), 1)  # no second Codex try against a limit
-        self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
+        self.assertIn(f"--model {FALLBACK['id']} --effort {FALLBACK['effort']}", self.claude_calls()[0])
         # The caller's settings, hooks and MCP servers never widen what the fallback may run.
         for flag in ("--restricted", "--strict-mcp-config", "--permission-mode dontAsk", "--tools Read,Grep,Glob,Bash"):
             self.assertIn(flag, self.claude_calls()[0])
-        self.assertIn("Claude Opus 5.5 (high; Codex was over its usage limit) reviewed", (self.fake / "body.md").read_text())
+        self.assertIn(f"{CLAUDE_NAME} reviewed", (self.fake / "body.md").read_text())
         # Any other Codex failure is no review; Claude does not stand in for it.
         (self.fake / "limit").write_text("stream disconnected")
         (self.wt / "a.go").write_text("c\n")
@@ -324,9 +326,27 @@ echo "$c"'''))
         self.assertEqual(json.loads(self.review().stdout)["reviewer"], CODEX_NAME)
         r = self.review("--opus-first", "--pr", "1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--model claude-opus-5-5 --effort high", self.claude_calls()[0])
-        self.assertIn("Claude Opus 5.5 (high) reviewed", (self.fake / "body.md").read_text())
+        self.assertIn(f"--model {RISKY['id']} --effort {RISKY['effort']}", self.claude_calls()[0])
+        self.assertIn(f"{RISKY['label']} ({RISKY['effort']}) reviewed", (self.fake / "body.md").read_text())
         self.assertEqual(len(self.calls()), 1)
+
+    def test_models_json_change_does_not_reuse_cached_review(self) -> None:
+        self.assertEqual(self.review().returncode, 0)
+        checkout = self.tmp / "checkout"
+        (checkout / "scripts").mkdir(parents=True)
+        for f in ("codex-review.js", "t3-delegate.js"):
+            shutil.copy(SCRIPT.parent / f, checkout / "scripts")
+        manifest = json.loads((SCRIPT.parents[1] / "models.json").read_text())
+        roles = manifest["roles"]
+        # The primary's effort, then a fallback model, each change what a review would run.
+        for key, field, value in ((roles["reviewPrimary"], "effort", "xhigh"), (roles["reviewFallback"][-1], "id", "next-codex-model")):
+            with self.subTest(change=f"{key}.{field}"):
+                before = len(self.calls())
+                manifest["models"][key][field] = value
+                (checkout / "models.json").write_text(json.dumps(manifest))
+                r = subprocess.run(["node", str(checkout / "scripts" / "codex-review.js"), self.base], cwd=self.wt, env=self.env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(self.calls()), before + 1)
 
     def test_approach_falls_back_before_push_without_counting_as_review(self) -> None:
         self.git("commit", "-q", "--allow-empty", "-m", "local")
@@ -337,8 +357,8 @@ echo "$c"'''))
         self.assertEqual(r.returncode, 0, r.stderr)
         result = json.loads(r.stdout)
         self.assertEqual(result["approach"], "Use the shared threshold")
-        self.assertIn("gpt-6.3-astra", result["reviewer"])
-        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.3-astra"])
+        self.assertIn(LAST["id"], result["reviewer"])
+        self.assertEqual((self.fake / "models").read_text().splitlines(), [LAST["id"]])
         brief = self.claude_calls()[0].split(" -- ", 1)[1].strip()
         self.assertIn(request[1], brief)
         self.assertEqual((self.fake / "codex-args").read_text().split(" -- ", 1)[1].strip(), brief)
@@ -362,7 +382,7 @@ echo "$c"'''))
         (self.tmp / "bin" / "claude").write_text("#!/bin/sh\nexec sleep 30\n")
         result = self.review("--approach", "--approach-timeout", "1", "--wait", "6", "--done", "goal")
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn("Claude Opus 5.5 (high) timed out after 1s", result.stderr)
+        self.assertIn(f"{RISKY['label']} ({RISKY['effort']}) timed out after 1s", result.stderr)
         self.assertEqual(self.calls(), [])
 
     def test_approach_recognizes_explicit_opus_limits(self) -> None:
@@ -373,7 +393,7 @@ echo "$c"'''))
                 (self.fake / "claude-fails").write_text(error)
                 result = self.review("--approach", "--done", error)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("gpt-6.3-astra", json.loads(result.stdout)["reviewer"])
+                self.assertIn(LAST["id"], json.loads(result.stdout)["reviewer"])
 
     def test_approach_requires_an_explicit_usage_limit(self) -> None:
         (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Use the shared threshold"}))
@@ -415,8 +435,8 @@ echo "$c"'''))
         (self.fake / "claude-fails").write_text("usage limit")
         r = self.review("--opus-first")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("gpt-6.3-astra", json.loads(r.stdout)["reviewer"])
-        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.3-astra"])
+        self.assertIn(LAST["id"], json.loads(r.stdout)["reviewer"])
+        self.assertEqual((self.fake / "models").read_text().splitlines(), [LAST["id"]])
 
     def test_review_uses_astra_after_both_usage_limits(self) -> None:
         (self.fake / "limit").write_text("You've hit your usage limit.")
@@ -424,10 +444,10 @@ echo "$c"'''))
         r = self.review()
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
-        self.assertEqual(out["model"], "gpt-6.3-astra")
+        self.assertEqual(out["model"], LAST["id"])
         self.assertIn("Sol and Opus were over their usage limits", out["reviewer"])
         self.assertEqual(len(self.claude_calls()), 1)
-        self.assertEqual((self.fake / "models").read_text().splitlines(), ["gpt-6.2-sol", "gpt-6.3-astra"])
+        self.assertEqual((self.fake / "models").read_text().splitlines(), [PRIMARY["id"], LAST["id"]])
 
     def test_a_long_review_exits_75_and_a_rerun_collects_it(self) -> None:
         (self.fake / "sleep").write_text("3")
@@ -892,7 +912,7 @@ exec {real} "$@"
         wf_body = (
             "Intro\n\nClean head: none yet\n\n"
             "<!-- converge-pr:review:start -->\n### Review\n\n"
-            f"Round 1 at {clean_head[:12]}: Codex (gpt-6.2-sol, high) 0, 0 to fix: no findings.\n"
+            f"Round 1 at {clean_head[:12]}: {CODEX_NAME} 0, 0 to fix: no findings.\n"
             "Rounds used: 1 of 1. Ready.\n"
             f"Clean head: {clean_head} from {self.base}\n\n"
             "**Fixed:**\nNone.\n<!-- converge-pr:review:end -->\n"
