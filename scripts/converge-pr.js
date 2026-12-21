@@ -6,10 +6,22 @@ const { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-// Codex cannot run Claude: the workflow's judge steps go to the first Codex model on the review fallback chain.
-const judge = [t3.ROLES.judge, ...t3.ROLES.reviewFallback].map((k) => t3.MODELS[k]).find((m) => m.driver === 'codex')
-// Keyed by the Claude aliases the workflow passes to agent().
-const models = { [t3.model('judge').claudeAlias]: judge, [t3.model('shell').claudeAlias]: t3.model('execute') }
+// Semantic role routing backed by models.json:
+// - execute (fixers) uses models.json roles.execute (Codex Sol) to avoid burning judge quota on coding loops.
+// - reviewRisky / judge / arbiter / closure prefer models.json judge/reviewRisky (Claude Opus via T3 when available)
+//   and fall back to the first Codex model on reviewFallback (Astra) on strict Claude usage limits or outside T3.
+const EXECUTE = t3.model('execute')
+const JUDGE_PRIMARY = t3.model('judge')
+const RISKY_PRIMARY = t3.model('reviewRisky')
+const CODEX_JUDGE = [t3.ROLES.judge, ...t3.ROLES.reviewFallback].map((k) => t3.MODELS[k]).find((m) => m.driver === 'codex')
+const uniqueChain = (xs) => xs.filter((m, i) => m && xs.findIndex((o) => o?.id === m.id && o?.driver === m.driver) === i)
+const ROLE_POLICY = {
+  execute: { mode: 'worktree-write', t3Role: 'implementation', readOnly: false, verifyUntouched: false, chain: uniqueChain([EXECUTE]) },
+  reviewRisky: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([RISKY_PRIMARY, CODEX_JUDGE]) },
+  judge: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
+  arbiter: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
+  closure: { mode: 'isolated-worktree', t3Role: 'review', readOnly: false, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
+}
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -77,12 +89,49 @@ async function main() {
     if (res.ok) t3Caps = res.data
   }
   const executedModels = new Map()
-  const resolveT3Target = (model) => t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model].id, effort: models[model].effort })
-  const host = { scripts: __dirname, primary: t3.model('reviewPrimary').id, deep: judge.id, risky: t3.model('reviewRisky').label, resolveT3Target, actualModel: (label) => executedModels.get(label) || '', sh: runShell }
+  const resolveModelTarget = (m) => {
+    if (!t3Caps || !m) return null
+    const claude = m.driver === 'claudeAgent'
+    return t3.resolveTarget(t3Caps, { driverKinds: [m.driver], model: m.id, effort: m.effort, allowAnyDriver: claude })
+  }
+  const resolveRolePlan = (role) => {
+    const policy = ROLE_POLICY[role]
+    if (!policy) throw new Error(`Unknown semantic role: ${role}`)
+    const entries = []
+    for (const m of policy.chain) {
+      const t3Target = resolveModelTarget(m)
+      if (t3Target) {
+        entries.push({ model: m, t3Target, kind: 't3' })
+      } else if (m.driver === 'codex') {
+        entries.push({ model: m, t3Target: null, kind: 'codex-cli' })
+      }
+    }
+    return { policy, entries }
+  }
+  const canRunRoleInT3 = (role) => resolveRolePlan(role).entries.some((e) => e.kind === 't3')
+  const roleConfig = Object.fromEntries(Object.keys(ROLE_POLICY).map((role) => {
+    const { policy, entries } = resolveRolePlan(role)
+    return [role, {
+      mode: policy.mode,
+      chain: entries.map((e) => ({ id: e.model.id, driver: e.model.driver, effort: e.model.effort, kind: e.kind, provider: e.t3Target?.providerInstanceId || '' })),
+    }]
+  }))
+  const defaultDeepEntry = resolveRolePlan('reviewRisky').entries[0]
+  const host = {
+    scripts: __dirname,
+    primary: t3.model('reviewPrimary').id,
+    deep: defaultDeepEntry ? defaultDeepEntry.model.id : CODEX_JUDGE.id,
+    deepFallback: CODEX_JUDGE.id,
+    risky: t3.model('reviewRisky').label,
+    canRunRoleInT3,
+    roleConfig,
+    actualModel: (label) => executedModels.get(label) || '',
+    sh: runShell,
+  }
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
-    const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain'], { encoding: 'utf8' })
+    const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' })
     return h.status === 0 && s.status === 0 ? `${h.stdout.trim()}\n${s.stdout}` : null
   }
   const gitDir = (() => {
@@ -128,119 +177,147 @@ async function main() {
     }
   }
   checkUnsettled()
-  const agent = async (prompt, { label, model, schema }) => {
-    if (!Object.hasOwn(models, model)) throw new Error(`Unknown model for ${label}: ${model}`)
-    const { id, effort } = models[model]
-    const readOnly = Boolean(schema.properties.findings || schema.properties.verdict)
+  const agent = async (prompt, { label, role, schema }) => {
+    const { policy, entries } = resolveRolePlan(role)
+    if (!entries.length) throw new Error(`No runnable provider or CLI for role ${role} (${label})`)
+    const { mode, t3Role, readOnly, verifyUntouched } = policy
     // workspace-write protects .git, blocking git commit (fixer) and git worktree add (closure).
     const sandboxArgs = readOnly ? ['--sandbox', 'read-only'] : ['--sandbox', 'danger-full-access']
-    const t3Target = resolveT3Target(model)
     const initial = wtState()
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0 && (initial === null || wtState() !== initial)) {
-        console.error(`${label}: worktree changed before rate-limit retry; aborting retry`)
-        throw new Error(`${label} returned no usable result\nworktree changed before rate-limit retry`)
+    const checkUntouched = () => {
+      if (verifyUntouched && (initial === null || wtState() !== initial)) {
+        const msg = `worktree changed during ${mode} task`
+        console.error(`${label}: ${msg}`)
+        throw new Error(msg)
       }
-      if (t3Target) {
-        checkUnsettled()
-        let retryTimer = null, signaled = false, errTail = '', lateSettled = false
-        const pendingKey = `${label}:${Date.now()}:${Math.random().toString(16).slice(2)}`
-        const sigCleanup = () => { signaled = true; if (retryTimer) clearTimeout(retryTimer) }
-        activeCleanups.add(sigCleanup)
-        try {
-          console.error(`${label} (t3:${t3Target.providerInstanceId}/${t3Target.model}, ${effort})${attempt ? ' [retry]' : ''}`)
-          const res = await t3.runTaskAsync({
-            target: t3Target,
-            prompt: `You are one step inside converge-pr. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`,
-            schema,
-            role: readOnly ? 'review' : 'implementation',
-            title: `converge-pr: ${label}`,
-            cwd: args.wt,
-            readOnly,
-            timeoutMs: 3 * 3600000,
-            onCancelRegister: (cancel) => {
-              const fn = (sig) => { signaled = true; return cancel(`interrupted by ${sig}`) }
-              activeCleanups.add(fn)
-              return () => activeCleanups.delete(fn)
-            },
-            onLateCancel: ({ settled, taskId }) => {
-              if (settled) {
-                lateSettled = true
-                clearUnsettledKey(pendingKey)
-              } else {
-                recordUnsettled(taskId || '', pendingKey)
-              }
-            },
-          })
-          if (res.settled === false && !lateSettled) recordUnsettled(res.taskId || '', pendingKey)
-          if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
-          if (res.ok) {
-            executedModels.set(label, res.raw?.executedModel || res.raw?.model || t3Target.model)
-            return res.result
+    }
+    let lastError = null
+    for (let idx = 0; idx < entries.length; idx++) {
+      const entry = entries[idx]
+      const { model: m, t3Target } = entry
+      const isClaude = m.driver === 'claudeAgent'
+      const hasFallback = idx + 1 < entries.length
+      let fellBack = false
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0 && (initial === null || wtState() !== initial)) {
+          console.error(`${label}: worktree changed before rate-limit retry; aborting retry`)
+          throw new Error(`${label} returned no usable result\nworktree changed before rate-limit retry`)
+        }
+        if (t3Target) {
+          checkUnsettled()
+          let retryTimer = null, signaled = false, errTail = '', lateSettled = false
+          const pendingKey = `${label}:${Date.now()}:${Math.random().toString(16).slice(2)}`
+          const sigCleanup = () => { signaled = true; if (retryTimer) clearTimeout(retryTimer) }
+          activeCleanups.add(sigCleanup)
+          try {
+            console.error(`${label} (t3:${t3Target.providerInstanceId}/${t3Target.model}, ${m.effort}, ${mode})${attempt ? ' [retry]' : ''}`)
+            const res = await t3.runTaskAsync({
+              target: t3Target,
+              prompt: `You are one step inside converge-pr. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`,
+              schema,
+              role: t3Role,
+              title: `converge-pr: ${label}`,
+              cwd: args.wt,
+              readOnly,
+              mode,
+              timeoutMs: 3 * 3600000,
+              onCancelRegister: (cancel) => {
+                const fn = (sig) => { signaled = true; return cancel(`interrupted by ${sig}`) }
+                activeCleanups.add(fn)
+                return () => activeCleanups.delete(fn)
+              },
+              onLateCancel: ({ settled, taskId }) => {
+                if (settled) {
+                  lateSettled = true
+                  clearUnsettledKey(pendingKey)
+                } else {
+                  recordUnsettled(taskId || '', pendingKey)
+                }
+              },
+            })
+            if (res.settled === false && !lateSettled) recordUnsettled(res.taskId || '', pendingKey)
+            checkUntouched()
+            if (res.ok) {
+              executedModels.set(label, res.raw?.executedModel || res.raw?.model || t3Target.model)
+              return res.result
+            }
+            errTail = res.text || res.error || ''
+            const claudeLimited = isClaude && ['failed', 'error'].includes(res.status) && t3.isClaudeUsageLimit(errTail)
+            throw Object.assign(new Error(`${label} failed (${res.status}: ${res.error})`), { settled: res.settled !== false, claudeLimited })
+          } catch (error) {
+            const untouched = initial !== null && wtState() === initial
+            if (error.claudeLimited && hasFallback && !signaled && error.settled !== false && untouched) {
+              console.error(`${label}: ${m.label} hit usage limit; falling back to ${entries[idx + 1].model.label}`)
+              lastError = error
+              fellBack = true
+              break
+            }
+            if (attempt === 0 && !signaled && error.settled !== false && untouched && !error.claudeLimited && LIMIT.test(errTail)) {
+              const match = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
+              const delayMs = Math.min(30, Math.max(1, Number(match?.[1] || 2))) * 1000
+              console.error(`${label} hit rate limit; retrying once in ${delayMs / 1000}s`)
+              await new Promise((resolve) => { retryTimer = setTimeout(resolve, delayMs) })
+              continue
+            }
+            throw new Error(`${label} returned no usable result\n${error.message}`)
+          } finally {
+            activeCleanups.delete(sigCleanup)
           }
-          errTail = res.text || res.error || ''
-          throw Object.assign(new Error(`${label} failed (${res.status}: ${res.error})`), { settled: res.settled !== false })
+        }
+        // Standalone fallback runs only Codex models (never pass a Claude ID to codex exec).
+        if (m.driver !== 'codex') throw new Error(`Cannot run non-Codex model ${m.id} via codex exec`)
+        checkUnsettled()
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
+        let child = null, retryTimer = null, signaled = false
+        const cleanup = (sig) => {
+          signaled = true
+          if (retryTimer) clearTimeout(retryTimer)
+          if (child?.pid) try { process.kill(-child.pid, sig) } catch {}
+          fs.rmSync(dir, { recursive: true, force: true })
+        }
+        activeCleanups.add(cleanup)
+        let errTail = ''
+        try {
+          const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
+          fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
+          console.error(`${label} (${m.id}, ${m.effort}, ${mode})${attempt ? ' [retry]' : ''}`)
+          child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', m.id,
+            '-c', `model_reasoning_effort="${m.effort}"`, ...sandboxArgs,
+            '--output-schema', spec, '-o', out, '-'], { stdio: ['pipe', 'ignore', 'pipe'], detached: true, timeout: 3 * 3600000 })
+          child.stderr.setEncoding('utf8')
+          child.stderr.on('data', (chunk) => {
+            process.stderr.write(chunk)
+            errTail += chunk
+            if (errTail.length > 16384) errTail = errTail.slice(-8192)
+          })
+          child.stdin.on('error', () => { if (child.pid) try { process.kill(-child.pid, 'SIGTERM') } catch {} })
+          child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
+          const [code, signal] = await once(child, 'close')
+          if (signal) signaled = true
+          checkUntouched()
+          if (code === 0) {
+            executedModels.set(label, m.id)
+            return JSON.parse(fs.readFileSync(out, 'utf8'))
+          }
+          throw new Error(`${label} failed (${signal || code})`)
         } catch (error) {
           const untouched = initial !== null && wtState() === initial
-          if (attempt === 0 && !signaled && error.settled !== false && untouched && LIMIT.test(errTail)) {
-            const m = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
-            const delayMs = Math.min(30, Math.max(1, Number(m?.[1] || 2))) * 1000
+          if (attempt === 0 && !signaled && untouched && LIMIT.test(errTail)) {
+            const match = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
+            const delayMs = Math.min(30, Math.max(1, Number(match?.[1] || 2))) * 1000
             console.error(`${label} hit rate limit; retrying once in ${delayMs / 1000}s`)
             await new Promise((resolve) => { retryTimer = setTimeout(resolve, delayMs) })
             continue
           }
           throw new Error(`${label} returned no usable result\n${error.message}`)
         } finally {
-          activeCleanups.delete(sigCleanup)
+          activeCleanups.delete(cleanup)
+          fs.rmSync(dir, { recursive: true, force: true })
         }
       }
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
-      let child = null, retryTimer = null, signaled = false
-      const cleanup = (sig) => {
-        signaled = true
-        if (retryTimer) clearTimeout(retryTimer)
-        if (child?.pid) try { process.kill(-child.pid, sig) } catch {}
-        fs.rmSync(dir, { recursive: true, force: true })
-      }
-      activeCleanups.add(cleanup)
-      let errTail = ''
-      try {
-        const spec = path.join(dir, 'schema.json'), out = path.join(dir, 'answer.json')
-        fs.writeFileSync(spec, JSON.stringify(schema, strictSchema))
-        console.error(`${label} (${id}, ${effort})${attempt ? ' [retry]' : ''}`)
-        child = spawn('codex', ['exec', '--ephemeral', '-C', args.wt, '-m', id,
-          '-c', `model_reasoning_effort="${effort}"`, ...sandboxArgs,
-          '--output-schema', spec, '-o', out, '-'], { stdio: ['pipe', 'ignore', 'pipe'], detached: true, timeout: 3 * 3600000 })
-        child.stderr.setEncoding('utf8')
-        child.stderr.on('data', (chunk) => {
-          process.stderr.write(chunk)
-          errTail += chunk
-          if (errTail.length > 16384) errTail = errTail.slice(-8192)
-        })
-        child.stdin.on('error', () => { if (child.pid) try { process.kill(-child.pid, 'SIGTERM') } catch {} })
-        child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
-        const [code, signal] = await once(child, 'close')
-        if (signal) signaled = true
-        if (code === 0) {
-          executedModels.set(label, id)
-          return JSON.parse(fs.readFileSync(out, 'utf8'))
-        }
-        throw new Error(`${label} failed (${signal || code})`)
-      } catch (error) {
-        const untouched = initial !== null && wtState() === initial
-        if (attempt === 0 && !signaled && untouched && LIMIT.test(errTail)) {
-          const m = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
-          const delayMs = Math.min(30, Math.max(1, Number(m?.[1] || 2))) * 1000
-          console.error(`${label} hit rate limit; retrying once in ${delayMs / 1000}s`)
-          await new Promise((resolve) => { retryTimer = setTimeout(resolve, delayMs) })
-          continue
-        }
-        throw new Error(`${label} returned no usable result\n${error.message}`)
-      } finally {
-        activeCleanups.delete(cleanup)
-        fs.rmSync(dir, { recursive: true, force: true })
-      }
+      if (!fellBack) break
     }
+    throw new Error(`${label} returned no usable result\n${lastError?.message || 'no fallback succeeded'}`)
   }
   const result = await run(args, agent, parallel, console.error, console.error, host)
   if (result.handBack?.startsWith('failed: fetch base failed')) {

@@ -274,17 +274,28 @@ function extractJson(text, validate = () => true) {
   return final !== PARSE_FAILED && final !== null && validate(final) ? final : null
 }
 
-function buildTaskPrompt(prompt, schema, { cwd, readOnly } = {}) {
+function isClaudeUsageLimit(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return false
+  const trimmed = raw.trim()
+  const message = trimmed.replace(/ · resets [^\r\n]+$/i, '')
+  const usageLimit = /^(?:(?:API Error: 429 )?(?:Claude(?: AI)?|Opus) |Your )?usage limit(?: (?:has been )?(?:reached|exceeded))?[.!]?$/i
+  const accountLimit = /^you(?:['’]ve| have)? (?:hit|reached|exceeded) your (?:(?:session|weekly|daily|monthly|5-hour) (?:Opus )?(?:usage )?|Opus (?:usage )?|usage )limit[.!]?$/i
+  const resetNotice = /^you['’]ve hit your limit · resets [^\r\n]+$/i
+  return usageLimit.test(message) || accountLimit.test(message) || resetNotice.test(trimmed)
+}
+
+function buildTaskPrompt(prompt, schema, { cwd, readOnly, mode } = {}) {
+  const effectiveMode = mode || (readOnly ? 'read-only' : (schema?.properties?.results ? 'isolated-worktree' : 'worktree-write'))
   const header = []
-  if (cwd && !readOnly && schema?.properties?.results) {
+  if (cwd && effectiveMode === 'isolated-worktree') {
     header.push(`Verify ${cwd} without changing it. Create, modify and remove only the temporary detached worktree requested below. Use git -C with the appropriate worktree.`)
   } else if (cwd) {
     header.push(`Work ONLY in ${cwd}. Use \`git -C ${JSON.stringify(cwd)}\` for git commands and do not inspect or modify files outside ${cwd}.`)
   }
-  if (cwd && (schema?.properties?.results || schema?.properties?.dispositions || schema?.properties?.verdict)) {
+  if (cwd && (effectiveMode === 'isolated-worktree' || effectiveMode === 'worktree-write' || schema?.properties?.verdict)) {
     header.push('You may also read the referenced finding reports in the Git directory, even when it is outside this checkout.')
   }
-  if (readOnly) {
+  if (effectiveMode === 'read-only') {
     header.push('Read-only step: never edit, create, or delete any file, never commit or push, and never start another workflow or delegate.')
   } else {
     header.push('Do not start another workflow or delegate.')
@@ -320,14 +331,14 @@ function evaluateCompletedTask(status, validate) {
   return { ok: true, result, timedOut: false, status: st, error: '', text, raw: status }
 }
 
-async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, allowSharedFallback = false, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister, onLateCancel }) {
+async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, mode, allowSharedFallback = false, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister, onLateCancel }) {
   const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
   const deadline = Date.now() + timeoutMs
   const launch = (extra) => {
     const remaining = deadline - Date.now()
     if (remaining <= 0) return Promise.resolve({ ok: false, timedOut: true, error: `timed out after ${Math.round(timeoutMs / 1000)}s` })
     return callToolAsync('delegate_task', {
-      task: buildTaskPrompt(prompt, schema, { cwd, readOnly }),
+      task: buildTaskPrompt(prompt, schema, { cwd, readOnly, mode }),
       target: { providerInstanceId: target.providerInstanceId, model: target.model, options: target.options },
       role,
       ...extra,
@@ -434,6 +445,7 @@ module.exports = {
   matchesSchema,
   isTaskDone,
   extractJson,
+  isClaudeUsageLimit,
   buildTaskPrompt,
   runTaskAsync,
 }
