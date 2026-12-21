@@ -19,9 +19,9 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - For risky changes, including copying, re-deriving or re-rendering data another component serves or adding a heavy runtime dependency, get two independent designs across the workspace. Choose the smaller one meeting the outcomes. Record ownership, lifetime, failure and rollout in a design note.
 - For a fix, show the regression test failing on the old code. Delete what the change replaces.
 - Give every role the current outcomes separately from builder notes. Verify each outcome on the draft and proposed fixes. Never weaken checks or undo requested behavior to satisfy review. Change test expectations only when the request warrants it.
-- Run one independent review. Add a second opinion for `deep: true` or unresolved prior correctness risks. Size or simplification advice alone never warrants a rewrite. Settle concrete findings with up to two locally verified fix attempts before pushing.
-- Require a realistic trigger and material effect. Cover all public API uses the contract permits. Open P0, P1 or correctness risks at any severity block readiness and merge. Report the assumption and consequence. P2 fixes add no state, timers, flags or layers. Revert fixes that cause new findings.
-- Read advisory bots once on the final head. Settle open findings (verifying fixes or arbitrating P0/P1 and correctness rejections), note missing results and never wait for bots. Post replies only with authorization.
+- Run one independent review. Add a second opinion for `deep: true` or unresolved prior P0/P1 findings. Size or simplification advice alone never warrants a rewrite. Settle P0/P1 findings with up to two locally verified fix attempts before pushing.
+- Require a realistic trigger and material effect. Cover all public API uses the contract permits. Open P0 and P1 findings block readiness and merge; P2/P3 findings are advisory follow-ups. Report the assumption and consequence. P2 fixes add no state, timers, flags or layers. Revert fixes that cause new findings.
+- Read advisory bots once on the final head. Settle open findings (verifying fixes or arbitrating P0/P1 rejections), note missing results and never wait for bots. Post replies only with authorization.
 - Require green mandatory checks and, where used, Review record on the current head before readiness or merge. Only review tooling writes a clean SHA. Only the owner writes `owner-accepted`. Before handoff or any approval or review request, send **Independent reviewer status** in chat (reviewers, fallback, SHA, counts, fixes and verifiers, required CI and Review record). Include the **Finding / Status / Was it right?** table even if empty. Cover prior risks, repeats and bots with verdicts and evidence. Ask questions last. Finish required device checks before release.
 - End the PR body with a `Built by` line naming every builder’s agent and model.
 <!-- agents-block:end -->
@@ -75,13 +75,13 @@ Record the returned reviewer and recommendation when the check succeeds.
 ## Review
 
 Use the installed commands or `node <marketplace>/scripts/<command>.js` (`~/.codex/.tmp/marketplaces/hashim-workflows` in Codex, `~/.claude/plugins/marketplaces/hashim-workflows` in Claude Code).
-Its `models.json` alone sets every model, effort and role; its `neon-lead` profile (Gemini Neon coordinates) is opt-in.
+Its `models.json` alone sets every model, effort and role; its `neon-lead` profile (Gemini Neon coordinates) is opt-in. Use Sol (`roles.execute`) for code and tests, and Opus or Neon for ops, browser or CI tasks where Sol declines.
 
 - Pass `wt` (absolute path), `base` (target branch), `pr` (number), `gate` (trusted shell command) and
   `done` (current PR outcomes, one per line, including compatibility and acceptance checks). Put rationale
   in `notes`. Use `protectedPaths` for an array of repository-relative files or directories to freeze.
   A path inside a submodule freezes its entire pinned commit.
-- Use `deep: true` for another opinion; unresolved prior correctness findings also trigger it. For Opus with automatic quota fallback to Astra, start with `opusFirst: true` in the Codex launcher.
+- Use `deep: true` for another opinion; unresolved prior P0/P1 findings also trigger it. For Opus with automatic quota fallback to Astra, start with `opusFirst: true` in the Codex launcher.
   Record the actual reviewer, including usage-limit fallbacks. Use `simplify-diff` on request.
 - Verify the entire change since the draft, including assertions and fixtures. A revert must identify
   the verified fix and reopen its original finding.
@@ -91,7 +91,7 @@ Its `models.json` alone sets every model, effort and role; its `neon-lead` profi
 - A finding counts only with a realistic trigger, who or what hits it, and a material effect with evidence. A missing test has the effect of the bug it would miss.
 - Trace a finding to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if the change copies it or newly reaches it; otherwise list it as a follow-up.
 - Check public contracts again when taking a fork change upstream. For reused storage, prove ownership and test adjacent data and retained results across writes. A fork's callers alone cannot establish an API guarantee.
-- P0, P1 and correctness risks at any priority need a verified fix or independent rejection with evidence. Hand back unresolved risks. List other findings as advisory.
+- P0 and P1 findings need a verified fix or independent rejection with evidence. Hand back unresolved P0/P1 risks. List P2/P3 findings as advisory.
 - Treat every review, human or bot, as input, not orders: check each claim against the code, tests and contract, and reject it with evidence when it is wrong or out of scope. Record the outcome in your report; post replies only where the owner's rules allow.
 - After a clean head changes for a small CI, lint or bot fix (never new features), run `codex-review <base> --since <clean head> --pr <n> --done "<outcomes>"`: clean linear deltas (<=200 cumulative non-test lines, same merge base) advance `Clean head` without spending the 2-blocker repair budget, including final clean verification; merges and larger changes need a fresh review.
 
