@@ -515,11 +515,12 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       interrupted = 'deep review r1'
       throw parallelDeepErr
     }
+    const actualDeepReviewer = (parallelDeep && saved.deepModel) || DEEP
     const distinctProblem = parallelDeep
-      ? sameModelHandBack(cx, saved.deepModel || host?.deep, DEEP)
+      ? sameModelHandBack(cx, saved.deepModel || host?.deep, actualDeepReviewer)
       : sameModelHandBack(cx, host?.deep, DEEP)
     if (distinctProblem) {
-      deepReviewer = DEEP
+      deepReviewer = actualDeepReviewer
       followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
       history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
       return finish(await result({ handBack: distinctProblem }))

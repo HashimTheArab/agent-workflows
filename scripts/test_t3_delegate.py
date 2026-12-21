@@ -1324,6 +1324,7 @@ t3.runTaskAsync({{
         out = json.loads(r.stdout)
         self.assertFalse(out["ready"])
         self.assertIn("distinct second model", out["handBack"])
+        self.assertIn(HOST_JUDGE["id"], out["handBack"])
         # 2) SIGTERM during parallel codex r1 || deep review r1 cancels BOTH active T3 tasks.
         (self.fake / "body.md").write_text("Intro\n")
         (self.fake / f"limit-{PRIMARY['id']}").unlink(missing_ok=True)
@@ -1447,7 +1448,8 @@ t3.runTaskAsync({{
         (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
         (self.fake / "caps.json").write_text(json.dumps(DEFAULT_CAPS))
 
-        # 4) Closure mutating the worktree must be caught and rejected (verifyUntouched=true).
+        # 4) Closure mutating the worktree must be caught and rejected (verifyUntouched=true), even with status.showUntrackedFiles=no.
+        self.git("config", "status.showUntrackedFiles", "no")
         (self.fake / "body.md").write_text("Intro\n")
         (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
         (self.fake / "seq").unlink(missing_ok=True)

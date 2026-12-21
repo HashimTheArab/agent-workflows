@@ -131,7 +131,7 @@ async function main() {
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
-    const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain'], { encoding: 'utf8' })
+    const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' })
     return h.status === 0 && s.status === 0 ? `${h.stdout.trim()}\n${s.stdout}` : null
   }
   const gitDir = (() => {
@@ -266,6 +266,7 @@ async function main() {
         }
         // Standalone fallback runs only Codex models (never pass a Claude ID to codex exec).
         if (m.driver !== 'codex') throw new Error(`Cannot run non-Codex model ${m.id} via codex exec`)
+        checkUnsettled()
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converge-'))
         let child = null, retryTimer = null, signaled = false
         const cleanup = (sig) => {
