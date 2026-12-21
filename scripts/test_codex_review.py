@@ -1256,12 +1256,10 @@ exec {real} "$@"
         self.assertIn("cumulative follow-up delta", r_cum.stderr)
 
     def test_pr_rest_accepts_full_url_and_rejects_invalid_identifier(self) -> None:
-        r_bad = self.review("--pr", "not-a-pr")
-        self.assertEqual(r_bad.returncode, 2)
-        self.assertIn("invalid PR identifier", r_bad.stderr)
-        r_wait = self.review("--wait", "abc")
-        self.assertEqual(r_wait.returncode, 2)
-        self.assertIn("invalid --wait", r_wait.stderr)
+        for flag, val, msg in (("--pr", "not-a-pr", "invalid PR identifier"), ("--pr", "", "invalid PR identifier"), ("--wait", "abc", "invalid --wait"), ("--wait", "", "invalid --wait")):
+            r_inv = self.review(flag, val)
+            self.assertEqual(r_inv.returncode, 2)
+            self.assertIn(msg, r_inv.stderr)
         self.assertEqual(self.calls(), [])
         r_url = self.review("--pr", "https://github.com/acme/repo/pull/42")
         self.assertEqual(r_url.returncode, 0, r_url.stderr)
