@@ -121,10 +121,10 @@ async function main() {
           if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
           if (res.ok) return res.result
           errTail = res.text || res.error || ''
-          throw new Error(`${label} failed (${res.status}: ${res.error})`)
+          throw Object.assign(new Error(`${label} failed (${res.status}: ${res.error})`), { settled: res.settled !== false })
         } catch (error) {
           const untouched = initial !== null && wtState() === initial
-          if (attempt === 0 && !signaled && untouched && LIMIT.test(errTail)) {
+          if (attempt === 0 && !signaled && error.settled !== false && untouched && LIMIT.test(errTail)) {
             const m = errTail.match(/(?:retry[- ]after|try again in)\D{0,10}(\d+)\s*(?:s|sec|second)/i)
             const delayMs = Math.min(30, Math.max(1, Number(m?.[1] || 2))) * 1000
             console.error(`${label} hit rate limit; retrying once in ${delayMs / 1000}s`)

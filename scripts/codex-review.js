@@ -226,8 +226,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (r.ok) t3Caps = r.data
     return t3Caps
   }
-  const recordUnsettled = (taskId) => {
-    if (taskId) fs.writeFileSync(at('unsettled'), JSON.stringify({ taskId }))
+  const recordUnsettled = (taskId = '') => {
+    fs.writeFileSync(at('unsettled'), JSON.stringify({ taskId }))
   }
   const runViaT3 = async (m, name) => {
     const caps = await getT3Caps()
@@ -264,8 +264,11 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
       fs.rmSync(at('t3.active'), { force: true })
     }
     if (res.settled === false && res.taskId) recordUnsettled(res.taskId)
+    if (res.isolation === 'shared-fallback') {
+      console.error(`t3-delegate: worktree isolation unavailable in non-git parent workspace; ran in detached review tree ${tree}`)
+    }
     const logLines = [
-      `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)}`,
+      `t3-delegate: provider=${target.providerInstanceId} model=${target.model} options=${JSON.stringify(target.options)} isolation=${res.isolation || ''}`,
       `taskId=${res.taskId || ''} status=${res.status || ''} ok=${res.ok} settled=${res.settled}`,
       res.error ? `error=${res.error}` : '',
       res.text ? `--- summary ---\n${res.text}` : '',

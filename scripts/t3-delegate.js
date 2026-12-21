@@ -110,15 +110,19 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
     child.on('close', (code) => {
       const reply = parseMcpOutput(stdout, stderr, code ?? 1)
       let lateResult = { settled: true, taskId: reply.data?.taskId || '' }
-      if (done && toolName === 'delegate_task' && reply.data?.taskId) {
-        const taskId = reply.data.taskId
-        const res = callToolSync('task_cancel', { taskId, reason: 'timed out' }, { env, timeout: 10000 })
-        let settled = Boolean(res.ok && res.data?.cancelled !== false)
-        if (!settled) {
-          const st = callToolSync('task_status', { taskId }, { env, timeout: 5000 })
-          settled = Boolean(st.ok && isTaskDone(st.data))
+      if (done && toolName === 'delegate_task') {
+        if (reply.data?.taskId) {
+          const taskId = reply.data.taskId
+          const res = callToolSync('task_cancel', { taskId, reason: 'timed out' }, { env, timeout: 10000 })
+          let settled = Boolean(res.ok && res.data?.cancelled === true)
+          for (let i = 0; !settled && i < 3; i++) {
+            const st = callToolSync('task_status', { taskId }, { env, timeout: 5000 })
+            if (st.ok && isTaskDone(st.data)) settled = true
+          }
+          lateResult = { settled, taskId }
+        } else {
+          lateResult = { settled: false, taskId: '' }
         }
-        lateResult = { settled, taskId }
         if (onLateCancel) onLateCancel(lateResult)
       }
       resolveClosed(lateResult)
@@ -330,11 +334,14 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       clientRequestId: crypto.randomUUID(),
     }, { env, timeout: Math.min(30000, remaining), onLateCancel })
   }
+  let usedSharedFallback = false
   const starting = (async () => {
     const first = await launch(readOnly ? { isolation: 'worktree' } : {})
     if (!readOnly || !allowSharedFallback || first.ok || first.timedOut || !NON_GIT_WORKSPACE.test(String(first.error || ''))) return first
+    usedSharedFallback = true
     return launch({})
   })()
+  const isolation = () => (usedSharedFallback ? 'shared-fallback' : (readOnly ? 'worktree' : 'shared'))
   let cancelled = false, cancelPromise = null
   const cancel = (reason) => {
     cancelled = true
@@ -348,7 +355,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       const { data } = startRes || {}
       if (!data?.taskId) return true
       const res = callToolSync('task_cancel', { taskId: data.taskId, reason }, { env, timeout: 10000 })
-      if (res.ok && res.data?.cancelled !== false) return true
+      if (res.ok && res.data?.cancelled === true) return true
       for (let i = 0; i < 3; i++) {
         await sleepAsync(200)
         const st = callToolSync('task_status', { taskId: data.taskId }, { env, timeout: 5000 })
@@ -366,36 +373,37 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       if (start.closed) {
         keepCancelRegistered = true
         start.closed.finally(() => { if (unregister) unregister() })
+        return { ok: false, timedOut: true, settled: false, isolation: isolation(), status: 'timed_out', error: start.error, text: '' }
       }
-      return { ok: false, timedOut: true, settled: false, status: 'timed_out', error: start.error, text: '' }
+      return { ok: false, timedOut: true, settled: true, isolation: isolation(), status: 'timed_out', error: start.error, text: '' }
     }
     if (!start.ok || !start.data?.taskId) {
-      return { ok: false, timedOut: false, settled: true, status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
+      return { ok: false, timedOut: false, settled: true, isolation: isolation(), status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
     }
     const taskId = start.data.taskId
     let cur = start.data
     for (;;) {
       if (cancelled) {
         const settled = await cancel('cancelled')
-        return { ok: false, timedOut: false, settled, status: 'cancelled', error: 'cancelled', text: '', taskId }
+        return { ok: false, timedOut: false, settled, isolation: isolation(), status: 'cancelled', error: 'cancelled', text: '', taskId }
       }
       if (cur?.hasPendingQuestion || cur?.pendingApproval) {
         const settled = await cancel('blocked on interactive prompt')
-        return { ok: false, timedOut: false, settled, status: 'blocked', error: 'delegated task blocked on question or approval', text: '', taskId }
+        return { ok: false, timedOut: false, settled, isolation: isolation(), status: 'blocked', error: 'delegated task blocked on question or approval', text: '', taskId }
       }
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
         const settled = await cancel('timed out')
-        return { ok: false, timedOut: true, settled, status: 'timed_out', error: `timed out after ${Math.round(timeoutMs / 1000)}s`, text: '', taskId }
+        return { ok: false, timedOut: true, settled, isolation: isolation(), status: 'timed_out', error: `timed out after ${Math.round(timeoutMs / 1000)}s`, text: '', taskId }
       }
-      if (isTaskDone(cur)) return { ...evaluateCompletedTask(cur, check), settled: true, taskId }
+      if (isTaskDone(cur)) return { ...evaluateCompletedTask(cur, check), settled: true, isolation: isolation(), taskId }
       const envPoll = Number(env.T3_DELEGATE_POLL_MS)
       const step = pollMs ?? (envPoll > 0 ? envPoll : (polls < 5 ? 2000 : 5000))
       const bounded = (pollMs != null || envPoll > 0) ? step : Math.max(250, Math.min(step, Math.floor(timeoutMs / 4)))
       await sleepAsync(Math.max(1, Math.min(bounded, remaining)))
       if (cancelled) {
         const settled = await cancel('cancelled')
-        return { ok: false, timedOut: false, settled, status: 'cancelled', error: 'cancelled', text: '', taskId }
+        return { ok: false, timedOut: false, settled, isolation: isolation(), status: 'cancelled', error: 'cancelled', text: '', taskId }
       }
       if (Date.now() >= deadline) continue
       polls++
@@ -403,7 +411,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       if (Date.now() >= deadline) continue
       if (!polled.ok) {
         const settled = await cancel('task_status failed')
-        return { ok: false, timedOut: false, settled, status: 'status_error', error: polled.error, text: polled.error, taskId }
+        return { ok: false, timedOut: false, settled, isolation: isolation(), status: 'status_error', error: polled.error, text: polled.error, taskId }
       }
       cur = polled.data
     }

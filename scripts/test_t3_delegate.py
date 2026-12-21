@@ -64,6 +64,8 @@ if tool == "delegate_task":
         time.sleep(0.6)
     if (fake / "slow-review").exists():
         time.sleep(float((fake / "slow-review").read_text()))
+    if (fake / "drop-launch-reply").exists():
+        sys.exit(1)
     if (fake / "mutate-parent").exists():
         Path("a.go").write_text("formatted")
     if (fake / "mutate-tree").exists():
@@ -81,6 +83,12 @@ if tool == "task_status":
     req = json.loads((fake / f"{tid}.req.json").read_text())
     model = req["target"]["model"]
     provider = req["target"]["providerInstanceId"]
+    if (fake / "status-rate-limit-impl").exists() and req["role"] == "implementation":
+        if polls == 1:
+            emit("rate limit 429; retry-after 1s", is_error=True)
+            sys.exit(0)
+        emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
+        sys.exit(0)
     if (fake / "hang").exists():
         (fake / "t3-started").write_text(tid)
         emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
@@ -131,6 +139,9 @@ if tool == "task_status":
 if tool == "task_cancel":
     with (fake / "t3-cancels.jsonl").open("a") as f:
         f.write(json.dumps(payload) + "\\n")
+    if (fake / "ambiguous-cancel").exists():
+        emit({"taskId": payload["taskId"]})
+        sys.exit(0)
     if (fake / "fail-cancel").exists():
         emit({"taskId": payload["taskId"], "cancelled": False})
         sys.exit(0)
@@ -783,6 +794,10 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.t3_calls()
         self.assertEqual([c.get("isolation") for c in calls], ["worktree", None])
+        log = next((self.wt / ".git" / "codex-review").glob("*/codex.log")).read_text()
+        self.assertIn("isolation=shared-fallback", log)
+        worker_log = next((self.wt / ".git" / "codex-review").glob("*/log")).read_text()
+        self.assertIn("worktree isolation unavailable", worker_log)
 
     def test_unfenced_final_null_does_not_reuse_fenced_draft(self) -> None:
         script = f"""
@@ -1051,6 +1066,68 @@ setTimeout(() => stop('SIGTERM'), 250)
         self.assertTrue(any(c["taskId"] == "task-1" for c in self.t3_cancels()), self.t3_cancels())
         self.assertTrue((app_dir / "unsettled").exists(), "post-timeout SIGTERM lost unsettled marker")
         self.assertTrue((app_dir / "tree").exists(), "post-timeout SIGTERM deleted active checkout")
+
+    def test_lost_launch_reply_ambiguous_cancel_and_unsettled_converge_retry(self) -> None:
+        # 1) Ambiguous task_cancel reply (omitting cancelled: true) must verify status and return settled=False while active.
+        (self.fake / "hang").touch()
+        (self.fake / "ambiguous-cancel").touch()
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 300, pollMs: 100,
+}}).then((res) => console.log(JSON.stringify(res)))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertFalse(out["settled"])
+        (self.fake / "ambiguous-cancel").unlink()
+        (self.fake / "hang").unlink()
+
+        # 2) Lost late launcher reply (exits without taskId after timeout) must persist unsettled marker, keep tree, and block retry.
+        (self.fake / "slow-review").write_text("1.8")
+        (self.fake / "drop-launch-reply").touch()
+        r1 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "5", "--done", "lost-reply"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 3, r1.stderr)
+        common = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=self.wt, text=True).strip())
+        app_dir = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['lost-reply'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        deadline = time.time() + 10
+        while time.time() < deadline and not (app_dir / "exit").exists():
+            time.sleep(0.05)
+        self.assertTrue((app_dir / "unsettled").exists(), "lost launcher reply did not persist unsettled marker")
+        self.assertEqual(json.loads((app_dir / "unsettled").read_text())["taskId"], "")
+        self.assertTrue((app_dir / "tree").exists(), "lost launcher reply deleted active checkout")
+        (self.fake / "slow-review").unlink()
+        (self.fake / "drop-launch-reply").unlink()
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "lost-reply"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertIn("unconfirmed cancellation", r2.stderr)
+
+        # 3) converge-pr must NOT retry a rate-limited task_status error when cancellation is unconfirmed (settled=False).
+        args = self.prepare_workflow()
+        args.pop("deep", None)
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / "answer.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "risky": False, "risk": "none", "evidence": ["checked"],
+            "findings": [{"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "boom"}],
+        }))
+        (self.fake / "status-rate-limit-impl").touch()
+        (self.fake / "fail-cancel").touch()
+        r3 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 1, r3.stderr + r3.stdout)
+        fixer_calls = [c for c in self.t3_calls() if c.get("title") == "converge-pr: fixer r1"]
+        self.assertEqual(len(fixer_calls), 1, f"converge-pr retried unsettled fixer: {fixer_calls}")
 
 
 if __name__ == "__main__":
