@@ -102,7 +102,9 @@ async function main() {
   const writeUnsettled = (tasks) => {
     if (!unsettledFile) return
     if (!tasks.length) { fs.rmSync(unsettledFile, { force: true }); return }
-    fs.writeFileSync(unsettledFile, JSON.stringify({ tasks }))
+    const tmp = `${unsettledFile}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify({ tasks }))
+    fs.renameSync(tmp, unsettledFile)
   }
   const recordUnsettled = (taskId = '', key = '') => {
     if (!unsettledFile) return
@@ -116,16 +118,15 @@ async function main() {
   }
   const checkUnsettled = () => {
     if (!unsettledFile || !fs.existsSync(unsettledFile)) return
-    const remaining = []
+    const settledIds = new Set()
     for (const entry of readUnsettled()) {
       const pendingId = entry?.taskId || ''
-      const settled = pendingId && t3.isAvailable() && (() => {
-        const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
-        return Boolean(st.ok && t3.isTaskDone(st.data))
-      })()
-      if (!settled) remaining.push(entry)
+      if (!pendingId || settledIds.has(pendingId) || !t3.isAvailable()) continue
+      const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
+      if (st.ok && t3.isTaskDone(st.data)) settledIds.add(pendingId)
     }
-    writeUnsettled(remaining)
+    const remaining = readUnsettled().filter((entry) => !entry?.taskId || !settledIds.has(entry.taskId))
+    if (settledIds.size) writeUnsettled(remaining)
     if (remaining.length) {
       const ids = remaining.map((t) => t?.taskId || 'unknown').join(', ')
       throw Object.assign(new Error(`previous T3 task(s) ${ids} in ${args.wt} have unconfirmed cancellation; retry once settled`), { settled: false })

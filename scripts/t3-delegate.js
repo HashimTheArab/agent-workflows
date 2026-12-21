@@ -121,7 +121,7 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
           }
           lateResult = { settled, taskId }
         } else {
-          lateResult = { settled: false, taskId: '' }
+          lateResult = { settled: Boolean(reply.rejected), taskId: '' }
         }
         if (onLateCancel) onLateCancel(lateResult)
       }

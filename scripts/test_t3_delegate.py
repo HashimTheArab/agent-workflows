@@ -50,6 +50,8 @@ if tool == "delegate_task":
     with calls.open("a") as f:
         f.write(json.dumps(payload) + "\\n")
     if (fake / "reject-worktree").exists() and payload.get("isolation") == "worktree":
+        if (fake / "slow-review").exists():
+            time.sleep(float((fake / "slow-review").read_text()))
         msg = (fake / "reject-worktree").read_text().strip()
         emit(msg if msg and msg != "1" else "isolation: worktree requires a git repository", is_error=True)
         sys.exit(0)
@@ -1238,6 +1240,31 @@ p.then(() => {{}})
         self.assertNotIn("task-2", r_partial.stderr)
         remaining = json.loads((git_dir / "converge-unsettled.json").read_text())["tasks"]
         self.assertEqual([t["taskId"] for t in remaining], ["task-1"])
+
+        # 4) Late explicit MCP rejection after launch timeout confirms non-acceptance (settled=True) and does not block retries.
+        (git_dir / "converge-unsettled.json").unlink(missing_ok=True)
+        (self.fake / "slow-review").write_text("1.5")
+        (self.fake / "reject-worktree").write_text("worktree creation failed: disk full")
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        r_late_rej = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "5", "--done", "late-reject"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_late_rej.returncode, 3, r_late_rej.stderr)
+        common = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=self.wt, text=True).strip())
+        app_dir_rej = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['late-reject'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        deadline = time.time() + 10
+        while time.time() < deadline and not (app_dir_rej / "exit").exists():
+            time.sleep(0.05)
+        self.assertFalse((app_dir_rej / "unsettled").exists(), "late explicit MCP rejection should settle cleanly")
+        (self.fake / "slow-review").unlink()
+        (self.fake / "reject-worktree").unlink()
+        r_late_retry = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "10", "--done", "late-reject"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_late_retry.returncode, 0, r_late_retry.stderr)
+        self.assertEqual(json.loads(r_late_retry.stdout)["approach"], "Keep it small.")
 
 
 if __name__ == "__main__":
