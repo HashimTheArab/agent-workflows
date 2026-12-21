@@ -75,7 +75,7 @@ function callToolSync(toolName, payload, { env = process.env, timeout = 30000 } 
   return parseMcpOutput(r.stdout, r.stderr, r.status ?? 1)
 }
 
-function callToolAsync(toolName, payload, { env = process.env, timeout = 30000 } = {}) {
+function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, onLateCancel } = {}) {
   const spec = mcpCommand(toolName, payload, env)
   return new Promise((resolve) => {
     const child = spawn(spec.cmd, spec.args, {
@@ -105,7 +105,14 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000 }
     child.on('close', (code) => {
       const reply = parseMcpOutput(stdout, stderr, code ?? 1)
       if (done && toolName === 'delegate_task' && reply.data?.taskId) {
-        callToolSync('task_cancel', { taskId: reply.data.taskId, reason: 'timed out' }, { env, timeout: 10000 })
+        const taskId = reply.data.taskId
+        const res = callToolSync('task_cancel', { taskId, reason: 'timed out' }, { env, timeout: 10000 })
+        let settled = Boolean(res.ok && res.data?.cancelled !== false)
+        if (!settled) {
+          const st = callToolSync('task_status', { taskId }, { env, timeout: 5000 })
+          settled = Boolean(st.ok && isTaskDone(st.data))
+        }
+        if (onLateCancel) onLateCancel({ settled, taskId })
       }
       finish(reply)
     })
@@ -299,7 +306,7 @@ function evaluateCompletedTask(status, validate) {
   return { ok: true, result, timedOut: false, status: st, error: '', text, raw: status }
 }
 
-async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, allowSharedFallback = false, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister }) {
+async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, allowSharedFallback = false, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister, onLateCancel }) {
   const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
   const deadline = Date.now() + timeoutMs
   const launch = (extra) => {
@@ -313,28 +320,29 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       title,
       mode: 'async',
       clientRequestId: crypto.randomUUID(),
-    }, { env, timeout: Math.min(30000, remaining) })
+    }, { env, timeout: Math.min(30000, remaining), onLateCancel })
   }
   const starting = (async () => {
     const first = await launch(readOnly ? { isolation: 'worktree' } : {})
     if (!readOnly || !allowSharedFallback || first.ok || first.timedOut || !NON_GIT_WORKSPACE.test(String(first.error || ''))) return first
     return launch({})
   })()
-  let cancelled = false
-  const cancel = async (reason) => {
-    if (cancelled) return true
+  let cancelled = false, cancelPromise = null
+  const cancel = (reason) => {
     cancelled = true
-    // A signal can arrive after T3 accepted the request but before it returned the id.
-    const { data } = await starting
-    if (!data?.taskId) return true
-    const res = callToolSync('task_cancel', { taskId: data.taskId, reason }, { env, timeout: 10000 })
-    if (res.ok && res.data?.cancelled !== false) return true
-    for (let i = 0; i < 3; i++) {
-      await sleepAsync(200)
-      const st = callToolSync('task_status', { taskId: data.taskId }, { env, timeout: 5000 })
-      if (st.ok && isTaskDone(st.data)) return true
-    }
-    return false
+    return cancelPromise ||= (async () => {
+      // A signal can arrive after T3 accepted the request but before it returned the id.
+      const { data } = await starting
+      if (!data?.taskId) return true
+      const res = callToolSync('task_cancel', { taskId: data.taskId, reason }, { env, timeout: 10000 })
+      if (res.ok && res.data?.cancelled !== false) return true
+      for (let i = 0; i < 3; i++) {
+        await sleepAsync(200)
+        const st = callToolSync('task_status', { taskId: data.taskId }, { env, timeout: 5000 })
+        if (st.ok && isTaskDone(st.data)) return true
+      }
+      return false
+    })()
   }
   const unregister = onCancelRegister?.(cancel)
   let polls = 0
@@ -347,7 +355,10 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
     const taskId = start.data.taskId
     let cur = start.data
     for (;;) {
-      if (cancelled) return { ok: false, timedOut: false, settled: true, status: 'cancelled', error: 'cancelled', text: '', taskId }
+      if (cancelled) {
+        const settled = await cancel('cancelled')
+        return { ok: false, timedOut: false, settled, status: 'cancelled', error: 'cancelled', text: '', taskId }
+      }
       if (cur?.hasPendingQuestion || cur?.pendingApproval) {
         const settled = await cancel('blocked on interactive prompt')
         return { ok: false, timedOut: false, settled, status: 'blocked', error: 'delegated task blocked on question or approval', text: '', taskId }
@@ -362,7 +373,10 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       const step = pollMs ?? (envPoll > 0 ? envPoll : (polls < 5 ? 2000 : 5000))
       const bounded = (pollMs != null || envPoll > 0) ? step : Math.max(250, Math.min(step, Math.floor(timeoutMs / 4)))
       await sleepAsync(Math.max(1, Math.min(bounded, remaining)))
-      if (cancelled) return { ok: false, timedOut: false, settled: true, status: 'cancelled', error: 'cancelled', text: '', taskId }
+      if (cancelled) {
+        const settled = await cancel('cancelled')
+        return { ok: false, timedOut: false, settled, status: 'cancelled', error: 'cancelled', text: '', taskId }
+      }
       if (Date.now() >= deadline) continue
       polls++
       const polled = await callToolAsync('task_status', { taskId }, { env, timeout: Math.max(1, Math.min(30000, deadline - Date.now())) })

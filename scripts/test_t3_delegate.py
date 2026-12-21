@@ -131,6 +131,9 @@ if tool == "task_status":
 if tool == "task_cancel":
     with (fake / "t3-cancels.jsonl").open("a") as f:
         f.write(json.dumps(payload) + "\\n")
+    if (fake / "fail-cancel").exists():
+        emit({"taskId": payload["taskId"], "cancelled": False})
+        sys.exit(0)
     emit({"taskId": payload["taskId"], "cancelled": True})
     sys.exit(0)
 
@@ -937,6 +940,50 @@ t3.runTaskAsync({{
         self.assertEqual(r3.returncode, 0, r3.stderr)
         self.assertEqual(json.loads(r3.stdout)["approach"], "Keep it small.")
         self.assertTrue(any(c["taskId"] == "task-1" for c in self.t3_cancels()))
+
+    def test_unconfirmed_cancellation_blocks_retry_until_task_settles_and_awaits_cancel(self) -> None:
+        # 1) Direct runTaskAsync: cancel() awaits verification and returns settled=False when task stays active.
+        (self.fake / "hang").touch()
+        (self.fake / "fail-cancel").touch()
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+let stop
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 10000, pollMs: 100,
+  onCancelRegister: (fn) => {{ stop = fn; return () => {{}} }},
+}}).then((res) => console.log(JSON.stringify(res)))
+setTimeout(() => stop('SIGTERM'), 250)
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertEqual(out["status"], "cancelled")
+        self.assertFalse(out["settled"])
+        # 2) codex-review: when timeout cancellation fails and task remains active, retry is refused until settled.
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "t3-cancels.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        r1 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "5", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 3, r1.stderr)
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertIn("unconfirmed cancellation", r2.stderr)
+        # Once the stuck task completes/settles, the retry clears the unsettled marker and succeeds.
+        (self.fake / "hang").unlink()
+        (self.fake / "fail-cancel").unlink()
+        r3 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "10", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(json.loads(r3.stdout)["approach"], "Keep it small.")
 
 
 if __name__ == "__main__":
