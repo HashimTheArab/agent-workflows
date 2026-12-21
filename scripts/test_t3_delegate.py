@@ -542,11 +542,16 @@ esac
         (self.fake / "answer-task-3.json").write_text(json.dumps({
             "head": "HEAD_SHA", "preserved": False, "evidence": ["stop before publishing"], "results": [],
         }))
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
+            "outcome": "done", "reason": "", "head": "HEAD_SHA",
+            "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed"}],
+        }))
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertIn("stop before publishing", r.stdout, r.stderr)
-        review, fixer, closure = self.t3_calls()
+        review, fixer, closure, repair = self.t3_calls()
         self.assertIn("Work ONLY in", review["task"])
         self.assertIn("Work ONLY in", fixer["task"])
+        self.assertIn("Work ONLY in", repair["task"])
         self.assertNotIn("Work ONLY in", closure["task"])
         self.assertIn("Never edit, commit or push there", closure["task"])
         self.assertIn("worktree add --detach", closure["task"])

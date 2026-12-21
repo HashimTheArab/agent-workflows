@@ -64,14 +64,16 @@ async function agent(prompt, { label, agentType, schema }) {
     const c = label.match(/^codex r(\d)/)
     if (c) {
       const findings = ((S.codex || {})[c[1]] || []).map((f) => ({ correctness: false, ...f })), risk = S.risk || { risky: true, reason: 'changes state' }
-      fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) ? { exit: 3, err: 'no usable review: secret-dsn' }
+      const failOnce = (S.codexFailOnce || []).includes(label) && calls.filter((x) => x === label).length === 1
+      fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) || failOnce ? { exit: 3, err: 'no usable review: secret-dsn' }
         : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, evidence: S.args.done.split('\n').map(() => 'x'.repeat(160)), counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
     }
     if (label.startsWith('publish ') && head === git('rev-parse work')) fs.writeFileSync(path.join(S.fake, 'real'), '')
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
     if (label.startsWith('publish ')) {
       fs.rmSync(path.join(S.fake, 'real'), {force:true})
-      if (!r.exitCode) setHead(git('rev-parse work'))
+      const pushed = git('rev-parse work')
+      if (!r.exitCode || pushed === git('rev-parse HEAD')) setHead(pushed)
     }
     // The commit the fake PR is at, or the one a scenario says the gate saw before HEAD moved.
     if (S.gatedHead[label]) r.output = r.output.replace(/^GATED=\w+$/m, `GATED=${S.gatedHead[label]}`)
@@ -82,11 +84,17 @@ async function agent(prompt, { label, agentType, schema }) {
   if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
   if (fx) {
     if (fx.gitlink) git(`update-index --cacheinfo 160000,${fx.gitlink},sub`)
-    if (fx.commit) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow || 1} >> a.go && git add a.go && git -c user.name=t -c user.email=t@t commit -qm grow`)
-    return { outcome: fx.outcome || 'done', reason: fx.reason || '', head: git('rev-parse HEAD'), dispositions: fx.dispositions || [] }
+    if (fx.reset) git(`reset --hard ${fx.reset}`)
+    if (fx.commit) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow || 1} >> ${fx.file || 'a.go'} && git add ${fx.file || 'a.go'} && git -c user.name=t -c user.email=t@t commit -qm ${JSON.stringify(fx.msg || 'grow')}`)
+    if (fx.emptyCommit) git('-c user.name=t -c user.email=t@t commit --allow-empty -qm empty')
+    return { outcome: fx.outcome || 'done', reason: fx.reason || '', head: fx.head ?? git('rev-parse HEAD'), dispositions: fx.dispositions || [] }
   }
-  if (/^closure/.test(label)) return { head: git('rev-parse HEAD'), preserved: S.preserved, evidence: S.preserved ? ['checked'] : ['original still works', 'the help hint regressed'], results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
-  if (/^arbiter/.test(label)) return S.arbiter ?? { verdict: 'rejection-valid', reason: 'ok' }
+  if (/^closure/.test(label)) {
+    const custom = (S.closures || {})[label]
+    if (custom) return { head: git('rev-parse HEAD'), ...custom }
+    return { head: git('rev-parse HEAD'), preserved: S.preserved, evidence: S.preserved ? ['checked'] : ['original still works', 'the help hint regressed'], results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
+  }
+  if (/^arbiter/.test(label)) return (S.arbiters || {})[label] ?? S.arbiter ?? { verdict: 'rejection-valid', reason: 'ok' }
   throw new Error(`unexpected agent ${label}`)
 }
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
@@ -257,7 +265,8 @@ class ConvergeBotsTest(unittest.TestCase):
                      path: str | None = None, garble: bool = False, codex: dict | None = None,
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
-                     codex_fail: list | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, **args) -> dict:
+                     codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -266,7 +275,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "retarget": retarget, "rebase": rebase, "codexFail": codex_fail or [], "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "home": str(self.home),
+            "retarget": retarget, "rebase": rebase, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -490,12 +499,16 @@ signal.pause()
     def test_upheld_dispute_keeps_the_unpublished_fix_open(self) -> None:
         draft = self.head()
         bug = {"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}
+        fx_disp = [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]
         out = self.run_workflow(
             [[]], deep={"1": [bug, {**bug, "title": "other"}]}, arbiter={"verdict": "finding-stands", "reason": "still fails"},
-            fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t"), disp("D1.2", "rejected")]}},
+            fixers={"fixer r1": {"commit": True, "dispositions": fx_disp},
+                    "fixer r1 repair": {"commit": True, "dispositions": fx_disp}},
         )
         self.assertIn("closure r1", out["calls"])
         self.assertIn("arbiter D1.2", out["calls"])
+        self.assertIn("closure r1 repair", out["calls"])
+        self.assertIn("arbiter D1.2 repair", out["calls"])
         self.assertEqual(self.head("work"), draft)
         self.assertEqual(out["result"]["fixed"], [])
         self.assertEqual({f["id"] for f in out["result"]["open"]}, {"D1.1", "D1.2"})
@@ -1061,11 +1074,14 @@ exec {shutil.which("git")} "$@"
 
     def test_green_gate_cannot_publish_a_weakened_contract(self) -> None:
         draft = self.head()
+        fx_disp = [disp("D1.1", "fixed", test="t")]
         out = self.run_workflow([[]], preserved=False, done="preserve automatic help",
                                 deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
-                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
-        for label in ("codex r1", "deep review r1", "fixer r1", "closure r1"):
+                                fixers={"fixer r1": {"commit": True, "dispositions": fx_disp},
+                                        "fixer r1 repair": {"commit": True, "dispositions": fx_disp}})
+        for label in ("codex r1", "deep review r1", "fixer r1", "closure r1", "fixer r1 repair", "closure r1 repair"):
             self.assertIn("preserve automatic help", out["prompts"][label])
+        self.assertIn("the help hint regressed", out["prompts"]["fixer r1 repair"])
         self.assertFalse(out["result"]["ready"])
         self.assertIn("the help hint regressed", out["result"]["handBack"])
         self.assertEqual(self.head("work"), draft)
@@ -1125,17 +1141,35 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"])
         self.assertNotIn("arbiter B1", out["calls"])
 
-    def test_p1_bot_thread_is_handed_back_without_a_fix(self) -> None:
+    def test_p1_bot_thread_is_settled_with_independent_verification_or_arbitration(self) -> None:
         saved = self.wt / ".git" / "converge-bot-threads.json"
         saved.touch()
         saved.chmod(0o644)
         body = '<!-- x -->\n\n**<picture><img alt=""></picture> Major** · **Correctness**\n\n**Race**'
-        out = self.run_workflow([[thread(1, body)]], fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}})
-        self.assertFalse(out["result"]["ready"])
-        self.assertNotIn("bot fixer", out["calls"])
-        self.assertEqual([f["title"] for f in out["result"]["open"]], ["Race"])
+        # Rejecting a P1 bot thread requires independent arbitration; upheld dispute stays open without publishing.
+        upheld = self.run_workflow(
+            [[thread(1, body)]],
+            fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]},
+                    "bot fixer repair": {"dispositions": [disp("B1", "rejected")]}},
+            arbiter={"verdict": "finding-stands", "reason": "race still present"},
+        )
+        self.assertFalse(upheld["result"]["ready"])
+        self.assertIn("bot fixer", upheld["calls"])
+        self.assertIn("arbiter B1", upheld["calls"])
+        self.assertEqual([f["title"] for f in upheld["result"]["open"]], ["Race"])
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(saved.read_text())[0]["scenario"], body)
+        # Confirmed stale P1 bot thread clears after arbiter agrees.
+        stale = self.run_workflow([[thread(1, body)]], fixers={"bot fixer": {"dispositions": [disp("B1", "rejected")]}},
+                                  arbiter={"verdict": "rejection-valid", "reason": "already fixed"})
+        self.assertTrue(stale["result"]["ready"], stale["result"])
+        self.assertIn("arbiter B1", stale["calls"])
+        # Real in-scope P1 bot thread fixed and verified locally before pushing.
+        fixed = self.run_workflow([[thread(1, body)]],
+                                  fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
+        self.assertTrue(fixed["result"]["ready"], fixed["result"])
+        self.assertIn("closure rbots", fixed["calls"])
+        self.assertIn("publish bots", fixed["calls"])
 
     def test_review_threads_are_read_across_pages(self) -> None:
         (self.fake / "q1.json").write_text(self.snapshot([thread(1, "**A**")], [CODERABBIT])
@@ -1468,14 +1502,20 @@ exec {shutil.which("git")} "$@"
         p2 = {"correctness": True, "severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
         gate = 'test "$(git log -1 --format=%s)" != grow'
         out = self.run_workflow([[]], base=self.size_repo(), risk={"risky": False, "reason": "none"}, gate=gate,
-                                codex={"1": [p2]}, fixers={"fixer r1": {"commit": True, "grow": 1, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+                                codex={"1": [p2]}, fixers={
+                                    "fixer r1": {"commit": True, "grow": 1, "dispositions": [disp("C1.1", "fixed", test="t")]},
+                                    "fixer r1 repair": {"commit": True, "grow": 2, "dispositions": [disp("C1.1", "fixed", test="t")]},
+                                })
         self.assertFalse(out["result"]["ready"], out["result"])
-        self.assertIn("gate 1 failed (exit 1): gate failed", out["result"]["handBack"])
-        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.assertIn("gate 1 repair failed (exit 1): gate failed", out["result"]["handBack"])
+        self.git("reset", "-q", "--hard", "HEAD~2")
         out = self.run_workflow([[thread(1, "**A**")]], gate=gate,
-                                fixers={"bot fixer": {"commit": True, "grow": 1, "dispositions": [disp("B1", "fixed", test="t")]}})
+                                fixers={
+                                    "bot fixer": {"commit": True, "grow": 1, "dispositions": [disp("B1", "fixed", test="t")]},
+                                    "bot fixer repair": {"commit": True, "grow": 2, "dispositions": [disp("B1", "fixed", test="t")]},
+                                })
         self.assertFalse(out["result"]["ready"], out["result"])
-        self.assertIn("gate bots failed (exit 1): gate failed", out["result"]["handBack"])
+        self.assertIn("gate bots repair failed (exit 1): gate failed", out["result"]["handBack"])
 
     def test_a_slow_gate_leaves_the_review_wait_within_the_step(self) -> None:
         # A gate of 7 minutes: the review waits what is left of the step's 540 s, and exit 75 picks it up after.
@@ -2064,12 +2104,12 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         self.assertIn("| C1.1 P1 [correctness] loses the edit (a.go:4) | Open | Still unresolved. |", ih)
         self.assertNotIn("Ready from workflow review.", ih)
 
-        # Pre-upgrade schema v1 checkpoint is rejected cleanly instead of resuming without handoff rows.
+        # Pre-upgrade schema v1/v2 checkpoint is rejected cleanly instead of resuming without handoff rows.
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 2)
-        ident[0] = 1
+        self.assertEqual(ident[0], 3)
+        ident[0] = 2
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))
         digest = self.git("hash-object", str(cp)).strip()
@@ -2077,6 +2117,273 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         legacy = self.run_workflow([[]], base="base", deepReview=True, body=old_body)
         self.assertFalse(legacy["result"]["ready"])
         self.assertIn("same worktree, head, base", legacy["result"]["handBack"])
+
+    def test_bounded_repair_recovers_from_closure_gate_and_claim_mismatch(self) -> None:
+        self.size_repo()
+        draft = self.head()
+        bug1 = {"correctness": True, "severity": "P2", "file": "a.go", "line": 1, "title": "flag bug", "scenario": "s"}
+        bug2 = {"correctness": True, "severity": "P1", "file": "a.go", "line": 2, "title": "other bug", "scenario": "s"}
+        d_both = [disp("C1.1", "fixed", test="t1"), disp("C1.2", "fixed", test="t2")]
+        # 1) Attempt 1 fails closure (e.g. P2 boolean flag); Attempt 2 fixes it and closure verifies full cumulative diff.
+        out = self.run_workflow(
+            [[]], base="base", codex={"1": [bug1, bug2]},
+            fixers={"fixer r1": {"commit": True, "grow": 1, "dispositions": d_both},
+                    "fixer r1 repair": {"commit": True, "grow": 2, "dispositions": d_both}},
+            closures={
+                "closure r1": {"preserved": True, "evidence": ["checked"], "results": [
+                    {"id": "C1.1", "closed": False, "reason": "boolean flag violates P2 rule"},
+                    {"id": "C1.2", "closed": True, "reason": "ok"},
+                ]},
+                "closure r1 repair": {"preserved": True, "evidence": ["checked"], "results": [
+                    {"id": "C1.1", "closed": True, "reason": "fixed without flag"},
+                    {"id": "C1.2", "closed": True, "reason": "still ok"},
+                ]},
+            },
+        )
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn("boolean flag violates P2 rule", out["prompts"]["fixer r1 repair"])
+        self.assertIn(f"git diff {draft}..", out["prompts"]["closure r1 repair"])
+        self.assertIn("verified by closure r1 repair", out["result"]["handoff"])
+        self.assertEqual(self.head("work"), self.head())
+        # 2) Repair that breaks a previously verified claim is rejected and not published.
+        self.git("reset", "--hard", draft)
+        self.git("branch", "-f", "work", draft)
+        reg = self.run_workflow(
+            [[]], base="base", codex={"1": [bug1, bug2]},
+            fixers={"fixer r1": {"commit": True, "grow": 1, "dispositions": d_both},
+                    "fixer r1 repair": {"commit": True, "grow": 2, "dispositions": d_both}},
+            closures={
+                "closure r1": {"preserved": True, "evidence": ["checked"], "results": [
+                    {"id": "C1.1", "closed": False, "reason": "flag"},
+                    {"id": "C1.2", "closed": True, "reason": "ok"},
+                ]},
+                "closure r1 repair": {"preserved": True, "evidence": ["checked"], "results": [
+                    {"id": "C1.1", "closed": True, "reason": "ok"},
+                    {"id": "C1.2", "closed": False, "reason": "repair broke C1.2"},
+                ]},
+            },
+        )
+        self.assertFalse(reg["result"]["ready"])
+        self.assertEqual(self.head("work"), draft)
+        self.assertIn("repair broke C1.2", reg["result"]["handoff"])
+        # 3) Repair producing an identical candidate tree stops early without calling closure again.
+        self.git("reset", "--hard", draft)
+        self.git("branch", "-f", "work", draft)
+        same_tree = self.run_workflow(
+            [[]], base="base", codex={"1": [bug1]},
+            fixers={"fixer r1": {"commit": True, "grow": 1, "dispositions": [disp("C1.1", "fixed", test="t1")]},
+                    "fixer r1 repair": {"emptyCommit": True, "dispositions": [disp("C1.1", "fixed", test="t1")]}},
+            closures={"closure r1": {"preserved": True, "evidence": ["checked"], "results": [
+                {"id": "C1.1", "closed": False, "reason": "still broken"},
+            ]}},
+        )
+        self.assertFalse(same_tree["result"]["ready"])
+        self.assertNotIn("closure r1 repair", same_tree["calls"])
+        self.assertIn("candidate tree unchanged", same_tree["result"]["handBack"])
+        self.assertIn("Verification failed: still broken", same_tree["result"]["handoff"])
+        # 4) Claim/commit mismatch on attempt 1 reconciles cleanly on attempt 2.
+        self.git("reset", "--hard", draft)
+        self.git("branch", "-f", "work", draft)
+        reconciled = self.run_workflow(
+            [[]], base="base", codex={"1": [bug1]},
+            fixers={"fixer r1": {"commit": True, "grow": 1, "dispositions": [disp("C1.1", "rejected")]},
+                    "fixer r1 repair": {"dispositions": [disp("C1.1", "fixed", test="t1")]}},
+        )
+        self.assertTrue(reconciled["result"]["ready"], reconciled["result"])
+        self.assertIn("closure r1 repair", reconciled["calls"])
+        # 5) Gate failure on attempt 1 recovers on attempt 2.
+        self.git("reset", "--hard", draft)
+        self.git("branch", "-f", "work", draft)
+        gate_ok = self.run_workflow(
+            [[]], base="base", codex={"1": [bug1]}, gate='test "$(git log -1 --format=%s)" != broken-gate',
+            fixers={"fixer r1": {"commit": True, "msg": "broken-gate", "grow": 1, "dispositions": [disp("C1.1", "fixed", test="t1")]},
+                    "fixer r1 repair": {"commit": True, "msg": "fixed-gate", "grow": 2, "dispositions": [disp("C1.1", "fixed", test="t1")]}},
+        )
+        self.assertTrue(gate_ok["result"]["ready"], gate_ok["result"])
+        self.assertIn("failed the gate", gate_ok["prompts"]["fixer r1 repair"])
+
+    def test_blank_preservation_failure_blocks_publication(self) -> None:
+        draft = self.head()
+        fx = {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}
+        failed = {"preserved": False, "results": []}
+        out = self.run_workflow(
+            [[]], codex={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+            fixers={"fixer r1": fx, "fixer r1 repair": fx},
+            closures={"closure r1": {**failed, "evidence": []}, "closure r1 repair": {**failed, "evidence": ["  "]}},
+        )
+        self.assertIn("closure r1 repair", out["calls"])
+        self.assertFalse(out["result"]["ready"])
+        self.assertIn("did not preserve", out["result"]["handBack"])
+        self.assertNotIn("publish 1", out["calls"])
+        self.assertEqual(self.head("work"), draft)
+
+    def test_bot_repair_resume_keeps_correctness_for_arbitration(self) -> None:
+        threads = [[thread(1, "**Race**"), thread(2, "**Other**")]]
+        stands = {"verdict": "finding-stands", "reason": "still broken"}
+        first = self.run_workflow(
+            threads, arbiter=stands, nulls=["arbiter B1 repair"],
+            fixers={"bot fixer": {"dispositions": [disp("B1", "rejected", correctness=True), disp("B2", "rejected")]},
+                    "bot fixer repair": {"commit": True, "dispositions": [disp("B1", "rejected"), disp("B2", "fixed", test="t")]}},
+        )
+        self.assertIn("arbiter B1", first["calls"])
+        self.assertTrue(first["result"]["resume"])
+        resumed = self.run_workflow(threads, body=(self.fake / "body.md").read_text(), arbiter=stands)
+        self.assertIn("arbiter B1 repair", resumed["calls"])
+        self.assertFalse(resumed["result"]["ready"])
+        self.assertNotIn("publish bots", resumed["calls"])
+        self.assertTrue(next(f for f in resumed["result"]["open"] if f["id"] == "B1")["correctness"])
+
+    def test_repair_cannot_dismiss_a_failed_bot_fix_without_arbitration(self) -> None:
+        threads = [[thread(1, "**Race**"), thread(2, "**Other**")]]
+        first = self.run_workflow(
+            threads, nulls=["bot fixer repair"],
+            fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t"), disp("B2", "rejected")]}},
+            closures={"closure rbots": {"preserved": True, "evidence": ["checked"], "results": [
+                {"id": "B1", "closed": False, "reason": "still broken"},
+            ]}},
+        )
+        self.assertTrue(first["result"]["resume"])
+        resumed = self.run_workflow(
+            threads, body=(self.fake / "body.md").read_text(),
+            fixers={"bot fixer repair": {"commit": True, "dispositions": [disp("B1", "rejected"), disp("B2", "fixed", test="t")]}},
+            arbiter={"verdict": "finding-stands", "reason": "still broken"},
+        )
+        self.assertIn("arbiter B1 repair", resumed["calls"])
+        self.assertNotIn("publish bots", resumed["calls"])
+        self.assertFalse(resumed["result"]["ready"])
+
+    def test_interrupted_repair_resumes_at_actual_commit(self) -> None:
+        for bots in (False, True):
+            with self.subTest(bots=bots):
+                threads = [[thread(1, "**Race**")]] if bots else [[]]
+                label, finding = ("bot fixer", "B1") if bots else ("fixer r1", "C1.1")
+                fixes = [disp(finding, "fixed", test="t")]
+                draft = self.head()
+                first = self.run_workflow(
+                    threads, nulls=[label + " repair"],
+                    codex={} if bots else {"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                    fixers={label: {"commit": True, "head": draft if bots else "", "dispositions": fixes}},
+                )
+                self.assertTrue(first["result"]["resume"])
+                candidate = self.head()
+                self.assertNotEqual(candidate, draft)
+                resumed = self.run_workflow(threads, body=(self.fake / "body.md").read_text(),
+                                            fixers={label + " repair": {"dispositions": fixes}})
+                self.assertTrue(resumed["result"]["ready"], resumed["result"])
+                self.assertNotIn(label, resumed["calls"])
+                self.assertIn(label + " repair", resumed["calls"])
+                self.assertEqual(self.head("work"), candidate)
+
+    def test_unavailable_reconciliation_resumes_without_republishing(self) -> None:
+        wrap = self.bin / "git"
+        wrap.write_text(f"""#!/bin/sh
+if [ "$1" = push ]; then
+  {shutil.which("git")} "$@" || exit 1
+  touch "$FAKE/offline"
+  exit 1
+fi
+if [ "$1" = ls-remote ] && [ -f "$FAKE/offline" ]; then exit 1; fi
+exec {shutil.which("git")} "$@"
+""")
+        wrap.chmod(0o755)
+        first = self.run_workflow(
+            [[]], codex={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}},
+        )
+        self.assertIn("reconcile publish 1", first["calls"])
+        self.assertNotIn("publish 1 retry", first["calls"])
+        self.assertFalse(first["result"]["ready"])
+        self.assertTrue(first["result"]["resume"])
+        wrap.unlink()
+        resumed = self.run_workflow([[]], body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertFalse({"publish 1", "fixer r1", "closure r1"}.intersection(resumed["calls"]))
+        self.assertEqual(self.head("work"), self.head())
+
+    def test_interrupted_second_closure_resumes_directly_at_repair(self) -> None:
+        self.size_repo()
+        bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
+        fx = {"fixer r1": {"commit": True, "grow": 1, "dispositions": [disp("C1.1", "fixed", test="t")]},
+              "fixer r1 repair": {"commit": True, "grow": 2, "dispositions": [disp("C1.1", "fixed", test="t")]}}
+        first = self.run_workflow(
+            [[]], base="base", codex={"1": [bug]}, fixers=fx,
+            closures={"closure r1": {"preserved": True, "evidence": ["checked"], "results": [{"id": "C1.1", "closed": False, "reason": "incomplete"}]}},
+            nulls=["closure r1 repair"],
+        )
+        self.assertFalse(first["result"]["ready"])
+        self.assertTrue(first["result"]["resume"])
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("fixer r1", resumed["calls"])
+        self.assertNotIn("closure r1", resumed["calls"])
+        self.assertIn("closure r1 repair", resumed["calls"])
+        self.assertEqual(self.head("work"), self.head())
+
+    def test_transient_publish_failure_reconciles_retries_and_resumes_and_codex_retries_exit_3(self) -> None:
+        self.size_repo()
+        bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
+        # 1) codex r1 retries once on transient exit 3 and succeeds.
+        retried_codex = self.run_workflow([[]], base="base", codex_fail_once=["codex r1"])
+        self.assertTrue(retried_codex["result"]["ready"], retried_codex["result"])
+        self.assertEqual(retried_codex["calls"].count("codex r1"), 2)
+        # 2) Ambiguous push that actually landed on remote reconciles cleanly without repushing.
+        wrap = self.bin / "git"
+        wrap.write_text(f"""#!/bin/sh
+if [ "$1" = push ] && [ ! -f "$FAKE/push-seen" ]; then
+  touch "$FAKE/push-seen"
+  {shutil.which("git")} "$@" || exit 1
+  exit 1
+fi
+exec {shutil.which("git")} "$@"
+""")
+        wrap.chmod(0o755)
+        landed = self.run_workflow([[]], base="base", codex={"1": [bug]},
+                                   fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertTrue(landed["result"]["ready"], landed["result"])
+        self.assertIn("reconcile publish 1", landed["calls"])
+        self.assertNotIn("publish 1 retry", landed["calls"])
+        self.assertEqual(self.head("work"), self.head())
+        # 3) Transient push failure before remote moved retries once and succeeds.
+        self.git("reset", "--hard", "HEAD~1")
+        self.git("branch", "-f", "work", self.head())
+        (self.fake / "push-seen").unlink()
+        wrap.write_text(f"""#!/bin/sh
+if [ "$1" = push ] && [ ! -f "$FAKE/push-seen" ]; then
+  touch "$FAKE/push-seen"
+  echo "transient TLS error" >&2
+  exit 1
+fi
+exec {shutil.which("git")} "$@"
+""")
+        wrap.chmod(0o755)
+        retried_push = self.run_workflow([[]], base="base", codex={"1": [bug]},
+                                         fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertTrue(retried_push["result"]["ready"], retried_push["result"])
+        self.assertIn("publish 1 retry", retried_push["calls"])
+        self.assertEqual(self.head("work"), self.head())
+        # 4) Persistent transient push failure saves a resume token and resumes at publish without rerunning fixer/closure.
+        self.git("reset", "--hard", "HEAD~1")
+        self.git("branch", "-f", "work", self.head())
+        wrap.write_text(f"""#!/bin/sh
+if [ "$1" = push ] && [ -f "$FAKE/block-push" ]; then
+  echo "network down" >&2
+  exit 1
+fi
+exec {shutil.which("git")} "$@"
+""")
+        wrap.chmod(0o755)
+        (self.fake / "block-push").touch()
+        blocked = self.run_workflow([[]], base="base", codex={"1": [bug]},
+                                    fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}})
+        self.assertFalse(blocked["result"]["ready"])
+        self.assertTrue(blocked["result"]["resume"])
+        (self.fake / "block-push").unlink()
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("fixer r1", resumed["calls"])
+        self.assertNotIn("closure r1", resumed["calls"])
+        self.assertIn("publish 1", resumed["calls"])
+        self.assertEqual(self.head("work"), self.head())
 
 
 if __name__ == "__main__":

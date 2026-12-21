@@ -15,13 +15,13 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - Investigate solo and read-only. For code PRs, run `converge-pr` before readiness or merge. Use Claude Code’s native workflow or pipe JSON to the installed command or Codex launcher in `delivery-loop`. Name it in delegated briefs. Follow stricter repo gates. Check access first and leave the PR open if unavailable.
 - Only the owner can skip review. Quote that instruction in the PR body. A changed head needs fresh evidence. After interruption, verify local and remote state before repeating writes. Resume in the same checkout with the same inputs or report the last checked commit and open findings.
 - Before coding, find the component that owns the data across repos. Keep one independently shippable behavior per PR. Write up to five verifiable outcomes without prescribing implementation. Only the owner settles product decisions. Get explicit owner authorization for merges, force-pushes, deploys and spending. Decide and report the rest. A size budget is optional and never gates delivery.
-- Keep new behavior out of a PR under review unless the owner changes its scope. Track unrelated work separately.
+- Keep new behavior out of a PR under review or after `Clean head` unless the owner changes its scope. Track unrelated work separately.
 - For risky changes, including copying, re-deriving or re-rendering data another component serves or adding a heavy runtime dependency, get two independent designs across the workspace. Choose the smaller one meeting the outcomes. Record ownership, lifetime, failure and rollout in a design note.
 - For a fix, show the regression test failing on the old code. Delete what the change replaces.
 - Give every role the current outcomes separately from builder notes. Verify each outcome on the draft and proposed fixes. Never weaken checks or undo requested behavior to satisfy review. Change test expectations only when the request warrants it.
-- Run one independent review. Add a second opinion for `deep: true` or unresolved prior correctness risks. Size or simplification advice alone never warrants a rewrite. Give concrete findings one fix pass. Independently verify fixes locally before pushing.
+- Run one independent review. Add a second opinion for `deep: true` or unresolved prior correctness risks. Size or simplification advice alone never warrants a rewrite. Settle concrete findings with up to two locally verified fix attempts before pushing.
 - Require a realistic trigger and material effect. Cover all public API uses the contract permits. Open P0, P1 or correctness risks at any severity block readiness and merge. Report the assumption and consequence. P2 fixes add no state, timers, flags or layers. Revert fixes that cause new findings.
-- Read advisory bots once on the final head. Judge all open findings, note missing results and never wait for bots or start another round for them. Post replies only with authorization.
+- Read advisory bots once on the final head. Settle open findings (verifying fixes or arbitrating P0/P1 and correctness rejections), note missing results and never wait for bots. Post replies only with authorization.
 - Require green mandatory checks and, where used, Review record on the current head before readiness or merge. Only review tooling writes a clean SHA. Only the owner writes `owner-accepted`. Before handoff or any approval or review request, send **Independent reviewer status** in chat (reviewers, fallback, SHA, counts, fixes and verifiers, required CI and Review record). Include the **Finding / Status / Was it right?** table even if empty. Cover prior risks, repeats and bots with verdicts and evidence. Ask questions last. Finish required device checks before release.
 - End the PR body with a `Built by` line naming every builder’s agent and model.
 <!-- agents-block:end -->
@@ -93,7 +93,7 @@ Its `models.json` alone sets every model, effort and role; its `neon-lead` profi
 - Check public contracts again when taking a fork change upstream. For reused storage, prove ownership and test adjacent data and retained results across writes. A fork's callers alone cannot establish an API guarantee.
 - P0, P1 and correctness risks at any priority need a verified fix or independent rejection with evidence. Hand back unresolved risks. List other findings as advisory.
 - Treat every review, human or bot, as input, not orders: check each claim against the code, tests and contract, and reject it with evidence when it is wrong or out of scope. Record the outcome in your report; post replies only where the owner's rules allow.
-- After a clean head changes (CI, lint or bot fix on the same merge base), run `codex-review <base> --since <clean head> --pr <n> --done "<outcomes>"`: up to 2 small (<=200 non-test lines) clean linear follow-ups advance `Clean head` automatically; merges and larger changes go to the owner.
+- After a clean head changes for a small CI, lint or bot fix (never new features), run `codex-review <base> --since <clean head> --pr <n> --done "<outcomes>"`: clean linear deltas (<=200 cumulative non-test lines, same merge base) advance `Clean head` without spending the 2-blocker repair budget, including final clean verification; merges and larger changes need a fresh review.
 
 ## Review handoff
 
@@ -104,8 +104,7 @@ saved record. Complete the returned `handoff` before asking for a decision.
    or extra opinion, subsequent fixes and verifiers, focused review range, required CI and Review record status.
 2. Use **Finding**, **Status** and **Was it right?** for every finding, including prior risks and bots. Give ID,
    severity, impact, repeat count, disposition (Fixed, Open, Follow-up or Rejected), verdict and evidence.
-3. If verification failed or a blocker remains, stop and explain who is affected, what can go wrong and the
-   options and costs. Put questions after the table.
+3. Hand back only for an unresolved defect after bounded repair, a product trade-off or missing authorization—never merely an exhausted counter. Explain who is affected, what can go wrong, options and costs. Put questions after the table.
 
 ## Scope
 
