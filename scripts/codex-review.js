@@ -263,7 +263,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     } finally {
       fs.rmSync(at('t3.active'), { force: true })
     }
-    if (res.settled === false && res.taskId) recordUnsettled(res.taskId)
+    if (res.settled === false && (res.taskId || !res.timedOut)) recordUnsettled(res.taskId || '')
     if (res.isolation === 'shared-fallback') {
       console.error(`t3-delegate: worktree isolation unavailable in non-git parent workspace; ran in detached review tree ${tree}`)
     }

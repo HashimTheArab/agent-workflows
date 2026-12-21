@@ -1109,7 +1109,25 @@ t3.runTaskAsync({{
         self.assertEqual(r2.returncode, 2, r2.stderr)
         self.assertIn("unconfirmed cancellation", r2.stderr)
 
-        # 3) converge-pr must NOT retry a rate-limited task_status error when cancellation is unconfirmed (settled=False).
+        # 2b) Lost launcher reply BEFORE timeout must also fail closed, persist unsettled, preserve tree, and block retry.
+        (self.fake / "drop-launch-reply").touch()
+        r2b = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "pre-timeout-lost"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2b.returncode, 3, r2b.stderr)
+        app_dir_pre = common / "approach-review" / f"{self.head[:12]}-{self.base[:12]}-{__import__('hashlib').sha256(json.dumps([['pre-timeout-lost'], []], separators=(',', ':')).encode()).hexdigest()[:12]}"
+        self.assertTrue((app_dir_pre / "unsettled").exists(), "pre-timeout lost reply did not persist unsettled marker")
+        self.assertTrue((app_dir_pre / "tree").exists(), "pre-timeout lost reply deleted active checkout")
+        (self.fake / "drop-launch-reply").unlink()
+        r2c = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "5", "--done", "pre-timeout-lost"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2c.returncode, 2, r2c.stderr)
+        self.assertIn("unconfirmed cancellation", r2c.stderr)
+
+        # 3) converge-pr must NOT retry a rate-limited task_status error OR resume while the unsettled fixer is still active.
         args = self.prepare_workflow()
         args.pop("deep", None)
         (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
@@ -1128,6 +1146,31 @@ t3.runTaskAsync({{
         self.assertEqual(r3.returncode, 1, r3.stderr + r3.stdout)
         fixer_calls = [c for c in self.t3_calls() if c.get("title") == "converge-pr: fixer r1"]
         self.assertEqual(len(fixer_calls), 1, f"converge-pr retried unsettled fixer: {fixer_calls}")
+        # Resume while the previous fixer is still unsettled must refuse immediately without launching another fixer.
+        r4 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r4.returncode, 2, r4.stderr + r4.stdout)
+        self.assertIn("unconfirmed cancellation", r4.stderr)
+        fixer_calls_after = [c for c in self.t3_calls() if c.get("title") == "converge-pr: fixer r1"]
+        self.assertEqual(len(fixer_calls_after), 1, f"resume launched overlapping fixer: {fixer_calls_after}")
+        # Once the stuck fixer settles without mutating HEAD, resuming clears converge-unsettled.json and completes cleanly.
+        (self.fake / "status-rate-limit-impl").unlink()
+        (self.fake / "fail-cancel").unlink()
+        (self.fake / f"answer-{HOST_JUDGE['id']}.json").write_text(json.dumps({
+            "outcome": "done", "reason": "not a bug", "head": "HEAD_SHA",
+            "dispositions": [{"id": "C1.1", "correctness": False, "action": "rejected", "reason": "false positive", "test": "", "causedBy": ""}],
+            "verdict": "rejection-valid",
+        }))
+        r5 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps(args),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r5.returncode, 0, r5.stderr + r5.stdout)
+        self.assertTrue(json.loads(r5.stdout)["ready"])
 
 
 if __name__ == "__main__":

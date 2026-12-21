@@ -47,7 +47,7 @@ function parseMcpOutput(stdout, stderr, status) {
     ? parsed.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim()
     : ''
   if (parsed?.isError) {
-    return { ok: false, error: textFromContent || JSON.stringify(parsed.structuredContent ?? parsed) }
+    return { ok: false, rejected: true, error: textFromContent || JSON.stringify(parsed.structuredContent ?? parsed) }
   }
   if (parsed && typeof parsed === 'object' && 'structuredContent' in parsed && parsed.structuredContent != null) {
     return { ok: true, data: parsed.structuredContent }
@@ -105,7 +105,7 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
     child.stderr.on('data', (chunk) => { stderr += chunk })
     child.on('error', (err) => {
       resolveClosed({ settled: true, taskId: '' })
-      finish({ ok: false, error: err.message })
+      finish({ ok: false, rejected: true, error: err.message })
     })
     child.on('close', (code) => {
       const reply = parseMcpOutput(stdout, stderr, code ?? 1)
@@ -378,7 +378,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       return { ok: false, timedOut: true, settled: true, isolation: isolation(), status: 'timed_out', error: start.error, text: '' }
     }
     if (!start.ok || !start.data?.taskId) {
-      return { ok: false, timedOut: false, settled: true, isolation: isolation(), status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
+      return { ok: false, timedOut: false, settled: Boolean(start.rejected), isolation: isolation(), status: 'start_failed', error: start.error || 'delegate_task returned no taskId', text: start.error || '' }
     }
     const taskId = start.data.taskId
     let cur = start.data

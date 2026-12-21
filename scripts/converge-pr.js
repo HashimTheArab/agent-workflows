@@ -84,6 +84,27 @@ async function main() {
     const s = spawnSync('git', ['-C', args.wt, 'status', '--porcelain'], { encoding: 'utf8' })
     return h.status === 0 && s.status === 0 ? `${h.stdout.trim()}\n${s.stdout}` : null
   }
+  const gitDir = (() => {
+    if (!args.wt) return ''
+    const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
+    return g.status === 0 ? g.stdout.trim() : ''
+  })()
+  const unsettledFile = gitDir ? path.join(gitDir, 'converge-unsettled.json') : ''
+  const recordUnsettled = (taskId = '') => {
+    if (unsettledFile) fs.writeFileSync(unsettledFile, JSON.stringify({ taskId }))
+  }
+  const checkUnsettled = () => {
+    if (!unsettledFile || !fs.existsSync(unsettledFile)) return
+    let pendingId = ''
+    try { pendingId = JSON.parse(fs.readFileSync(unsettledFile, 'utf8')).taskId || '' } catch {}
+    const settled = pendingId && t3.isAvailable() && (() => {
+      const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
+      return Boolean(st.ok && t3.isTaskDone(st.data))
+    })()
+    if (!settled) throw Object.assign(new Error(`previous T3 task ${pendingId || 'unknown'} in ${args.wt} has unconfirmed cancellation; retry once it settles`), { settled: false })
+    fs.rmSync(unsettledFile, { force: true })
+  }
+  checkUnsettled()
   const agent = async (prompt, { label, model, schema }) => {
     if (!Object.hasOwn(models, model)) throw new Error(`Unknown model for ${label}: ${model}`)
     const { id, effort } = models[model]
@@ -98,6 +119,7 @@ async function main() {
         throw new Error(`${label} returned no usable result\nworktree changed before rate-limit retry`)
       }
       if (t3Target) {
+        checkUnsettled()
         let retryTimer = null, signaled = false, errTail = ''
         const sigCleanup = () => { signaled = true; if (retryTimer) clearTimeout(retryTimer) }
         activeCleanups.add(sigCleanup)
@@ -117,7 +139,11 @@ async function main() {
               activeCleanups.add(fn)
               return () => activeCleanups.delete(fn)
             },
+            onLateCancel: ({ settled, taskId }) => {
+              if (!settled) recordUnsettled(taskId)
+            },
           })
+          if (res.settled === false && (res.taskId || !res.timedOut)) recordUnsettled(res.taskId || '')
           if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
           if (res.ok) return res.result
           errTail = res.text || res.error || ''
