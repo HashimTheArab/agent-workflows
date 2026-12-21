@@ -429,8 +429,7 @@ if (o['--pr']) {
     if (unresolved.heads.length) {
       const headTree = git('rev-parse', `${head}^{tree}`)
       for (const badHead of unresolved.heads) {
-        const bt = spawnSync('git', ['-C', root, 'rev-parse', '--verify', `${badHead}^{tree}`], { encoding: 'utf8' })
-        if (bt.status === 0 && bt.stdout.trim() === headTree) {
+        if (git('rev-parse', '--verify', `${badHead}^{tree}`) === headTree) {
           die(2, `commit tree is unchanged from unresolved follow-up ${badHead.slice(0, 12)}; fix the reported findings before re-reviewing`)
         }
       }

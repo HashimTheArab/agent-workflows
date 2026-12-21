@@ -568,9 +568,11 @@ Return the exact checked head and one result per claim. For a revert confirm the
       const res = await sh('read candidate tree', `cd ${WTQ} && git rev-parse ${sha}^{tree}`, phase)
       return res.exitCode === 0 ? res.output.trim().split('\n').pop() : ''
     }
-    const localState = async () => {
+    const reconcileHead = async () => {
       const res = await sh('check local state', `cd ${WTQ} && ${clean} && h="$(git rev-parse HEAD)" && git merge-base --is-ancestor ${before} "$h" && echo "LOCAL=$h"`, phase)
-      return res.exitCode === 0 ? res.output.match(/^LOCAL=([a-f0-9]{40})$/m)?.[1] || '' : ''
+      const actual = res.exitCode === 0 && res.output.match(/^LOCAL=([a-f0-9]{40})$/m)?.[1]
+      if (actual) saved[label].head = actual
+      return actual
     }
     const commitStage = (st, head) => {
       restoreRows()
@@ -598,12 +600,16 @@ Return the exact checked head and one result per claim. For a revert confirm the
       if (attempt === 2) {
         // Resumed bot threads come from a fresh snapshot, without the first fixer's classifications.
         const risks = new Set(saved[label].dispositions.filter(d => d.correctness).map(d => d.id))
-        for (const f of open) if (risks.has(f.id)) f.correctness = true
+        const required = new Set(lastCarried?.filter(f => f.mustFix).map(f => f.id))
+        for (const f of open) {
+          if (risks.has(f.id)) f.correctness = true
+          if (required.has(f.id)) f.mustFix = true
+        }
       }
       const fx = await fixer(fxLabel, attemptIntro, open, phase)
       if (fx.handBack) {
         if (attempt === 1 && fx.retryable) {
-          const actual = await localState()
+          const actual = await reconcileHead()
           if (actual) {
             lastFailure = fx.handBack
             attemptIntro = `Attempt 1 failed (${fx.handBack}). Actual clean HEAD is ${actual} (batch baseline ${before}). Reconcile your commit and dispositions cleanly for every id:`
@@ -617,7 +623,7 @@ Return the exact checked head and one result per claim. For a revert confirm the
       claimed = open.some(f => ['fixed', 'reverted'].includes(by.get(f.id).action))
       if (claimed !== (head !== before)) {
         if (attempt === 1) {
-          const actual = await localState()
+          const actual = await reconcileHead()
           if (actual) {
             lastFailure = `${fxLabel} claims do not match the commit`
             attemptIntro = `Attempt 1 claims disagreed with Git state (${lastFailure}; batch baseline ${before}, actual clean HEAD ${actual}). Fix any remaining defect or reconcile your dispositions against the actual HEAD (staying a clean fast-forward descendant of ${before}):`

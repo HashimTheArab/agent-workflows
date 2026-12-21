@@ -1013,6 +1013,26 @@ exec {real} "$@"
         self.assertIn(f"Clean head: {final_head} from {self.base}", body5)
         self.assertTrue(check(body5, final_head, [self.base], str(self.wt))[0])
 
+    def test_unavailable_blocked_tree_prevents_clean_review(self) -> None:
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        clean = self.git("rev-parse", "HEAD")
+        (self.wt / "a.go").write_text("bad fix\n")
+        bad = self.commit("bad fix")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--since", clean, "--pr", "1").returncode, 0)
+        body = self.fake / "body.md"
+        missing = "f" * 40
+        blocked = body.read_text().replace(bad, missing)
+        self.push_empty_commit()
+        self.answer([])
+        for mode in (("--since", clean), ("--last",)):
+            with self.subTest(mode=mode):
+                body.write_text(blocked)
+                result = self.review(*mode, "--pr", "1")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(missing, result.stderr)
+                self.assertEqual(body.read_text(), blocked)
+
     def test_post_clean_followup_guards_size_ancestry_retarget_and_base_clean_head(self) -> None:
         clean_head = self.git("rev-parse", "HEAD")
         # No Clean head -> refused.

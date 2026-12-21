@@ -86,7 +86,7 @@ async function agent(prompt, { label, agentType, schema }) {
     if (fx.reset) git(`reset --hard ${fx.reset}`)
     if (fx.commit) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow || 1} >> ${fx.file || 'a.go'} && git add ${fx.file || 'a.go'} && git -c user.name=t -c user.email=t@t commit -qm ${JSON.stringify(fx.msg || 'grow')}`)
     if (fx.emptyCommit) git('-c user.name=t -c user.email=t@t commit --allow-empty -qm empty')
-    return { outcome: fx.outcome || 'done', reason: fx.reason || '', head: fx.head || git('rev-parse HEAD'), dispositions: fx.dispositions || [] }
+    return { outcome: fx.outcome || 'done', reason: fx.reason || '', head: fx.head ?? git('rev-parse HEAD'), dispositions: fx.dispositions || [] }
   }
   if (/^closure/.test(label)) {
     const custom = (S.closures || {})[label]
@@ -2231,6 +2231,47 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         self.assertFalse(resumed["result"]["ready"])
         self.assertNotIn("publish bots", resumed["calls"])
         self.assertTrue(next(f for f in resumed["result"]["open"] if f["id"] == "B1")["correctness"])
+
+    def test_repair_cannot_dismiss_a_failed_bot_fix_without_arbitration(self) -> None:
+        threads = [[thread(1, "**Race**"), thread(2, "**Other**")]]
+        first = self.run_workflow(
+            threads, nulls=["bot fixer repair"],
+            fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t"), disp("B2", "rejected")]}},
+            closures={"closure rbots": {"preserved": True, "evidence": ["checked"], "results": [
+                {"id": "B1", "closed": False, "reason": "still broken"},
+            ]}},
+        )
+        self.assertTrue(first["result"]["resume"])
+        resumed = self.run_workflow(
+            threads, body=(self.fake / "body.md").read_text(),
+            fixers={"bot fixer repair": {"commit": True, "dispositions": [disp("B1", "rejected"), disp("B2", "fixed", test="t")]}},
+            arbiter={"verdict": "finding-stands", "reason": "still broken"},
+        )
+        self.assertIn("arbiter B1 repair", resumed["calls"])
+        self.assertNotIn("publish bots", resumed["calls"])
+        self.assertFalse(resumed["result"]["ready"])
+
+    def test_interrupted_repair_resumes_at_actual_commit(self) -> None:
+        for bots in (False, True):
+            with self.subTest(bots=bots):
+                threads = [[thread(1, "**Race**")]] if bots else [[]]
+                label, finding = ("bot fixer", "B1") if bots else ("fixer r1", "C1.1")
+                fixes = [disp(finding, "fixed", test="t")]
+                draft = self.head()
+                first = self.run_workflow(
+                    threads, nulls=[label + " repair"],
+                    codex={} if bots else {"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                    fixers={label: {"commit": True, "head": draft if bots else "", "dispositions": fixes}},
+                )
+                self.assertTrue(first["result"]["resume"])
+                candidate = self.head()
+                self.assertNotEqual(candidate, draft)
+                resumed = self.run_workflow(threads, body=(self.fake / "body.md").read_text(),
+                                            fixers={label + " repair": {"dispositions": fixes}})
+                self.assertTrue(resumed["result"]["ready"], resumed["result"])
+                self.assertNotIn(label, resumed["calls"])
+                self.assertIn(label + " repair", resumed["calls"])
+                self.assertEqual(self.head("work"), candidate)
 
     def test_unavailable_reconciliation_resumes_without_republishing(self) -> None:
         wrap = self.bin / "git"
