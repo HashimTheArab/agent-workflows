@@ -136,7 +136,7 @@ if tool == "task_status":
         body = (fake / "answer.json").read_text().replace("HEAD_SHA", head)
     if (fake / "wrap-markdown").exists():
         body = f"Here is the JSON result:\\n```json\\n{body}\\n```\\nDone."
-    executed = (fake / "executed-model-deep").read_text().strip() if req.get("title") == "converge-pr: deep review r1" and (fake / "executed-model-deep").exists() else None
+    executed = (fake / "executed-model-all").read_text().strip() if (fake / "executed-model-all").exists() else ((fake / "executed-model-deep").read_text().strip() if req.get("title") == "converge-pr: deep review r1" and (fake / "executed-model-deep").exists() else None)
     emit({
         "taskId": tid, "status": "completed", "latestTerminalStatus": "completed",
         "workState": "result_available", "hasPendingChildRuns": False,
@@ -1339,6 +1339,16 @@ t3.runTaskAsync({{
         (self.fake / "executed-model-deep").unlink()
         self.assertEqual(r_exec.returncode, 1, r_exec.stderr + r_exec.stdout)
         self.assertIn("distinct second model", json.loads(r_exec.stdout)["handBack"])
+        # 4) If T3 substitutes the same executedModel on BOTH primary and deep reviews, distinctness fails closed.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "executed-model-all").write_text("shared-substitute")
+        r_sub = subprocess.run(
+            ["node", str(CONVERGE_PR)], input=json.dumps({**args, "done": "outcome four"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        (self.fake / "executed-model-all").unlink()
+        self.assertEqual(r_sub.returncode, 1, r_sub.stderr + r_sub.stdout)
+        self.assertIn("distinct second model", json.loads(r_sub.stdout)["handBack"])
 
 
 if __name__ == "__main__":
