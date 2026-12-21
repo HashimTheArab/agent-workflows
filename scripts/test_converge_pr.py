@@ -605,6 +605,35 @@ signal.pause()
         self.assertEqual([c for c in out["calls"] if c.startswith("arbiter")], [])
         self.assertEqual(len(self.mutations()), 2)
 
+        # Returning blocked on advisory-only P2/P3 bot threads with a clean worktree does not stall convergence
+        # and does not post unverified replies.
+        blocked_adv = self.run_workflow(
+            [[thread(1, "**Advisory product question**")]], replyBots=True,
+            fixers={"bot fixer": {"outcome": "blocked", "reason": "needs product input"}},
+        )
+        self.assertTrue(blocked_adv["result"]["ready"], blocked_adv["result"])
+        self.assertEqual(blocked_adv["result"]["open"], [])
+        self.assertEqual(len(self.mutations()), 2)  # no new replies posted when bot fixer returned blocked
+        self.assertTrue(any("needs product input" in f for f in blocked_adv["result"]["followUps"]))
+        self.assertIn("bot fixer blocked on advisory thread", blocked_adv["result"]["bots"][0])
+
+        # If bot fixer mutated the checkout before returning blocked, fail closed.
+        blocked_dirty = self.run_workflow(
+            [[thread(1, "**Advisory product question**")]], replyBots=True,
+            fixers={"bot fixer": {"commit": True, "outcome": "blocked", "reason": "partial edit"}},
+        )
+        self.assertFalse(blocked_dirty["result"]["ready"])
+        self.assertIn("bot fixer blocked: partial edit", blocked_dirty["result"]["handBack"])
+        subprocess.run(["git", "-C", self.wt, "reset", "-q", "--hard", "HEAD~1"], check=True)
+
+        # A P1 bot thread returning blocked still hands back.
+        blocked_p1 = self.run_workflow(
+            [[thread(1, "_Major_\n\n**Blocking defect**")]], replyBots=True,
+            fixers={"bot fixer": {"outcome": "blocked", "reason": "out of scope"}},
+        )
+        self.assertFalse(blocked_p1["result"]["ready"])
+        self.assertIn("bot fixer blocked: out of scope", blocked_p1["result"]["handBack"])
+
     def test_cosmetic_bot_nits_are_listed_after_triage(self) -> None:
         out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True,
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}})
@@ -1196,11 +1225,12 @@ exec {shutil.which("git")} "$@"
     def test_p1_findings_require_arbiter_while_p2_p3_correctness_stay_advisory(self) -> None:
         nit = {"severity": "P3", "correctness": False, "file": "a.go", "title": "nit", "scenario": "s"}
         p2_corr = {"severity": "P2", "correctness": True, "file": "a.go", "title": "minor correctness", "scenario": "s"}
+        p0_bug = {"severity": "P0", "correctness": False, "file": "a.go", "title": "Auth bypass", "scenario": "s"}
         p1_bug = {"severity": "P1", "correctness": True, "file": "a.go", "title": "A second record overwrites the first", "scenario": "s"}
-        out = self.run_workflow([[]], codex={"1": [nit] * 10 + [p2_corr, p1_bug]}, deep={"1": [p2_corr, p1_bug]},
-                                fixers={"fixer r1": {"dispositions": [disp("C1.12", "rejected"), disp("D1.2", "rejected")]}})
+        out = self.run_workflow([[]], codex={"1": [nit] * 10 + [p2_corr, p0_bug, p1_bug]}, deep={"1": [p2_corr, p1_bug]},
+                                fixers={"fixer r1": {"dispositions": [disp("C1.12", "rejected"), disp("C1.13", "rejected"), disp("D1.2", "rejected")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("arbiter")), ["arbiter C1.12", "arbiter D1.2"])
+        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("arbiter")), ["arbiter C1.12", "arbiter C1.13", "arbiter D1.2"])
         self.assertIn("[correctness] A second record overwrites the first", out["result"]["review"])
         self.assertEqual(len(out["result"]["followUps"]), 12)
 
@@ -1572,12 +1602,13 @@ exec {shutil.which("git")} "$@"
         self.assertNotIn("deep review r1", out["calls"])
         asked = self.run_workflow([[]], risk={"risky": True, "reason": "changes persistence"}, deepReview=True)
         self.assertIn("deep review r1", asked["calls"])
-        prior_p2 = ("<!-- converge-pr:review:start -->\n### Review\n"
-                    "- [P2] [correctness] Advisory note (a.go:3)\nClean head: none yet\n"
-                    "<!-- converge-pr:review:end -->\n")
-        skipped_p2 = self.run_workflow([[]], body=prior_p2, risk={"risky": False, "reason": "none"})
-        self.assertTrue(skipped_p2["result"]["ready"], skipped_p2["result"])
-        self.assertNotIn("deep review r1", skipped_p2["calls"])
+        prior_p23 = ("<!-- converge-pr:review:start -->\n### Review\n"
+                     "- [P2] [correctness] Advisory note (a.go:3)\n"
+                     "- [P3] [correctness] Minor note (a.go:4)\nClean head: none yet\n"
+                     "<!-- converge-pr:review:end -->\n")
+        skipped_p23 = self.run_workflow([[]], body=prior_p23, risk={"risky": False, "reason": "none"})
+        self.assertTrue(skipped_p23["result"]["ready"], skipped_p23["result"])
+        self.assertNotIn("deep review r1", skipped_p23["calls"])
         prior_p1_plain = ("<!-- converge-pr:review:start -->\n### Review\n"
                           "- [P1] Unchecked error path (a.go:7)\nClean head: none yet\n"
                           "<!-- converge-pr:review:end -->\n")
