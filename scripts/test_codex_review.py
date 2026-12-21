@@ -39,9 +39,16 @@ echo "$*" | tr '\\n' ' ' >> "$FAKE/claude-calls"; echo >> "$FAKE/claude-calls"
 sed "s/HEAD_SHA/$(git rev-parse HEAD)/" "$FAKE/answer.json" | jq -c '{is_error: false, structured_output: .}'
 """
 GH = """#!/bin/sh
+echo "$*" >> "$FAKE/gh-calls"
 case "$*" in
-  *"pr view"*) jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" '{body: $b, headRefOid: $h, baseRefOid: $o}' ;;
-  *"pr edit"*) cp "$5" "$FAKE/body.md" ;;
+  *"api "*"-X PATCH"*)
+    jq -j .body > "$FAKE/body.md" ;;
+  "api "*)
+    f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
+    jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" \\
+      '{body: $b, head: {sha: $h}, base: {sha: $o}}' |
+      if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
+  *) echo "unexpected gh call: $*" >&2; exit 99 ;;
 esac
 """
 P2 = {"correctness": False, "severity": "P2", "file": "a.go", "line": 3, "title": "bug", "scenario": "s"}
@@ -169,11 +176,11 @@ class CodexReviewTest(unittest.TestCase):
         self.assertIn("whole-PR", v["beforeReply"])
 
     def test_failed_body_edit_still_prints_the_completed_review(self) -> None:
-        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5" "$FAKE/body.md"', 'exit 1'))
+        (self.tmp / "bin" / "gh").write_text(GH.replace('jq -j .body > "$FAKE/body.md"', 'exit 1'))
         self.answer([P2])
         r = self.review("--pr", "1")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("gh pr edit", r.stderr)
+        self.assertIn("gh api -X PATCH", r.stderr)
         self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
         self.assertIn("Independent reviewer status", r.stdout)
         v = json.loads(r.stdout)
@@ -185,7 +192,7 @@ class CodexReviewTest(unittest.TestCase):
         (self.tmp / "bin" / "gh").write_text("#!/bin/sh\nexit 1\n")
         r2 = self.review("--pr", "1")
         self.assertEqual(r2.returncode, 2)
-        self.assertIn("gh pr view", r2.stderr)
+        self.assertIn("gh api repos/", r2.stderr)
         v2 = json.loads(r2.stdout)
         self.assertIn(CODEX_NAME, v2["handoff"])
         self.assertIn("| 1 P2 bug | Open | Unresolved |", v2["handoff"])
@@ -550,7 +557,7 @@ exec {real} "$@"
         head = self.commit("next")
         (self.fake / "prbase").write_text(original)
         gh = self.tmp / "bin" / "gh"
-        gh.write_text(GH.replace('cp "$5" "$FAKE/body.md"', f'cp "$5" "$FAKE/body.md"; test -e "$FAKE/written" || cp "$5" "$FAKE/written"; echo {self.base} > "$FAKE/prbase"'))
+        gh.write_text(GH.replace('jq -j .body > "$FAKE/body.md"', f'jq -j .body > "$FAKE/body.md"; test -e "$FAKE/written" || cp "$FAKE/body.md" "$FAKE/written"; echo {self.base} > "$FAKE/prbase"'))
         result = self.review("--pr", "1", base=original)
         self.assertIn("PR moved", result.stderr)
         written = (self.fake / "written").read_text()
@@ -702,7 +709,7 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         self.answer([{**P2, "severity": "P1"}])
         tip = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}"), "-p", self.base, "-m", "advance")
-        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5" "$FAKE/body.md"', f'cp "$5" "$FAKE/body.md"; echo {tip} > "$FAKE/prbase"'))
+        (self.tmp / "bin" / "gh").write_text(GH.replace('jq -j .body > "$FAKE/body.md"', f'jq -j .body > "$FAKE/body.md"; echo {tip} > "$FAKE/prbase"'))
         self.assertIn("PR moved", self.review("--opus-first", "--pr", "1").stderr)
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
@@ -711,8 +718,10 @@ exec {real} "$@"
         self.assertEqual(self.review("--done", "show the requested value").returncode, 0)
         self.answer([])
         self.assertEqual(self.review("--opus-first", "--done", "show the requested value").returncode, 0)
-        (self.tmp / "bin" / "gh").write_text(GH.replace('cp "$5"', 'grep -q "Claude Opus" "$5" && sleep 1; cp "$5"')
-                                            .replace("baseRefOid: $o}' ;;", "baseRefOid: $o}'; sleep 1 ;;"))
+        (self.tmp / "bin" / "gh").write_text(
+            GH.replace('jq -j .body > "$FAKE/body.md"', 'cat > "$FAKE/patch.tmp"; grep -q "Claude Opus" "$FAKE/patch.tmp" && sleep 1; jq -j .body "$FAKE/patch.tmp" > "$FAKE/body.md"')
+              .replace('if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;', 'if [ -n "$f" ]; then jq -r "$f"; else cat; fi; sleep 1 ;;')
+        )
         runs = [subprocess.Popen(["node", SCRIPT, self.base, "--pr", "1", "--done", "show the requested value", *flags], cwd=self.wt, env=self.env,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for flags in ([], ["--opus-first"])]
         for run in runs:
@@ -1245,6 +1254,22 @@ exec {real} "$@"
         r_cum = self.review("--since", head1, "--pr", "1")
         self.assertEqual(r_cum.returncode, 2)
         self.assertIn("cumulative follow-up delta", r_cum.stderr)
+
+    def test_pr_rest_accepts_full_url_and_rejects_invalid_identifier(self) -> None:
+        for flag, val, msg in (("--pr", "not-a-pr", "invalid PR identifier"), ("--pr", "", "invalid PR identifier"), ("--wait", "abc", "invalid --wait"), ("--wait", "", "invalid --wait")):
+            r_inv = self.review(flag, val)
+            self.assertEqual(r_inv.returncode, 2)
+            self.assertIn(msg, r_inv.stderr)
+        self.assertEqual(self.calls(), [])
+        r_url = self.review("--pr", "https://github.com/acme/repo/pull/42")
+        self.assertEqual(r_url.returncode, 0, r_url.stderr)
+        r_ghe = self.review("--pr", "https://ghe.example.com/acme/repo/pull/7")
+        self.assertEqual(r_ghe.returncode, 0, r_ghe.stderr)
+        gh_calls = (self.fake / "gh-calls").read_text().splitlines()
+        self.assertTrue(any("api --hostname github.com repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
+        self.assertTrue(any("api --hostname github.com -X PATCH repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
+        self.assertTrue(any("api --hostname ghe.example.com repos/acme/repo/pulls/7" in c for c in gh_calls), gh_calls)
+        self.assertFalse(any("pr view" in c or "pr edit" in c for c in gh_calls), gh_calls)
 
 
 if __name__ == "__main__":

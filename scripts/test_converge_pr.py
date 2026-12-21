@@ -2443,6 +2443,60 @@ exec {shutil.which("git")} "$@"
         self.assertIn('"id": "D1.1"', resumed["prompts"]["fixer r1"])
         self.assertLess(resumed["prompts"]["fixer r1"].index('"id": "C1.1"'), resumed["prompts"]["fixer r1"].index('"id": "D1.1"'))
 
+    def test_byte_budget_pagination_and_host_direct_json_reads(self) -> None:
+        self.size_repo()
+        # 1) Native Claude mode: findings 0..2 each have a 2500-char file path (with a literal '{') so the 5-item
+        # initial inline print exceeds the 6000-char shell tail limit and gets truncated; readAll must discard the
+        # truncated suffix, restart from index 0 with clipped file paths, and read all 35 unique findings across batches.
+        long_findings = [
+            {"severity": "P3", "correctness": False,
+             "file": ("deep/{dir}/" * 230 + f"f_{i:02d}.go") if i < 3 else f"pkg/module/sub/file_{i:02d}.go",
+             "line": 100 + i, "title": f"Finding {i:02d}: " + ("x" * 108), "scenario": "s"}
+            for i in range(35)
+        ]
+        out = self.run_workflow([[]], base="base", codex={"1": long_findings})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual(len(out["result"]["followUps"]), 35)
+        for i in range(35):
+            self.assertTrue(any(f"Finding {i:02d}:" in item for item in out["result"]["followUps"]), f"missing Finding {i:02d}")
+        self.assertIn("read codex r1 findings 2", out["calls"])
+        self.assertIn("read codex r1 findings 3", out["calls"])
+        # 2) Node host mode reads the JSON file directly (zero extra read-findings pagination shell steps).
+        codex = self.bin / "codex"
+        codex.write_text(fill(r"""#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+findings = [
+    {"severity": "P3", "correctness": False, "file": f"pkg/f_{i:02d}.go", "line": i + 1,
+     "title": f"Nit {i:02d}: " + ("y" * 100), "scenario": "s"}
+    for i in range(12)
+]
+Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "none", "evidence": ["checked"], "findings": findings}))
+"""))
+        codex.chmod(0o755)
+        subprocess.run(["git", "-C", self.wt, "checkout", "-q", "-B", "work"], check=True)
+        subprocess.run(["git", "-C", self.wt, "push", "-q", "-f", "origin", "work:work"], check=True)
+        (self.fake / "real").touch()
+        subprocess.run(["git", "-C", self.wt, "fetch", "origin"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", self.wt, "branch", "-u", "origin/work"], check=True, capture_output=True)
+        (self.fake / "head").write_text(self.head())
+        (self.fake / "body.md").write_text("")
+        (self.fake / "threads.json").write_text(self.snapshot([], []))
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"],
+                             input=json.dumps(dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")),
+                             text=True, env=env, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        res = json.loads(run.stdout)
+        self.assertTrue(res["ready"])
+        self.assertEqual(len(res["followUps"]), 12)
+        self.assertNotIn("read codex r1 findings", run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -216,8 +216,14 @@ exit 99
 
 GH = """#!/bin/sh
 case "$*" in
-  *"pr view"*) jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" '{body: $b, headRefOid: $h, baseRefOid: $o}' ;;
-  *"pr edit"*) cp "$5" "$FAKE/body.md" ;;
+  *"api "*"-X PATCH"*)
+    jq -j .body > "$FAKE/body.md" ;;
+  "api "*)
+    f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
+    jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" \\
+      '{body: $b, head: {sha: $h}, base: {sha: $o}}' |
+      if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
+  *) echo "unexpected gh call: $*" >&2; exit 99 ;;
 esac
 """
 

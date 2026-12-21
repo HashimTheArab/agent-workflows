@@ -43,6 +43,38 @@ const run = (cmd, args, opts = {}) => {
 }
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
+const originHost = () => {
+  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8' })
+  if (r.status !== 0) return ''
+  const u = r.stdout.trim()
+  return u.match(/^https?:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1]
+    || u.match(/^ssh:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1]
+    || u.match(/^[^@/\s]+@([^:/\s]+):/)?.[1]
+    || ''
+}
+const prApiTarget = (ref) => {
+  const url = String(ref || '').match(/^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#]|$)/)
+  if (url) return { host: url[1], path: `repos/${url[2]}/${url[3]}/pulls/${url[4]}` }
+  if (/^\d+$/.test(String(ref || ''))) return { host: originHost(), path: `repos/{owner}/{repo}/pulls/${ref}` }
+  die(2, `invalid PR identifier: ${ref}`)
+}
+const ghHostArgs = (host) => (host ? ['--hostname', host] : [])
+const readPrRest = (ref, { bestEffort = false } = {}) => {
+  const { host, path: apiPath } = prApiTarget(ref)
+  const args = ['api', ...ghHostArgs(host), apiPath, '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha}']
+  if (bestEffort) {
+    const r = spawnSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 28 })
+    if (r.status !== 0) return null
+    try { return JSON.parse(r.stdout) } catch { return null }
+  }
+  return JSON.parse(run('gh', args))
+}
+const writePrBodyRest = (ref, bodyFile) => {
+  const { host, path: apiPath } = prApiTarget(ref)
+  run('gh', ['api', ...ghHostArgs(host), '-X', 'PATCH', apiPath, '--input', '-'], {
+    input: JSON.stringify({ body: fs.readFileSync(bodyFile, 'utf8') }),
+  })
+}
 const { setTimeout: sleep } = require('node:timers/promises')
 function acquire(file) {
   const lock = fs.openSync(file, 'a')
@@ -60,6 +92,9 @@ for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   else o._.push(a[i])
 }
 if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+const rawWait = '--wait' in o ? (String(o['--wait']).trim() ? Number(o['--wait']) : NaN) : 540
+if (!Number.isFinite(rawWait) || rawWait < 0) die(2, `invalid --wait: ${o['--wait']}`)
+if ('--pr' in o) prApiTarget(o['--pr'])
 if ('--prior-blockers' in o && !o['--now']) die(2, '--prior-blockers is internal')
 
 const done = (o['--done'] || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
@@ -110,13 +145,10 @@ if (o['--now']) {
     if (Array.isArray(parsed)) promptPriorBlockers = parsed.filter(s => typeof s === 'string' && s.trim())
   } catch {}
 } else if (o['--pr'] && since) {
-  // Best-effort read before launching the worker so unresolved follow-up blockers are checked explicitly.
-  const pre = spawnSync('gh', ['pr', 'view', o['--pr'], '--json', 'body'], { encoding: 'utf8', maxBuffer: 1 << 28 })
-  if (pre.status === 0) {
-    try {
-      const preBody = JSON.parse(pre.stdout).body || ''
-      promptPriorBlockers = extractUnresolvedFollowUps(readReviewSection(preBody), since).findings
-    } catch {}
+  // Best-effort REST read before launching the worker so unresolved follow-up blockers are checked explicitly.
+  const pre = readPrRest(o['--pr'], { bestEffort: true })
+  if (pre) {
+    promptPriorBlockers = extractUnresolvedFollowUps(readReviewSection(pre.body || ''), since).findings
   }
 }
 const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
@@ -383,7 +415,12 @@ if (t3.isAvailable() && worker > 1) {
     })
   }
 }
-for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exit')); await sleep(2000)) {
+const pollSteps = [250, 500, 1000, 2000]
+for (let poll = 0, until = Date.now() + rawWait * 1000; !read(at('exit')); poll++) {
+  if (poll > 0) {
+    const rem = until - Date.now()
+    if (rem > 0) await sleep(Math.min(pollSteps[Math.min(poll - 1, pollSteps.length - 1)], rem))
+  }
   if (read(at('timed_out')) === '3') {
     fs.writeFileSync(at('seen'), 'yes')
     fs.rmSync(at('timed_out'), { force: true })
@@ -391,7 +428,7 @@ for (const until = Date.now() + Number(o['--wait'] || 540) * 1000; !read(at('exi
   }
   if (!alive()) await sleep(1000) // the exit file lands just after the process ends
   if (!alive() && !read(at('exit'))) fs.writeFileSync(at('exit'), '70')
-  else if (Date.now() > until) die(75, `still running; run the same command again to keep waiting (log: ${at('log')})`)
+  else if (!read(at('exit')) && Date.now() > until) die(75, `still running; run the same command again to keep waiting (log: ${at('log')})`)
 }
 const code = Number(read(at('exit')))
 if (code !== 0) { fs.writeFileSync(at('seen'), 'yes'); die(code, `${read(at('out')).slice(-1500)}\n${read(at('log')).slice(-2500)}`) }
@@ -402,7 +439,7 @@ if (o['--pr']) {
   const bodyLock = acquire(path.join(common, 'codex-review-body.lock'))
   let handoff = [v]
   process.once('exit', () => printReview(...handoff))
-  const pr = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'body,headRefOid,baseRefOid']))
+  const pr = readPrRest(o['--pr'])
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
   // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
   const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
@@ -532,8 +569,8 @@ if (o['--pr']) {
       const section = `${inner}\n${followUpBlock}${capped ? capNotice : ''}\n${END}`
       const next = [...body.slice(0, s), section, ...body.slice(end + 1)].join('\n')
       fs.writeFileSync(at('body.md'), next)
-      run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
-      const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
+      writePrBodyRest(o['--pr'], at('body.md'))
+      const current = readPrRest(o['--pr'])
       if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
       if (capped) die(2, capError)
     }
@@ -578,10 +615,10 @@ if (o['--pr']) {
     const next = old ? [...body.slice(0, s), section, ...(mergedHistory ? [HISTORY, mergedHistory, HISTORY_END] : []),
       ...body.slice(Math.max(end, historyEnd) + 1)].join('\n') : `${body.join('\n')}\n\n${section}\n`
     fs.writeFileSync(at('body.md'), next)
-    run('gh', ['pr', 'edit', o['--pr'], '--body-file', at('body.md')])
+    writePrBodyRest(o['--pr'], at('body.md'))
   }
   // A second body write could erase a concurrent edit. The checker validates the recorded merge base.
-  const current = JSON.parse(run('gh', ['pr', 'view', o['--pr'], '--json', 'headRefOid,baseRefOid']))
+  const current = readPrRest(o['--pr'])
   if (current.headRefOid !== head || current.baseRefOid !== pr.baseRefOid) die(2, 'PR moved while recording the review')
   fs.closeSync(bodyLock)
   }
