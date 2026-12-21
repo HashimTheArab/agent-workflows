@@ -1206,9 +1206,11 @@ p.then(() => {{}})
         (self.fake / "slow-review").unlink()
         (self.fake / "drop-launch-reply").unlink()
 
-        # 3) Concurrent unsettled tasks in converge-unsettled.json: settling only one must still block resume.
+        # 3) Concurrent unsettled tasks in converge-unsettled/: settling only one removes only its file.
         args = self.prepare_workflow()
         git_dir = Path(subprocess.check_output(["git", "-C", str(self.wt), "rev-parse", "--absolute-git-dir"], text=True).strip())
+        unsettled_dir = git_dir / "converge-unsettled"
+        unsettled_dir.mkdir(parents=True, exist_ok=True)
         # Create two recorded tasks: task-1 (still hanging) and task-2 (done).
         for tid in ("task-1", "task-2"):
             (self.fake / f"{tid}.req.json").write_text(json.dumps({
@@ -1217,18 +1219,16 @@ p.then(() => {{}})
                 "task": f"Work ONLY in {self.wt}. Use git.",
             }))
             (self.fake / f"{tid}.polls").write_text("2")
+            (unsettled_dir / f"{tid}.json").write_text(json.dumps({"key": tid, "taskId": tid}))
         (self.fake / "hang").touch()
-        (git_dir / "converge-unsettled.json").write_text(json.dumps({
-            "tasks": [{"key": "a", "taskId": "task-1"}, {"key": "b", "taskId": "task-2"}],
-        }))
-        # Mark only task-1 as still active by keeping hang on, then check both remain; then drop hang and check clear.
         r_block = subprocess.run(
             ["node", str(CONVERGE_PR)], input=json.dumps(args),
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(r_block.returncode, 2, r_block.stderr)
-        self.assertIn("task-1, task-2", r_block.stderr)
-        # Keep task-1 active via polls=0 (<2) while task-2 completes (polls=2): task-2 clears, task-1 still blocks!
+        self.assertIn("task-1", r_block.stderr)
+        self.assertIn("task-2", r_block.stderr)
+        # Keep task-1 active via polls=0 (<2) while task-2 completes (polls=2): task-2 file is removed, task-1 stays!
         (self.fake / "hang").unlink()
         (self.fake / "task-1.polls").write_text("0")
         r_partial = subprocess.run(
@@ -1238,11 +1238,24 @@ p.then(() => {{}})
         self.assertEqual(r_partial.returncode, 2, r_partial.stderr)
         self.assertIn("task-1", r_partial.stderr)
         self.assertNotIn("task-2", r_partial.stderr)
-        remaining = json.loads((git_dir / "converge-unsettled.json").read_text())["tasks"]
-        self.assertEqual([t["taskId"] for t in remaining], ["task-1"])
+        self.assertEqual(sorted(p.name for p in unsettled_dir.glob("*.json")), ["task-1.json"])
 
         # 4) Late explicit MCP rejection after launch timeout confirms non-acceptance (settled=True) and does not block retries.
-        (git_dir / "converge-unsettled.json").unlink(missing_ok=True)
+        (unsettled_dir / "task-1.json").unlink(missing_ok=True)
+        # 5) Launcher spawn error (ENOENT) must settle cleanly without firing onLateCancel(settled=False).
+        bad_env = {**self.env, "T3_ACP_MCP_CALL": str(self.fake / "does-not-exist")}
+        spawn_script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+let late = 0
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 2000, onLateCancel: () => {{ late++ }},
+}}).then((res) => setTimeout(() => console.log(JSON.stringify({{ settled: res.settled, late }})), 100))
+"""
+        spawn_out = json.loads(subprocess.check_output(["node", "-e", spawn_script], env=bad_env, text=True))
+        self.assertTrue(spawn_out["settled"])
+        self.assertEqual(spawn_out["late"], 0)
         (self.fake / "slow-review").write_text("1.5")
         (self.fake / "reject-worktree").write_text("worktree creation failed: disk full")
         (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))

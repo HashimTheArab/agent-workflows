@@ -84,7 +84,7 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
       stdio: [spec.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env: spec.env,
     })
-    let stdout = '', stderr = '', done = false
+    let stdout = '', stderr = '', done = false, spawnFailed = false
     let resolveClosed
     const closed = new Promise((r) => { resolveClosed = r })
     const finish = (res) => {
@@ -104,10 +104,12 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
     child.on('error', (err) => {
+      spawnFailed = true
       resolveClosed({ settled: true, taskId: '' })
       finish({ ok: false, rejected: true, error: err.message })
     })
     child.on('close', (code) => {
+      if (spawnFailed) return
       const reply = parseMcpOutput(stdout, stderr, code ?? 1)
       let lateResult = { settled: true, taskId: reply.data?.taskId || '' }
       if (done && toolName === 'delegate_task') {

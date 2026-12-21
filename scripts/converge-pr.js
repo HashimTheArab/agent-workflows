@@ -89,47 +89,37 @@ async function main() {
     const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
     return g.status === 0 ? g.stdout.trim() : ''
   })()
-  const unsettledFile = gitDir ? path.join(gitDir, 'converge-unsettled.json') : ''
-  const readUnsettled = () => {
-    if (!unsettledFile || !fs.existsSync(unsettledFile)) return []
-    try {
-      const parsed = JSON.parse(fs.readFileSync(unsettledFile, 'utf8'))
-      if (Array.isArray(parsed?.tasks)) return parsed.tasks
-      if (parsed && typeof parsed === 'object' && 'taskId' in parsed) return [{ key: '', taskId: parsed.taskId || '' }]
-    } catch {}
-    return [{ key: '', taskId: '' }]
-  }
-  const writeUnsettled = (tasks) => {
-    if (!unsettledFile) return
-    if (!tasks.length) { fs.rmSync(unsettledFile, { force: true }); return }
-    const tmp = `${unsettledFile}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
-    fs.writeFileSync(tmp, JSON.stringify({ tasks }))
-    fs.renameSync(tmp, unsettledFile)
-  }
+  const unsettledDir = gitDir ? path.join(gitDir, 'converge-unsettled') : ''
+  const entryPath = (key) => path.join(unsettledDir, `${String(key || 'task').replace(/[^a-zA-Z0-9._-]/g, '_')}.json`)
   const recordUnsettled = (taskId = '', key = '') => {
-    if (!unsettledFile) return
-    const tasks = readUnsettled().filter((t) => !(key && t.key === key) && !(taskId && t.taskId === taskId))
-    tasks.push({ key, taskId })
-    writeUnsettled(tasks)
+    if (!unsettledDir) return
+    fs.mkdirSync(unsettledDir, { recursive: true })
+    const target = entryPath(key || taskId || `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+    const tmp = `${target}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify({ key, taskId }))
+    fs.renameSync(tmp, target)
   }
   const clearUnsettledKey = (key) => {
-    if (!unsettledFile || !key || !fs.existsSync(unsettledFile)) return
-    writeUnsettled(readUnsettled().filter((t) => t.key !== key))
+    if (!unsettledDir || !key) return
+    fs.rmSync(entryPath(key), { force: true })
   }
   const checkUnsettled = () => {
-    if (!unsettledFile || !fs.existsSync(unsettledFile)) return
-    const settledIds = new Set()
-    for (const entry of readUnsettled()) {
-      const pendingId = entry?.taskId || ''
-      if (!pendingId || settledIds.has(pendingId) || !t3.isAvailable()) continue
-      const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
-      if (st.ok && t3.isTaskDone(st.data)) settledIds.add(pendingId)
+    if (!unsettledDir || !fs.existsSync(unsettledDir)) return
+    const remaining = []
+    for (const name of fs.readdirSync(unsettledDir)) {
+      if (!name.endsWith('.json')) continue
+      const file = path.join(unsettledDir, name)
+      let pendingId = ''
+      try { pendingId = JSON.parse(fs.readFileSync(file, 'utf8')).taskId || '' } catch {}
+      const settled = pendingId && t3.isAvailable() && (() => {
+        const st = t3.callToolSync('task_status', { taskId: pendingId }, { timeout: 5000 })
+        return Boolean(st.ok && t3.isTaskDone(st.data))
+      })()
+      if (settled) fs.rmSync(file, { force: true })
+      else remaining.push(pendingId || 'unknown')
     }
-    const remaining = readUnsettled().filter((entry) => !entry?.taskId || !settledIds.has(entry.taskId))
-    if (settledIds.size) writeUnsettled(remaining)
     if (remaining.length) {
-      const ids = remaining.map((t) => t?.taskId || 'unknown').join(', ')
-      throw Object.assign(new Error(`previous T3 task(s) ${ids} in ${args.wt} have unconfirmed cancellation; retry once settled`), { settled: false })
+      throw Object.assign(new Error(`previous T3 task(s) ${remaining.join(', ')} in ${args.wt} have unconfirmed cancellation; retry once settled`), { settled: false })
     }
   }
   checkUnsettled()
