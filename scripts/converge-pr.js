@@ -304,13 +304,22 @@ async function main() {
           child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
           const exited = once(child, 'exit')
           const closed = once(child, 'close')
+          closed.catch(() => {})
           const [code, signal] = await exited
           exitCode = code
           if (signal) signaled = true
           if (child?.pid && (signal || code !== 0)) {
             try { process.kill(-child.pid, 'SIGTERM') } catch {}
           }
-          await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1000).unref())])
+          let drained = false
+          await Promise.race([
+            closed.then(() => { drained = true }),
+            new Promise((resolve) => setTimeout(resolve, 1000).unref()),
+          ])
+          if (!drained) {
+            if (child?.pid) try { process.kill(-child.pid, 'SIGKILL') } catch {}
+            child.stderr?.destroy()
+          }
           checkUntouched()
           if (code === 0) {
             executedModels.set(label, m.id)

@@ -2445,19 +2445,20 @@ exec {shutil.which("git")} "$@"
 
     def test_byte_budget_pagination_and_host_direct_json_reads(self) -> None:
         self.size_repo()
-        # 1) Native Claude mode: 35 max-length (120-char) findings plus a 2000-char file path exceed both the
-        # 6000-char initial tail and a single 4500-byte batch; byte-budgeted pagination must recover from index 0
-        # and read every single finding cleanly without duplicates or truncation.
+        # 1) Native Claude mode: findings 0..2 each have a 2500-char file path (with a literal '{') so the 5-item
+        # initial inline print exceeds the 6000-char shell tail limit and gets truncated; readAll must discard the
+        # truncated suffix, restart from index 0 with clipped file paths, and read all 35 unique findings across batches.
         long_findings = [
             {"severity": "P3", "correctness": False,
-             "file": ("deep/dir/" * 220 + f"f_{i:02d}.go") if i == 0 else f"pkg/module/sub/file_{i:02d}.go",
+             "file": ("deep/{dir}/" * 230 + f"f_{i:02d}.go") if i < 3 else f"pkg/module/sub/file_{i:02d}.go",
              "line": 100 + i, "title": f"Finding {i:02d}: " + ("x" * 108), "scenario": "s"}
             for i in range(35)
         ]
         out = self.run_workflow([[]], base="base", codex={"1": long_findings})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(len(out["result"]["followUps"]), 35)
-        self.assertEqual(len({f.split(":")[0] for f in out["result"]["followUps"]}), 35)
+        for i in range(35):
+            self.assertTrue(any(f"Finding {i:02d}:" in item for item in out["result"]["followUps"]), f"missing Finding {i:02d}")
         self.assertIn("read codex r1 findings 2", out["calls"])
         self.assertIn("read codex r1 findings 3", out["calls"])
         # 2) Node host mode reads the JSON file directly (zero extra read-findings pagination shell steps).

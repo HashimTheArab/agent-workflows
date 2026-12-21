@@ -120,8 +120,13 @@ async function readAll(label, file, list, firstLines, n, fields, phase) {
     if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
     return xs
   }
-  const initial = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
-  // If the 6000-char shell tail truncated the initial page, discard the partial suffix and read cleanly from index 0.
+  let initial = []
+  try {
+    initial = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+  } catch {
+    initial = []
+  }
+  // If the 6000-char shell tail truncated the initial page (or cut mid-line before a literal '{'), restart cleanly at 0.
   const xs = initial.length === Math.min(n, PAGE) ? initial : []
   const slicer = `const fs = require('fs'), raw = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'))
 const isF = process.argv[2] === '.findings', list = isF ? (raw.findings || []) : raw

@@ -1262,6 +1262,7 @@ exec {real} "$@"
         r_wait = self.review("--wait", "abc")
         self.assertEqual(r_wait.returncode, 2)
         self.assertIn("invalid --wait", r_wait.stderr)
+        self.assertEqual(self.calls(), [])
         r_url = self.review("--pr", "https://github.com/acme/repo/pull/42")
         self.assertEqual(r_url.returncode, 0, r_url.stderr)
         r_ghe = self.review("--pr", "https://ghe.example.com/acme/repo/pull/7")

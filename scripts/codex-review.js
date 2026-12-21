@@ -83,6 +83,9 @@ for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   else o._.push(a[i])
 }
 if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+const rawWait = o['--wait'] != null ? Number(o['--wait']) : 540
+if (!Number.isFinite(rawWait) || rawWait < 0) die(2, `invalid --wait: ${o['--wait']}`)
+if (o['--pr']) prApiTarget(o['--pr'])
 if ('--prior-blockers' in o && !o['--now']) die(2, '--prior-blockers is internal')
 
 const done = (o['--done'] || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
@@ -403,8 +406,6 @@ if (t3.isAvailable() && worker > 1) {
     })
   }
 }
-const rawWait = o['--wait'] != null ? Number(o['--wait']) : 540
-if (!Number.isFinite(rawWait) || rawWait < 0) die(2, `invalid --wait: ${o['--wait']}`)
 const pollSteps = [250, 500, 1000, 2000]
 for (let poll = 0, until = Date.now() + rawWait * 1000; !read(at('exit')); poll++) {
   if (poll > 0) {
