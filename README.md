@@ -42,19 +42,20 @@ Investigations stay solo. Code changes follow four steps:
 
 1. **Cut:** Pick the component that already owns the data, then write at most five outcome-based done lines (and an optional size budget) before editing. Only the owner settles product decisions; a PR under review takes no new behavior.
 2. **Build:** Implement the smallest change that meets the done lines, with a test that fails on the old code and passes on the new.
-3. **Review:** Run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) for one independent review against the requested outcomes. Explicit `deep: true` or unresolved prior correctness risks add a second opinion.
-4. **Verify and record:** Concrete findings get up to two locally verified fix attempts before pushing, with automatic recovery for transient reviewer or push failures. The workflow reads review bots once on the final head (settling open findings with independent verification or arbitration for P0/P1 and correctness), checks required CI, and writes the findings and `Clean head:` record into the PR body.
+3. **Review:** Run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) for one independent review against the requested outcomes. Explicit `deep: true` or unresolved prior P0/P1 findings add a second opinion.
+4. **Verify and record:** P0/P1 findings get up to two locally verified fix attempts before pushing, with automatic recovery for transient reviewer or push failures; P2/P3 findings stay advisory follow-ups. The workflow reads review bots once on the final head (settling open findings with independent verification or arbitration for P0/P1), checks required CI, and writes the findings and `Clean head:` record into the PR body.
 
 Both hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex runs [`scripts/converge-pr.js`](scripts/converge-pr.js) via the installed command below or `node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js`.
 
-| Role | Claude Code | Codex |
+| Role | Claude Code | Codex / T3 Code |
 | --- | --- | --- |
-| Extra review, fixes, closure, arbitration | Opus (`judge`) | Astra (first Codex model in `reviewFallback`) |
+| Fixes (`execute`) | Opus (`judge`) | Sol (`execute`) |
+| Extra review, closure, arbitration (`reviewRisky`, `judge`) | Opus (`judge`) | Opus via T3 (`judge`), Astra fallback outside T3 / on Claude usage limit |
 | Shell steps | Sonnet (`shell`) | Direct bash (Node) |
 | Independent review | Sol (`reviewPrimary`) | Sol (`reviewPrimary`) |
 | Independent review (usage-limit fallback) | Opus, then Astra if Opus also runs out (`reviewFallback`) | Opus, then Astra if Opus also runs out (`reviewFallback`) |
 
-[`models.json`](models.json) is the single source for model IDs, efforts, labels and roles. To upgrade a model, edit its entry there; the scripts and review records follow, and [`scripts/test_models.py`](scripts/test_models.py) fails if a model version appears in any other shipped file or a role uses a `banned` model. Claude Code's native workflow cannot read files, so it passes each model's `claudeAlias` and the test checks those against the manifest. The scripts read the review roles; `plan`, `panel` and `coordinatorDefault` guide agents that choose models themselves. The coordinator defaults to whichever host runs the work. The `neon-lead` profile, which makes Gemini Neon the coordinator, is opt-in for people with a Gemini plan.
+[`models.json`](models.json) is the single source for model IDs, efforts, labels and roles. To upgrade a model, edit its entry there; the scripts and review records follow, and [`scripts/test_models.py`](scripts/test_models.py) fails if a model version appears in any other shipped file or a role uses a `banned` model. Claude Code's native workflow cannot read files, so it passes each model's `claudeAlias` and the test checks those against the manifest. The scripts read the review and execution roles (`execute` routes fixers to Sol while keeping `opus` and `neon` available for ops, browser, and CI tasks where Sol declines); `plan`, `panel` and `coordinatorDefault` guide agents that choose models themselves. The coordinator defaults to whichever host runs the work. The `neon-lead` profile, which makes Gemini Neon the coordinator, is opt-in for people with a Gemini plan.
 
 In Codex, pass the workflow arguments as JSON on stdin from a clean, pushed PR worktree with a trusted gate command (replace the sample values for your change):
 

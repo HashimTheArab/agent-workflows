@@ -341,7 +341,7 @@ else:
         head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
         answer = dict(head=head, findings=[
             dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
-            dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+            dict(correctness=True, severity="P1", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
         ] if first else [])
     elif "results" in props:
         assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
@@ -525,7 +525,7 @@ signal.pause()
 
     def test_unpublished_revert_keeps_the_published_fix_and_the_bot_thread(self) -> None:
         out = self.run_workflow(
-            [[thread(1, "**Regression**"), thread(2, "**Other**")]], replyBots=True,
+            [[thread(1, "**Regression**"), thread(2, "_Major_\n\n**Other**")]], replyBots=True,
             deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
             fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
                     "bot fixer": {"commit": True, "dispositions": [disp("B1", "reverted", causedBy="D1.1"),
@@ -547,7 +547,7 @@ signal.pause()
         self.assertIn(f"Local unpushed candidate: `{self.head()}` (not published to the PR).", handoff)
         self.assertIn("| D1.1 P1 bug (a.go) | Fixed | Workflow evidence:", handoff)
         self.assertIn("| B1 P2 Regression (a.go:11) | Open | Workflow evidence: Local revert verified", handoff)
-        self.assertIn("| B2 P2 [correctness] Other (a.go:12) | Open | Workflow evidence: Arbiter: still fails |", handoff)
+        self.assertIn("| B2 P1 [correctness] Other (a.go:12) | Open | Workflow evidence: Arbiter: still fails |", handoff)
 
     def test_bot_revert_reopens_the_review_fix_it_undoes(self) -> None:
         out = self.run_workflow(
@@ -563,16 +563,20 @@ signal.pause()
         self.assertEqual([f["id"] for f in r["open"]], ["B1"])
         self.assertTrue(any(f.startswith("D1.1") for f in r["fixed"]))
 
-    def test_reverting_a_low_priority_correctness_fix_reopens_it(self) -> None:
-        out = self.run_workflow([[thread(1, "**Undo**")]],
-                                deep={"1": [{"severity": "P3", "correctness": True, "file": "a.go", "title": "loss", "scenario": "s"}]},
-                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]},
-                                        "bot fixer": {"commit": True, "dispositions": [disp("B1", "reverted", causedBy="D1.1")]}})
-        self.assertFalse(out["result"]["ready"])
-        self.assertIn("Local revert for B1 reopens D1.1", out["result"]["review"])
-        self.assertNotIn("publish bots", out["calls"])
-        self.assertEqual([f["id"] for f in out["result"]["open"]], ["B1"])
-        self.assertTrue(any(f.startswith("D1.1 P3") for f in out["result"]["fixed"]))
+    def test_p2_and_p3_correctness_findings_are_advisory_and_do_not_block_convergence(self) -> None:
+        p2 = {"severity": "P2", "correctness": True, "file": "a.go", "line": 4, "title": "edge case", "scenario": "s"}
+        p3 = {"severity": "P3", "correctness": True, "file": "a.go", "line": 9, "title": "loss", "scenario": "s"}
+        out = self.run_workflow([[]], codex={"1": [p2]}, deep={"1": [p3]})
+        r = out["result"]
+        self.assertTrue(r["ready"], r)
+        self.assertNotIn("fixer r1", out["calls"])
+        self.assertEqual([c for c in out["calls"] if c.startswith("arbiter")], [])
+        self.assertEqual(r["open"], [])
+        self.assertEqual(len(r["followUps"]), 2)
+        self.assertIn("C1.1 P2 a.go:4: [correctness] edge case", r["followUps"])
+        self.assertIn("D1.1 P3 a.go:9: [correctness] loss", r["followUps"])
+        self.assertIn("| C1.1 P2 [correctness] edge case (a.go:4) | Follow-up | Workflow evidence: Advisory finding; not required to fix. |", r["handoff"])
+        self.assertIn(f"Clean head: {self.head()} from {self.head('main')}", r["review"])
 
     def test_p1_bot_thread_is_not_parked_as_follow_up(self) -> None:
         out = self.run_workflow([[thread(1, "_Major_ **Race**")]], replyBots=True,
@@ -590,11 +594,69 @@ signal.pause()
         self.assertTrue(out["result"]["ready"])
         self.assertEqual(len(self.mutations()), 1)
 
-    def test_bot_priority_alone_cannot_clear_a_correctness_finding(self) -> None:
-        out = self.run_workflow([[thread(1, "_🧹 Nitpick_\n\n**Lost write**")]], replyBots=True,
-                                fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up", correctness=True)]}})
-        self.assertFalse(out["result"]["ready"])
-        self.assertEqual(self.mutations(), [])
+    def test_p2_and_p3_bot_threads_with_correctness_do_not_block_or_arbitrate(self) -> None:
+        out = self.run_workflow([[thread(1, "_🧹 Nitpick_\n\n**Lost write**"), thread(2, "**Advisory bug**")]],
+                                replyBots=True,
+                                fixers={"bot fixer": {"dispositions": [
+                                    disp("B1", "follow-up", correctness=True),
+                                    disp("B2", "rejected", correctness=True),
+                                ]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertEqual([c for c in out["calls"] if c.startswith("arbiter")], [])
+        self.assertEqual(len(self.mutations()), 2)
+
+        # Returning blocked on advisory-only P2/P3 bot threads with a clean worktree does not stall convergence
+        # and does not post unverified replies.
+        blocked_adv = self.run_workflow(
+            [[thread(1, "**Advisory product question**")]], replyBots=True,
+            fixers={"bot fixer": {"outcome": "blocked", "reason": "needs product input"}},
+        )
+        self.assertTrue(blocked_adv["result"]["ready"], blocked_adv["result"])
+        self.assertEqual(blocked_adv["result"]["open"], [])
+        self.assertEqual(len(self.mutations()), 2)  # no new replies posted when bot fixer returned blocked
+        self.assertTrue(any("needs product input" in f for f in blocked_adv["result"]["followUps"]))
+        self.assertIn("bot fixer blocked on advisory thread", blocked_adv["result"]["bots"][0])
+
+        # If bot fixer mutated the checkout before returning blocked, fail closed.
+        blocked_dirty = self.run_workflow(
+            [[thread(1, "**Advisory product question**")]], replyBots=True,
+            fixers={"bot fixer": {"commit": True, "outcome": "blocked", "reason": "partial edit"}},
+        )
+        self.assertFalse(blocked_dirty["result"]["ready"])
+        self.assertIn("bot fixer blocked: partial edit", blocked_dirty["result"]["handBack"])
+        subprocess.run(["git", "-C", self.wt, "reset", "-q", "--hard", "HEAD~1"], check=True)
+
+        # A P1 bot thread returning blocked still hands back.
+        blocked_p1 = self.run_workflow(
+            [[thread(1, "_Major_\n\n**Blocking defect**")]], replyBots=True,
+            fixers={"bot fixer": {"outcome": "blocked", "reason": "out of scope"}},
+        )
+        self.assertFalse(blocked_p1["result"]["ready"])
+        self.assertIn("bot fixer blocked: out of scope", blocked_p1["result"]["handBack"])
+
+        # Advisory bot fix fails gate on attempt 1, repair resets to baseline and returns blocked (empty head):
+        # stale candidate is cleared and a post-CI-failure checkpoint resumes cleanly.
+        draft = self.head()
+        gate_cmd = 'test "$(git log -1 --format=%s)" != bad-bot-fix'
+        fail_ci = {"__typename": "CheckRun", "id": "F1", "name": "ci", "status": "COMPLETED",
+                   "conclusion": "FAILURE", "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
+        pass_ci = {**fail_ci, "conclusion": "SUCCESS"}
+        gate_blocked = self.run_workflow(
+            [[thread(1, "**Advisory refactor**")]], gate=gate_cmd, contexts=[CODERABBIT, fail_ci],
+            fixers={
+                "bot fixer": {"commit": True, "msg": "bad-bot-fix", "dispositions": [disp("B1", "fixed", test="t")]},
+                "bot fixer repair": {"reset": draft, "outcome": "blocked", "reason": "reverted advisory attempt", "head": ""},
+            },
+        )
+        self.assertFalse(gate_blocked["result"]["ready"])
+        self.assertNotIn("Local unpushed candidate:", gate_blocked["result"]["handoff"])
+        self.assertTrue(gate_blocked["result"]["resume"])
+        resumed_ok = self.run_workflow(
+            [[thread(1, "**Advisory refactor**")]], gate=gate_cmd, contexts=[CODERABBIT, pass_ci],
+            body=(self.fake / "body.md").read_text(),
+        )
+        self.assertTrue(resumed_ok["result"]["ready"], resumed_ok["result"])
+        self.assertNotIn("Local unpushed candidate:", resumed_ok["result"]["handoff"])
 
     def test_cosmetic_bot_nits_are_listed_after_triage(self) -> None:
         out = self.run_workflow([[thread(1, "_🧹 Nitpick_ | _🔵 Trivial_\n\n**Rename x**")]], replyBots=True,
@@ -717,7 +779,7 @@ signal.pause()
 
     def test_edited_bot_evidence_invalidates_saved_disposition(self) -> None:
         self.size_repo()
-        prefix = "**Repro**\n" + "x" * 300
+        prefix = "_Major_ **Repro**\n" + "x" * 300
         out = self.run_workflow([[thread(1, prefix + "first")]], base="base", replyBots=True, nulls=["arbiter B1"],
                                 fixers={"bot fixer": {"dispositions": [disp("B1", "rejected", correctness=True)]}})
         self.assertTrue(out["result"]["resume"])
@@ -1184,19 +1246,21 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(len(self.mutations()), 2)
 
-    def test_correctness_at_p3_requires_evidence_from_both_reviewers(self) -> None:
+    def test_p1_findings_require_arbiter_while_p2_p3_correctness_stay_advisory(self) -> None:
         nit = {"severity": "P3", "correctness": False, "file": "a.go", "title": "nit", "scenario": "s"}
-        risk = {**nit, "correctness": True, "title": "A second record overwrites the first"}
-        out = self.run_workflow([[]], codex={"1": [nit] * 10 + [risk]}, deep={"1": [risk]},
-                                fixers={"fixer r1": {"dispositions": [disp("C1.11", "rejected"), disp("D1.1", "rejected")]}})
+        p2_corr = {"severity": "P2", "correctness": True, "file": "a.go", "title": "minor correctness", "scenario": "s"}
+        p0_bug = {"severity": "P0", "correctness": False, "file": "a.go", "title": "Auth bypass", "scenario": "s"}
+        p1_bug = {"severity": "P1", "correctness": True, "file": "a.go", "title": "A second record overwrites the first", "scenario": "s"}
+        out = self.run_workflow([[]], codex={"1": [nit] * 10 + [p2_corr, p0_bug, p1_bug]}, deep={"1": [p2_corr, p1_bug]},
+                                fixers={"fixer r1": {"dispositions": [disp("C1.12", "rejected"), disp("C1.13", "rejected"), disp("D1.2", "rejected")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
-        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("arbiter")), ["arbiter C1.11", "arbiter D1.1"])
+        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("arbiter")), ["arbiter C1.12", "arbiter C1.13", "arbiter D1.2"])
         self.assertIn("[correctness] A second record overwrites the first", out["result"]["review"])
-        self.assertEqual(len(out["result"]["followUps"]), 10)
+        self.assertEqual(len(out["result"]["followUps"]), 12)
 
     def test_standalone_risk_survives_a_cache_miss(self) -> None:
         body = ("<!-- converge-pr:review:start -->\n### Review\n"
-                "- [P3] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
+                "- [P1] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
                 "<!-- converge-pr:review:end -->\n")
         failed = self.run_workflow([[]], body=body, codex_fail=["codex r1"])
         self.assertFalse(failed["result"]["ready"])
@@ -1207,8 +1271,8 @@ exec {shutil.which("git")} "$@"
         self.assertIn("Shared records overlap", out["prompts"]["fixer r1"])
         self.assertIn("Shared records overlap", out["result"]["review"])
 
-    def test_a_correctness_follow_up_cannot_clear_the_head(self) -> None:
-        risk = {"severity": "P3", "correctness": True, "file": "a.go", "title": "Adjacent data overwritten", "scenario": "s"}
+    def test_a_p1_follow_up_cannot_clear_the_head(self) -> None:
+        risk = {"severity": "P1", "correctness": True, "file": "a.go", "title": "Adjacent data overwritten", "scenario": "s"}
         out = self.run_workflow([[]], codex={"1": [risk]},
                                 fixers={"fixer r1": {"dispositions": [disp("C1.1", "follow-up")]}})
         self.assertFalse(out["result"]["ready"], out)
@@ -1504,10 +1568,10 @@ exec {shutil.which("git")} "$@"
         self.assertIn("Draft: 1 non-test lines", out["result"]["review"])
 
     def test_a_fixer_head_that_fails_the_gate_is_not_ready(self) -> None:
-        p2 = {"correctness": True, "severity": "P2", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
+        p1 = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "a", "scenario": "s"}
         gate = 'test "$(git log -1 --format=%s)" != grow'
         out = self.run_workflow([[]], base=self.size_repo(), risk={"risky": False, "reason": "none"}, gate=gate,
-                                codex={"1": [p2]}, fixers={
+                                codex={"1": [p1]}, fixers={
                                     "fixer r1": {"commit": True, "grow": 1, "dispositions": [disp("C1.1", "fixed", test="t")]},
                                     "fixer r1 repair": {"commit": True, "grow": 2, "dispositions": [disp("C1.1", "fixed", test="t")]},
                                 })
@@ -1534,7 +1598,7 @@ exec {shutil.which("git")} "$@"
         self.assertLessEqual(int(wait[1]) + 420, 540)
 
     def test_many_long_codex_findings_survive_the_shell_step(self) -> None:
-        findings = [{"correctness": True, "severity": "P2", "file": "pkg/" + "deep/" * 68 + f"file{i}.go", "line": i, "title": f"finding {i} " + "x" * 300, "scenario": "s"}
+        findings = [{"correctness": True, "severity": "P1", "file": "pkg/" + "deep/" * 68 + f"file{i}.go", "line": i, "title": f"finding {i} " + "x" * 300, "scenario": "s"}
                     for i in range(1, 26)]
         out = self.run_workflow([[]], done="a\nb\nc\nd\ne", codex={"1": findings},
                                 fixers={"fixer r1": {"dispositions": [disp(f"C1.{i}", "rejected") for i in range(1, 26)]}})
@@ -1562,8 +1626,22 @@ exec {shutil.which("git")} "$@"
         self.assertNotIn("deep review r1", out["calls"])
         asked = self.run_workflow([[]], risk={"risky": True, "reason": "changes persistence"}, deepReview=True)
         self.assertIn("deep review r1", asked["calls"])
+        prior_p23 = ("<!-- converge-pr:review:start -->\n### Review\n"
+                     "- [P2] [correctness] Advisory note (a.go:3)\n"
+                     "- [P3] [correctness] Minor note (a.go:4)\nClean head: none yet\n"
+                     "<!-- converge-pr:review:end -->\n")
+        skipped_p23 = self.run_workflow([[]], body=prior_p23, risk={"risky": False, "reason": "none"})
+        self.assertTrue(skipped_p23["result"]["ready"], skipped_p23["result"])
+        self.assertNotIn("deep review r1", skipped_p23["calls"])
+        prior_p1_plain = ("<!-- converge-pr:review:start -->\n### Review\n"
+                          "- [P1] Unchecked error path (a.go:7)\nClean head: none yet\n"
+                          "<!-- converge-pr:review:end -->\n")
+        carried_plain = self.run_workflow([[]], body=prior_p1_plain, risk={"risky": False, "reason": "none"},
+                                          fixers={"fixer r1": {"dispositions": [disp("R1", "rejected")]}})
+        self.assertIn("deep review r1", carried_plain["calls"])
+        self.assertIn("arbiter R1", carried_plain["calls"])
         prior = ("<!-- converge-pr:review:start -->\n### Review\n"
-                 "- [P3] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
+                 "- [P1] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
                  "<!-- converge-pr:review:end -->\n")
         carried = self.run_workflow([[]], body=prior, risk={"risky": False, "reason": "none"},
                                     fixers={"fixer r1": {"dispositions": [disp("R1", "rejected")]}})
@@ -2067,17 +2145,17 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
             "Clean head: none yet\n"
             "<!-- converge-pr:review:end -->\n"
         )
-        # Failed primary review still surfaces loaded prior correctness risks instead of "No findings recorded."
+        # Failed primary review still surfaces loaded prior P0/P1 findings instead of "No findings recorded."
         failed_primary = self.run_workflow([[]], body=prior_body, gate="false")
         self.assertFalse(failed_primary["result"]["ready"])
-        self.assertIn("| R1 P1 [correctness] loses the edit (a.go:4) (prior review) | Open | Workflow evidence: Unresolved prior correctness risk. |", failed_primary["result"]["handoff"])
+        self.assertIn("| R1 P1 [correctness] loses the edit (a.go:4) (prior review) | Open | Workflow evidence: Unresolved prior P0/P1 finding. |", failed_primary["result"]["handoff"])
         self.assertNotIn("No findings recorded.", failed_primary["result"]["handoff"])
 
         pend = {"__typename": "CheckRun", "id": "P1", "name": "slow-e2e", "status": "IN_PROGRESS",
                 "conclusion": None, "isRequired": True, "startedAt": "2026-12-16T01:00:00Z"}
         c_bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 4, "title": "loses the edit", "scenario": "edit"}
         d_dup = {"severity": "P1", "correctness": True, "file": "a.go", "line": 4, "title": "loses the edit", "scenario": "second caller"}
-        d_rej = {"severity": "P2", "correctness": True, "file": "a.go", "line": 9, "title": "false alarm", "scenario": "never"}
+        d_rej = {"severity": "P1", "correctness": True, "file": "a.go", "line": 9, "title": "false alarm", "scenario": "never"}
         d_nit = {"severity": "P3", "correctness": False, "file": "my_file.go", "line": 0, "title": "![trace](https://example.org/trace) _em_ **b** | `x` <tag>", "scenario": "style"}
         out = self.run_workflow(
             [[]], body=prior_body, contexts=[CODERABBIT, pend],
@@ -2097,7 +2175,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         self.assertIn(f"Pending required checks on `{self.head()}`: slow-e2e.", h)
         self.assertIn("| C1.1 P1 [correctness] loses the edit (a.go:4) | Fixed (reported again) | Workflow evidence: ok (test: go test) |", h)
         self.assertIn("| D1.1 P1 [correctness] loses the edit (a.go:4) | Fixed | Workflow evidence: ok (test: go test 2) |", h)
-        self.assertIn("| D1.2 P2 [correctness] false alarm (a.go:9) | Rejected | Workflow evidence: rejected D1.2 (arbiter agreed: ok) |", h)
+        self.assertIn("| D1.2 P1 [correctness] false alarm (a.go:9) | Rejected | Workflow evidence: rejected D1.2 (arbiter agreed: ok) |", h)
         self.assertIn("| D1.3 P3 !&#91;trace&#93;(https://example.org/trace) &#95;em&#95; &#42;&#42;b&#42;&#42; &#124; &#96;x&#96; &lt;tag&gt; (my_file.go) | Follow-up | Workflow evidence: Advisory finding; not required to fix. |", h)
 
         # Interrupted deep review preserves primary findings and surfaces Resume token + incomplete extra review.
@@ -2115,7 +2193,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 5)
+        self.assertEqual(ident[0], 6)
         ident[0] = 2
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))
@@ -2128,7 +2206,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
     def test_bounded_repair_recovers_from_closure_gate_and_claim_mismatch(self) -> None:
         self.size_repo()
         draft = self.head()
-        bug1 = {"correctness": True, "severity": "P2", "file": "a.go", "line": 1, "title": "flag bug", "scenario": "s"}
+        bug1 = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "flag bug", "scenario": "s"}
         bug2 = {"correctness": True, "severity": "P1", "file": "a.go", "line": 2, "title": "other bug", "scenario": "s"}
         d_both = [disp("C1.1", "fixed", test="t1"), disp("C1.2", "fixed", test="t2")]
         # 1) Attempt 1 fails closure (e.g. P2 boolean flag); Attempt 2 fixes it and closure verifies full cumulative diff.
@@ -2225,7 +2303,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         self.assertEqual(self.head("work"), draft)
 
     def test_bot_repair_resume_keeps_correctness_for_arbitration(self) -> None:
-        threads = [[thread(1, "**Race**"), thread(2, "**Other**")]]
+        threads = [[thread(1, "_Major_ **Race**"), thread(2, "**Other**")]]
         stands = {"verdict": "finding-stands", "reason": "still broken"}
         first = self.run_workflow(
             threads, arbiter=stands, nulls=["arbiter B1 repair"],
@@ -2422,7 +2500,7 @@ exec {shutil.which("git")} "$@"
         self.assertIn("expected", bad["result"]["handBack"])
         # 3) Symmetric checkpoint: deep review r1 succeeds while codex r1 fails; resume reuses deep review r1 and preserves C1 -> D1 order.
         c_bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "c bug", "scenario": "s"}
-        d_bug = {"correctness": True, "severity": "P2", "file": "a.go", "line": 2, "title": "d bug", "scenario": "s"}
+        d_bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 2, "title": "d bug", "scenario": "s"}
         interrupted = self.run_workflow([[]], base="base", deepReview=True, codex_fail=["codex r1"], deep={"1": [d_bug]})
         ir = interrupted["result"]
         self.assertFalse(ir["ready"])
