@@ -2406,6 +2406,10 @@ exec {shutil.which("git")} "$@"
         same = self.run_workflow([[]], base="base", deepReview=True, reviewer="Claude (Opus, high) (Sol was over its usage limit)")
         self.assertFalse(same["result"]["ready"])
         self.assertIn("distinct second model", same["result"]["handBack"])
+        # 1b) Unrecognized reviewer label without structured model fails closed.
+        unknown = self.run_workflow([[]], base="base", deepReview=True, reviewer="mystery-reviewer")
+        self.assertFalse(unknown["result"]["ready"])
+        self.assertIn("distinctness could not be established", unknown["result"]["handBack"])
         # 2) Wrong head from deep review r1 must be rejected and not cached.
         bad = self.run_workflow([[]], base="base", deepReview=True, deep_head="0" * 40)
         self.assertFalse(bad["result"]["ready"])

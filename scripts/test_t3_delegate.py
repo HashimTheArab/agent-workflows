@@ -136,10 +136,11 @@ if tool == "task_status":
         body = (fake / "answer.json").read_text().replace("HEAD_SHA", head)
     if (fake / "wrap-markdown").exists():
         body = f"Here is the JSON result:\\n```json\\n{body}\\n```\\nDone."
+    executed = (fake / "executed-model-deep").read_text().strip() if req.get("title") == "converge-pr: deep review r1" and (fake / "executed-model-deep").exists() else None
     emit({
         "taskId": tid, "status": "completed", "latestTerminalStatus": "completed",
         "workState": "result_available", "hasPendingChildRuns": False,
-        "providerInstanceId": provider, "model": model, "summary": body,
+        "providerInstanceId": provider, "model": model, "executedModel": executed, "summary": body,
     })
     sys.exit(0)
 
@@ -1312,6 +1313,7 @@ t3.runTaskAsync({{
             assert proc.stdin is not None
             proc.stdin.write(json.dumps({**args, "done": "outcome two"}))
             proc.stdin.close()
+            proc.stdin = None
             deadline = time.time() + 15
             while time.time() < deadline and len(self.t3_calls()) < 2:
                 if proc.poll() is not None:
@@ -1327,6 +1329,16 @@ t3.runTaskAsync({{
             (self.fake / "hang").unlink(missing_ok=True)
         cancelled_ids = {c["taskId"] for c in self.t3_cancels()}
         self.assertEqual(cancelled_ids, {"task-1", "task-2"}, f"expected both parallel tasks cancelled, got {cancelled_ids}")
+        # 3) If T3 reports executedModel matching the primary model for deep review r1, distinctness fails closed.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "executed-model-deep").write_text(PRIMARY["id"])
+        r_exec = subprocess.run(
+            ["node", str(CONVERGE_PR)], input=json.dumps({**args, "done": "outcome three"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        (self.fake / "executed-model-deep").unlink()
+        self.assertEqual(r_exec.returncode, 1, r_exec.stderr + r_exec.stdout)
+        self.assertIn("distinct second model", json.loads(r_exec.stdout)["handBack"])
 
 
 if __name__ == "__main__":

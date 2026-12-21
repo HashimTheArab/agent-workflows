@@ -429,8 +429,8 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     const pRev = String(primary?.reviewer || '').trim()
     if (host) {
       const dModel = String(extraModel || host.deep || '').trim()
-      if (!dModel || (!pModel && !pRev)) return 'extra review requires a distinct second model, but distinctness could not be established'
-      if (pModel ? pModel === dModel : pRev.includes(dModel)) {
+      if (!dModel || !pModel) return 'extra review requires a distinct second model, but distinctness could not be established'
+      if (pModel === dModel) {
         return `extra review requires a distinct second model, but the primary review already fell back to ${extraReviewer || DEEP}`
       }
       return ''
@@ -438,6 +438,9 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     if (!pModel && !pRev) return 'extra review requires a distinct second model, but distinctness could not be established'
     if (pModel ? /opus/i.test(pModel) : /\b(?:Claude|Opus)\b/i.test(pRev)) {
       return `extra review requires a distinct second model, but the primary review already fell back to ${DEEP}`
+    }
+    if (!pModel && !/\b(?:Codex|Sol|Astra)\b|\bgpt-/i.test(pRev)) {
+      return 'extra review requires a distinct second model, but distinctness could not be established'
     }
     return ''
   }

@@ -175,7 +175,7 @@ async function main() {
           if (res.settled === false && !lateSettled) recordUnsettled(res.taskId || '', pendingKey)
           if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
           if (res.ok) {
-            executedModels.set(label, t3Target.model)
+            executedModels.set(label, res.raw?.executedModel || res.raw?.model || t3Target.model)
             return res.result
           }
           errTail = res.text || res.error || ''
