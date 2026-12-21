@@ -240,6 +240,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
         title: `${o.approach ? 'Approach check' : 'Review'} ${head.slice(0, 7)} (${m.id})`,
         cwd: tree,
         readOnly: true,
+        // Safe only here because codex-review runs inside its own detached git worktree and checks treeClean() + parent status.
+        allowSharedFallback: true,
         timeoutMs: processDeadline.timeout,
         validate: (v) => Boolean(usable(v)),
         onCancelRegister: (cancel) => {
@@ -336,8 +338,18 @@ const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 
 fs.mkdirSync(dir, { recursive: true })
 const lock = acquire(at('lock'))
 const same = read(at('key')) === key
-if (!same && read(at('pid')) && !read(at('exit')) && alive()) die(2, `another review is running in ${dir}`)
+const running = () => Boolean(read(at('pid')) && !read(at('exit')) && alive())
+if (running()) {
+  if (read(at('seen')) || read(at('timed_out')) === '3') {
+    const settleUntil = Date.now() + Math.min(30000, Number(o['--wait'] || 540) * 1000)
+    while (running() && Date.now() < settleUntil) await sleep(200)
+    if (running()) die(2, `previous review in ${dir} is still settling; retry once it exits`)
+  } else if (!same) {
+    die(2, `another review is running in ${dir}`)
+  }
+}
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
+  if (running()) die(2, `another review is running in ${dir}`)
   for (const f of ['exit', 'exit.tmp', 'timed_out', 't3.active', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
   const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })

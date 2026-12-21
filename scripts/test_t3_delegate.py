@@ -50,7 +50,8 @@ if tool == "delegate_task":
     with calls.open("a") as f:
         f.write(json.dumps(payload) + "\\n")
     if (fake / "reject-worktree").exists() and payload.get("isolation") == "worktree":
-        emit("isolation: worktree requires a git repository", is_error=True)
+        msg = (fake / "reject-worktree").read_text().strip()
+        emit(msg if msg and msg != "1" else "isolation: worktree requires a git repository", is_error=True)
         sys.exit(0)
     seq_file = fake / "seq"
     n = int(seq_file.read_text()) + 1 if seq_file.exists() else 1
@@ -86,6 +87,13 @@ if tool == "task_status":
         sys.exit(0)
     if polls < 2:
         emit({"taskId": tid, "status": "running", "workState": "working", "hasPendingChildRuns": False})
+        sys.exit(0)
+    if (fake / "pending-children-once").exists() and polls == 2:
+        emit({
+            "taskId": tid, "status": "completed", "latestTerminalStatus": "completed",
+            "workState": "result_available", "hasPendingChildRuns": True,
+            "providerInstanceId": provider, "model": model, "summary": "{}",
+        })
         sys.exit(0)
     if (fake / "slow-status").exists():
         time.sleep(1.2)
@@ -841,6 +849,94 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
             time.sleep(0.05)
         self.assertEqual((review / "exit").read_text().strip(), "0", (review / "log").read_text())
         self.assertEqual(json.loads((review / "out").read_text())["head"], self.head)
+
+    def test_is_task_done_waits_for_pending_children_even_when_result_available(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+console.log(JSON.stringify({{
+  pendingWithResult: t3.isTaskDone({{ status: 'completed', workState: 'result_available', hasPendingChildRuns: true }}),
+  waitingForChildren: t3.isTaskDone({{ status: 'completed', workState: 'waiting_for_children', hasPendingChildRuns: false }}),
+  workingCompleted: t3.isTaskDone({{ status: 'completed', workState: 'working', hasPendingChildRuns: false }}),
+  doneResult: t3.isTaskDone({{ status: 'completed', workState: 'result_available', hasPendingChildRuns: false }}),
+}}))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], text=True))
+        self.assertFalse(out["pendingWithResult"])
+        self.assertFalse(out["waitingForChildren"])
+        self.assertFalse(out["workingCompleted"])
+        self.assertTrue(out["doneResult"])
+        (self.fake / "pending-children-once").touch()
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(int((self.fake / "task-1.polls").read_text()), 3)
+
+    def test_read_only_isolation_fails_closed_on_worktree_errors_and_by_default(self) -> None:
+        # Even with allowSharedFallback (codex-review), an arbitrary worktree error must not retry in shared mode.
+        (self.fake / "reject-worktree").write_text("worktree creation failed: disk full")
+        r = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--done", "outcome one"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual([c.get("isolation") for c in self.t3_calls()], ["worktree"])
+        # Default runTaskAsync (allowSharedFallback=false, used by converge-pr) never falls back to shared checkout.
+        (self.fake / "t3-calls.jsonl").unlink()
+        (self.fake / "reject-worktree").write_text("isolation: worktree requires a git repository")
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))}, readOnly: true,
+}}).then((res) => console.log(JSON.stringify(res)))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertFalse(out["ok"])
+        self.assertEqual([c.get("isolation") for c in self.t3_calls()], ["worktree"])
+
+    def test_polling_does_not_accelerate_near_timeout(self) -> None:
+        (self.fake / "hang").touch()
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+t3.runTaskAsync({{
+  target: {{ providerInstanceId: 'codexProxy', model: {json.dumps(PRIMARY['id'])}, options: {{}} }},
+  prompt: 'review', schema: {{ type: 'object', properties: {{}} }}, cwd: {json.dumps(str(self.wt))},
+  readOnly: false, timeoutMs: 1100, pollMs: 400,
+}}).then((res) => console.log(JSON.stringify(res)))
+"""
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=self.env, text=True))
+        self.assertTrue(out["timedOut"])
+        self.assertTrue(out["settled"])
+        polls = int((self.fake / "task-1.polls").read_text())
+        self.assertLessEqual(polls, 4, f"polling accelerated near timeout: {polls} polls in 1.1s")
+
+    def test_timeout_retry_blocks_overlap_while_previous_worker_is_still_settling(self) -> None:
+        # Worker 1 times out at 1s while its late delegate_task launcher takes 7s; a fast retry with --wait 1 must
+        # refuse to overlap instead of spawning a second worker in the same directory.
+        (self.fake / "slow-review").write_text("7")
+        (self.fake / f"answer-{RISKY['id']}.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep it small."}))
+        r1 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "4", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 3, r1.stderr)
+        r2 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--wait", "1", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertIn("still settling", r2.stderr)
+        # Once worker 1 settles its late cancellation, a retry runs cleanly.
+        (self.fake / "slow-review").unlink()
+        r3 = subprocess.run(
+            ["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "5", "--wait", "15", "--done", "brief"],
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(json.loads(r3.stdout)["approach"], "Keep it small.")
+        self.assertTrue(any(c["taskId"] == "task-1" for c in self.t3_cancels()))
 
 
 if __name__ == "__main__":
