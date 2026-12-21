@@ -43,13 +43,22 @@ const run = (cmd, args, opts = {}) => {
 }
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
+const originHost = () => {
+  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8' })
+  if (r.status !== 0) return ''
+  const u = r.stdout.trim()
+  return u.match(/^https?:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1]
+    || u.match(/^ssh:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1]
+    || u.match(/^[^@/\s]+@([^:/\s]+):/)?.[1]
+    || ''
+}
 const prApiTarget = (ref) => {
   const url = String(ref || '').match(/^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#]|$)/)
   if (url) return { host: url[1], path: `repos/${url[2]}/${url[3]}/pulls/${url[4]}` }
-  if (/^\d+$/.test(String(ref || ''))) return { host: '', path: `repos/{owner}/{repo}/pulls/${ref}` }
+  if (/^\d+$/.test(String(ref || ''))) return { host: originHost(), path: `repos/{owner}/{repo}/pulls/${ref}` }
   die(2, `invalid PR identifier: ${ref}`)
 }
-const ghHostArgs = (host) => (host && host !== 'github.com' ? ['--hostname', host] : [])
+const ghHostArgs = (host) => (host ? ['--hostname', host] : [])
 const readPrRest = (ref, { bestEffort = false } = {}) => {
   const { host, path: apiPath } = prApiTarget(ref)
   const args = ['api', ...ghHostArgs(host), apiPath, '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha}']

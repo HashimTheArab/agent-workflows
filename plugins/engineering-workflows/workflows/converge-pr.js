@@ -135,7 +135,7 @@ const clip = (s, k) => Array.from(String(s || '')).slice(0, k).join('')
 let used = 0, i = start
 for (; i < list.length; i++) {
   const x = list[i]
-  const out = JSON.stringify(isF ? { severity: x.severity, correctness: x.correctness, file: clip(x.file, 260), line: x.line, title: clip(x.title, 120) } : { id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 260), line: x.line, title: clip(x.title, 80) })
+  const out = JSON.stringify(isF ? { severity: x.severity, correctness: x.correctness, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 120) } : { id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 80) })
   const bytes = Buffer.byteLength(out, 'utf8') + 1
   if (i > start && used + bytes > budget) break
   console.log(out)

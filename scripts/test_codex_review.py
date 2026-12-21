@@ -1266,8 +1266,8 @@ exec {real} "$@"
         r_ghe = self.review("--pr", "https://ghe.example.com/acme/repo/pull/7")
         self.assertEqual(r_ghe.returncode, 0, r_ghe.stderr)
         gh_calls = (self.fake / "gh-calls").read_text().splitlines()
-        self.assertTrue(any("api repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
-        self.assertTrue(any("api -X PATCH repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
+        self.assertTrue(any("api --hostname github.com repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
+        self.assertTrue(any("api --hostname github.com -X PATCH repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
         self.assertTrue(any("api --hostname ghe.example.com repos/acme/repo/pulls/7" in c for c in gh_calls), gh_calls)
         self.assertFalse(any("pr view" in c or "pr edit" in c for c in gh_calls), gh_calls)
 

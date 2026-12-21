@@ -201,7 +201,7 @@ function readIds() {
 function checks() {
   const wait = op === 'record'
   const before = new Set(wait && changed === '1' ? readIds() : [])
-  const attempts = wait ? 9 : 3
+  const attempts = wait ? 10 : 3
   let last
   if (wait) quiet()
   for (let i = 0; i < attempts; i++) {
