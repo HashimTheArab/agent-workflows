@@ -281,7 +281,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     }
     if (res.ok && res.result) {
       fs.writeFileSync(answer, JSON.stringify(res.result))
-      return { result: res.result, timedOut: false, limited: false, unsettled: false }
+      return { result: res.result, model: res.raw?.executedModel || res.raw?.model || target.model, timedOut: false, limited: false, unsettled: false }
     }
     const limited = !res.timedOut && res.status !== 'completed' && res.settled !== false && (claude
       ? ['failed', 'error'].includes(res.status) && isClaudeUsageLimit(res.text || res.error)
@@ -340,7 +340,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
-  } else console.log(JSON.stringify({ head, base, since, model: models.get(NAMES[reviewer]), evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+  } else console.log(JSON.stringify({ head, base, since, model: review.model || models.get(NAMES[reviewer]), evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {

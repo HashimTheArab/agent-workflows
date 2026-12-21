@@ -66,7 +66,7 @@ async function agent(prompt, { label, agentType, schema }) {
       const findings = ((S.codex || {})[c[1]] || []).map((f) => ({ correctness: false, ...f })), risk = S.risk || { risky: true, reason: 'changes state' }
       const failOnce = (S.codexFailOnce || []).includes(label) && calls.filter((x) => x === label).length === 1
       fs.writeFileSync(path.join(S.fake, 'codex.json'), JSON.stringify((S.codexFail || []).includes(label) || failOnce ? { exit: 3, err: 'no usable review: secret-dsn' }
-        : { head, base: '', since: '', reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, evidence: S.args.done.split('\n').map(() => 'x'.repeat(160)), counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
+        : { head, base: '', since: '', ...(S.codexModel ? { model: S.codexModel } : {}), reviewer: S.reviewer || 'codex', risky: risk.risky, risk: risk.reason, evidence: S.args.done.split('\n').map(() => 'x'.repeat(160)), counted: findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings }))
     }
     if (label.startsWith('publish ') && head === git('rev-parse work')) fs.writeFileSync(path.join(S.fake, 'real'), '')
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
@@ -81,7 +81,7 @@ async function agent(prompt, { label, agentType, schema }) {
     if (S.garble && /^read bot/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
     return r
   }
-  if (/^deep review r(\d)/.test(label)) return { findings: ((S.deep || {})[label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
+  if (/^deep review r(\d)/.test(label)) return { head: S.deepHead || head, findings: ((S.deep || {})[label.slice(-1)] || []).map((f) => ({ correctness: false, ...f })) }
   if (fx) {
     if (fx.gitlink) git(`update-index --cacheinfo 160000,${fx.gitlink},sub`)
     if (fx.reset) git(`reset --hard ${fx.reset}`)
@@ -266,7 +266,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -275,7 +275,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "retarget": retarget, "rebase": rebase, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "home": str(self.home),
+            "retarget": retarget, "rebase": rebase, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -324,7 +324,8 @@ else:
         assert arg("--sandbox") == "read-only"
         first = not Path(os.environ["FAKE"], "deep-seen").exists()
         Path(os.environ["FAKE"], "deep-seen").write_text("1")
-        answer = dict(findings=[
+        head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+        answer = dict(head=head, findings=[
             dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
             dict(correctness=True, severity="P2", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
         ] if first else [])
@@ -2108,7 +2109,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 3)
+        self.assertEqual(ident[0], 4)
         ident[0] = 2
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))
@@ -2384,6 +2385,57 @@ exec {shutil.which("git")} "$@"
         self.assertNotIn("closure r1", resumed["calls"])
         self.assertIn("publish 1", resumed["calls"])
         self.assertEqual(self.head("work"), self.head())
+
+    def test_dirty_gate_does_not_cache_ok_marker(self) -> None:
+        self.size_repo()
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir").strip())
+        # Gate exits 0 after creating an untracked file: must fail and must NOT touch converge-gate-*.ok.
+        r1 = self.run_workflow([[]], base="base", gate="touch dirty.tmp; exit 0")
+        self.assertFalse(r1["result"]["ready"])
+        self.assertEqual(list(git_dir.glob("converge-gate-*.ok")), [])
+        (self.wt / "dirty.tmp").unlink(missing_ok=True)
+        # Re-running with a gate that checks it actually executes (not skipped by a stale .ok) must run the gate.
+        r2 = self.run_workflow([[]], base="base", gate="touch dirty.tmp; exit 0")
+        self.assertFalse(r2["result"]["ready"])
+        self.assertTrue((self.wt / "dirty.tmp").exists())
+        (self.wt / "dirty.tmp").unlink(missing_ok=True)
+
+    def test_parallel_r1_symmetric_checkpoint_wrong_head_and_native_distinctness(self) -> None:
+        self.size_repo()
+        # 1) Native Claude mode: if primary review fell back to Claude Opus, extra review must hand back (not accept two Opus reviews).
+        same = self.run_workflow([[]], base="base", deepReview=True, reviewer="Claude (Opus, high) (Sol was over its usage limit)")
+        self.assertFalse(same["result"]["ready"])
+        self.assertIn("distinct second model", same["result"]["handBack"])
+        # 1b) Unrecognized reviewer label without structured model fails closed.
+        unknown = self.run_workflow([[]], base="base", deepReview=True, reviewer="mystery-reviewer")
+        self.assertFalse(unknown["result"]["ready"])
+        self.assertIn("distinctness could not be established", unknown["result"]["handBack"])
+        # 2) Wrong head from deep review r1 must be rejected and not cached.
+        bad = self.run_workflow([[]], base="base", deepReview=True, deep_head="0" * 40)
+        self.assertFalse(bad["result"]["ready"])
+        self.assertIn("expected", bad["result"]["handBack"])
+        # 3) Symmetric checkpoint: deep review r1 succeeds while codex r1 fails; resume reuses deep review r1 and preserves C1 -> D1 order.
+        c_bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "c bug", "scenario": "s"}
+        d_bug = {"correctness": True, "severity": "P2", "file": "a.go", "line": 2, "title": "d bug", "scenario": "s"}
+        interrupted = self.run_workflow([[]], base="base", deepReview=True, codex_fail=["codex r1"], deep={"1": [d_bug]})
+        ir = interrupted["result"]
+        self.assertFalse(ir["ready"])
+        self.assertEqual(ir["roundsUsed"], 0)
+        self.assertTrue(ir["resume"], ir)
+        self.assertIn("gate draft", interrupted["calls"])
+        self.assertIn("deep review r1", interrupted["calls"])
+        resumed = self.run_workflow(
+            [[]], base="base", deepReview=True, body=(self.fake / "body.md").read_text(),
+            codex={"1": [c_bug]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t1"), disp("D1.1", "fixed", test="t2")]}},
+        )
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("deep review r1", resumed["calls"])
+        self.assertNotIn("gate draft", resumed["calls"])
+        self.assertIn("codex r1", resumed["calls"])
+        self.assertIn('"id": "C1.1"', resumed["prompts"]["fixer r1"])
+        self.assertIn('"id": "D1.1"', resumed["prompts"]["fixer r1"])
+        self.assertLess(resumed["prompts"]["fixer r1"].index('"id": "C1.1"'), resumed["prompts"]["fixer r1"].index('"id": "D1.1"'))
 
 
 if __name__ == "__main__":

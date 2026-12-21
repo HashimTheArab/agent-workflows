@@ -76,8 +76,9 @@ async function main() {
     const res = await t3.callToolAsync('orchestrator_capabilities', {})
     if (res.ok) t3Caps = res.data
   }
+  const executedModels = new Map()
   const resolveT3Target = (model) => t3.resolveTarget(t3Caps, { driverKinds: ['codex'], model: models[model].id, effort: models[model].effort })
-  const host = { scripts: __dirname, primary: t3.model('reviewPrimary').id, deep: judge.id, risky: t3.model('reviewRisky').label, resolveT3Target, sh: runShell }
+  const host = { scripts: __dirname, primary: t3.model('reviewPrimary').id, deep: judge.id, risky: t3.model('reviewRisky').label, resolveT3Target, actualModel: (label) => executedModels.get(label) || '', sh: runShell }
   const wtState = () => {
     if (!args.wt) return ''
     const h = spawnSync('git', ['-C', args.wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
@@ -173,7 +174,10 @@ async function main() {
           })
           if (res.settled === false && !lateSettled) recordUnsettled(res.taskId || '', pendingKey)
           if (readOnly && (initial === null || wtState() !== initial)) throw new Error('worktree changed during read-only task')
-          if (res.ok) return res.result
+          if (res.ok) {
+            executedModels.set(label, res.raw?.executedModel || res.raw?.model || t3Target.model)
+            return res.result
+          }
           errTail = res.text || res.error || ''
           throw Object.assign(new Error(`${label} failed (${res.status}: ${res.error})`), { settled: res.settled !== false })
         } catch (error) {
@@ -217,7 +221,10 @@ async function main() {
         child.stdin.end(`You are one step inside converge-pr. Do not start another workflow or delegate. Use 0 for an unknown line and "" for inapplicable text fields.\n${prompt}`)
         const [code, signal] = await once(child, 'close')
         if (signal) signaled = true
-        if (code === 0) return JSON.parse(fs.readFileSync(out, 'utf8'))
+        if (code === 0) {
+          executedModels.set(label, id)
+          return JSON.parse(fs.readFileSync(out, 'utf8'))
+        }
         throw new Error(`${label} failed (${signal || code})`)
       } catch (error) {
         const untouched = initial !== null && wtState() === initial

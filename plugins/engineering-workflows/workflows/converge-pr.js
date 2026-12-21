@@ -45,7 +45,7 @@ const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolea
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
 const arr = (items) => ({ type: 'array', items })
 const FINDING = obj({ correctness: bool, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: num, title: str, scenario: str }, ['correctness', 'severity', 'file', 'title', 'scenario'])
-const FINDINGS = obj({ findings: arr(FINDING) })
+const FINDINGS = obj({ head: str, findings: arr(FINDING) })
 const SH = obj({ exitCode: num, output: str })
 const FIXED = obj({
   outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str, head: str,
@@ -73,11 +73,27 @@ async function opus(prompt, label, schema, phase) {
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
+// Runs thunks together without short-circuiting so completed branches can be checkpointed symmetrically.
+const allSettled = async (...fns) => {
+  const rs = await parallel(fns.map((f) => () => f().then(
+    (v) => ({ ok: true, v }),
+    (e) => ({ ok: false, m: String(e?.message || (typeof e === 'object' ? JSON.stringify(e) : e)), exitCode: e?.exitCode, failure: e?.failure, moved: e?.moved }),
+  )))
+  return rs.map((r) => {
+    if (!r) return { ok: false, error: new Error('a parallel step returned nothing') }
+    if (r.ok) return r
+    const err = new Error(r.m)
+    if (r.exitCode !== undefined) err.exitCode = r.exitCode
+    if (r.failure !== undefined) err.failure = r.failure
+    if (r.moved !== undefined) err.moved = r.moved
+    return { ok: false, error: err }
+  })
+}
 // Runs thunks together and rethrows the first failure, which parallel() would turn into null. The message is taken
 // inside the thunk: an Error that crosses parallel() can come back as a plain object.
 const all = async (...fns) => {
-  const rs = await parallel(fns.map((f) => () => f().then((v) => ({ v }), (e) => ({ m: String(e?.message || (typeof e === 'object' ? JSON.stringify(e) : e)) }))))
-  for (const r of rs) if (!r || 'm' in r) throw new Error(r ? r.m : 'a parallel step returned nothing')
+  const rs = await allSettled(...fns)
+  for (const r of rs) if (!r.ok) throw r.error
   return rs.map((r) => r.v)
 }
 
@@ -299,7 +315,7 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([3, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : [])])
+const identity = JSON.stringify([4, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : [])])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
@@ -331,10 +347,11 @@ if (resume) {
     if (state.identity !== identity || state.roundsUsed !== prior) throw new Error()
     ;({ saved, first, risks } = state)
     seedRisks()
-    const start = saved.primary.head
+    const start = saved.primary?.head || saved.draft
     const local = saved.pendingPublish?.head || saved['bot fixer repair']?.head || saved['bot fixer']?.head || saved['fixer r1 repair']?.head || saved['fixer r1']?.head || start
     const expectedRemote = saved.published || saved.pendingPublish?.before || start
     if (![start, local, expectedRemote].every(h => /^[a-f0-9]{40}$/.test(h))) throw new Error()
+    if (saved['deep review r1'] && saved['deep review r1'].head !== start) throw new Error()
     const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && r="$(${remote})" && { test "$r" = ${q(expectedRemote + ' ' + target + ' ' + BASE)}${saved.pendingPublish ? ` || test "$r" = ${q(saved.pendingPublish.head + ' ' + target + ' ' + BASE)}` : ''}; } && echo "REMOTE=$r"`, 'Review')
     if (check.exitCode !== 0) throw new Error()
     if (saved.pendingPublish && check.output.split('\n').includes(`REMOTE=${saved.pendingPublish.head} ${target} ${BASE}`)) {
@@ -357,7 +374,7 @@ try {
   }
   // Cache a pass only for the clean commit and request that actually ran the gate.
   const gated = async (label, tail, phase = 'Review') => {
-    const r = await sh(label, `set -o pipefail; t0="$(date +%s)" && cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && h="$(git rev-parse HEAD)" && { ${clean} || { echo 'uncommitted changes'; exit 1; }; } && ok="$g/converge-gate-$h-$(printf %s ${q(identity)} | git hash-object --stdin).ok" && { [ -f "$ok" ] || { ${ops} gate ${q(GATE)} && touch "$ok"; }; } && ${clean} && test "$(git rev-parse HEAD)" = "$h" && { ${tail}; } && echo "GATED=$h"`, phase)
+    const r = await sh(label, `set -o pipefail; t0="$(date +%s)" && cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && h="$(git rev-parse HEAD)" && { ${clean} || { echo 'uncommitted changes'; exit 1; }; } && ok="$g/converge-gate-$h-$(printf %s ${q(identity)} | git hash-object --stdin).ok" && { [ -f "$ok" ] || { ${ops} gate ${q(GATE)} && ${clean} && test "$(git rev-parse HEAD)" = "$h" && touch "$ok"; }; } && ${clean} && test "$(git rev-parse HEAD)" = "$h" && { ${tail}; } && echo "GATED=$h"`, phase)
     checkFailure(r, label)
     return r.output
   }
@@ -386,10 +403,18 @@ try {
     return { ...v, findings }
   }
   const validEvidence = (xs) => Array.isArray(xs) && xs.length === outcomes.length && xs.every(e => typeof e === 'string' && e.trim())
-  const deepReview = async () => (await opus(`Review PR ${PR} in ${WT}: git diff ${BASE}...${cx.head}. Read-only: never edit, commit or push. Check the outcomes against the code.
+  const deepReview = async (targetHead) => {
+    const res = await opus(`Review PR ${PR} in ${WT}: git diff ${BASE}...${targetHead}. Read-only: never edit, commit or push. Return head: the full 40-char HEAD SHA ${targetHead} you reviewed, and findings. Check the outcomes against the code.
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
-A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review')).findings
+A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review')
+    if (res.head !== targetHead) {
+      delete saved['deep review r1']
+      throw new Error(`deep review r1 reviewed ${res.head || 'unknown'}, expected ${targetHead}`)
+    }
+    if (host?.actualModel && !saved.deepModel) saved.deepModel = host.actualModel('deep review r1')
+    return res
+  }
 
   function reports(r, dp = []) {
     if ([...cx.findings, ...dp].some((f) => typeof f.correctness !== 'boolean')) throw new Error('missing correctness classification: update the review script')
@@ -399,13 +424,65 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       ...dp.map((f, i) => ({ ...f, id: `D${r}.${i + 1}`, before: head })),
     ]
   }
+  const sameModelHandBack = (primary, extraModel, extraReviewer) => {
+    const pModel = String(primary?.model || '').trim()
+    const pRev = String(primary?.reviewer || '').trim()
+    if (host) {
+      const dModel = String(extraModel || host.deep || '').trim()
+      if (!dModel || !pModel) return 'extra review requires a distinct second model, but distinctness could not be established'
+      if (pModel === dModel) {
+        return `extra review requires a distinct second model, but the primary review already fell back to ${extraReviewer || DEEP}`
+      }
+      return ''
+    }
+    if (!pModel && !pRev) return 'extra review requires a distinct second model, but distinctness could not be established'
+    if (pModel ? /opus/i.test(pModel) : /\b(?:Claude|Opus)\b/i.test(pRev)) {
+      return `extra review requires a distinct second model, but the primary review already fell back to ${DEEP}`
+    }
+    if (!pModel && !/\b(?:Codex|Sol|Astra)\b|\bgpt-/i.test(pRev)) {
+      return 'extra review requires a distinct second model, but distinctness could not be established'
+    }
+    return ''
+  }
+
   phase('Review')
-  const cx = saved.primary ||= await codex('codex r1')
+  const extra = requestExtra || risks.length > 0
+  extraRequested = extra
+  saved.draft ||= DRAFT
+  let cx, parallelDeep = null, parallelDeepErr = null
+  if (extra && !opusFirst) {
+    const reviewHead = saved.primary?.head || saved.draft
+    if (!saved.primary && !saved['deep review r1']) {
+      await gated('gate draft', `test "$h" = ${reviewHead}`)
+      const [pRes, dRes] = await allSettled(
+        async () => (saved.primary ||= await codex('codex r1')),
+        async () => deepReview(reviewHead),
+      )
+      if (!pRes.ok && !dRes.ok) {
+        interrupted = ''
+        throw pRes.error
+      }
+      if (!pRes.ok) {
+        interrupted = 'codex r1'
+        throw pRes.error
+      }
+      cx = pRes.v
+      if (dRes.ok) parallelDeep = dRes.v
+      else parallelDeepErr = dRes.error
+    } else {
+      if (!saved.primary) {
+        try { saved.primary = await codex('codex r1') }
+        catch (e) { interrupted = 'codex r1'; throw e }
+      }
+      cx = saved.primary
+      if (saved['deep review r1']) parallelDeep = await deepReview(cx.head)
+    }
+  } else {
+    cx = saved.primary ||= await codex('codex r1')
+  }
   if (!resume && cx.head !== DRAFT) throw new Error('the draft moved before review')
   primaryReview = { reviewer: cx.reviewer, head: cx.head, count: cx.findings.length }
   gatedHead = reviewedHead = cx.head
-  const extra = requestExtra || risks.length > 0
-  extraRequested = extra
   const B = A.budget, planned = [[B?.lines, 'lines'], [B?.files, 'files'], [B?.concepts, 'new concepts']].filter(([v]) => v != null).map(([v, u]) => `${v} ${u}`).join(', ')
   history.push(`Draft: ${said(first)}${planned ? `, budget ${planned}` : ''}. Risk: ${cx.risk}`)
   const evidence = (head, xs) => xs.forEach((e, i) => history.push(`Outcome ${i + 1} at ${head.slice(0, 12)}: ${e}`))
@@ -431,12 +508,18 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   if (extra) carried = [...priorRisks, ...c1.filter(mandatory)]
   let dp = []
   if (extra) {
-    const primaryIsDeep = Boolean(host && (cx.model ? cx.model === host.deep : cx.reviewer.includes(host.deep)))
-    if (primaryIsDeep) {
+    if (parallelDeepErr) {
+      interrupted = 'deep review r1'
+      throw parallelDeepErr
+    }
+    const distinctProblem = parallelDeep
+      ? sameModelHandBack(cx, saved.deepModel || host?.deep, DEEP)
+      : sameModelHandBack(cx, host?.deep, DEEP)
+    if (distinctProblem) {
       deepReviewer = DEEP
       followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
       history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
-      return finish(await result({ handBack: `extra review requires a distinct second model, but the primary review already fell back to ${DEEP}` }))
+      return finish(await result({ handBack: distinctProblem }))
     }
     // Checkpoints written before the structured model field carry only the reviewer label.
     if (opusFirst && (cx.model ? cx.model === host.primary : cx.reviewer.includes(host.primary))) {
@@ -444,11 +527,26 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       const second = saved.extra ||= await codex(interrupted, true)
       interrupted = ''
       if (second.head !== cx.head) throw new Error('the extra reviewer saw a different head')
+      const extraDistinctProblem = sameModelHandBack(cx, second.model, second.reviewer)
+      if (extraDistinctProblem) {
+        deepReviewer = second.reviewer
+        followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+        history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
+        return finish(await result({ handBack: extraDistinctProblem }))
+      }
       deepReviewer = second.reviewer
       dp = second.findings.map((f, i) => ({ ...f, scenario: `The full finding is .findings[${i}] in ${second.out}` }))
     } else {
       deepReviewer = DEEP
-      dp = await deepReview()
+      const deepRes = parallelDeep || await deepReview(cx.head)
+      if (deepRes.head !== cx.head) throw new Error(`deep review r1 reviewed ${deepRes.head || 'unknown'}, expected ${cx.head}`)
+      const postDistinctProblem = sameModelHandBack(cx, saved.deepModel || host?.deep, DEEP)
+      if (postDistinctProblem) {
+        followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+        history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
+        return finish(await result({ handBack: postDistinctProblem }))
+      }
+      dp = deepRes.findings
     }
   }
   if (extra) deepReviewCount = dp.length
@@ -894,6 +992,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
   return finish({ ...out, ready: false, handBack: `Review record check is still pending on ${sha.slice(0, 12)}; wait for it to pass before merging` }, { sha, pendingReq: rrPend, rrStatus: 'still pending' })
 } catch (e) {
   if (e.moved) return finish({ ready: false, roundsUsed, reviewedHead, bodyWritten: false, handBack: resume ? 'the PR base moved during review. Reconcile the old checkpoint before a fresh review' : e.message })
-  const token = interrupted && saved.primary ? await save().catch(() => null) : null
+  const canResume = Boolean(interrupted && (saved.primary || (saved['deep review r1'] && !risks.length)))
+  const token = canResume ? await save().catch(() => null) : null
   return finish(await result({ handBack: `failed: ${e.message || e}`, failure: e.failure, resume: token }))
 }
