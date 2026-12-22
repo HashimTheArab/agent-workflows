@@ -1189,11 +1189,26 @@ exec {real} "$@"
         # A second base merge continues from the advanced head, and the line limit still counts from the first clean head.
         tip2 = self.advance_base({"a.go": "upstream 2\n"})
         self.merge_base_branch(tip2, {"a.go": "both 2\n"})
-        (self.wt / "c.go").write_text("x\n" * 195)
+        (self.wt / "c.go").write_text("x\n" * 190)
         self.commit("grow")
         over = self.review("--since", fixed, "--pr", "1", base=tip2)
         self.assertEqual(over.returncode, 2)
-        self.assertIn("limit 200", over.stderr)
+        self.assertRegex(over.stderr, r"cumulative follow-up delta .* \(limit 200\)")
+        self.assertIn(f"Clean head: {fixed} from {tip}", (self.fake / "body.md").read_text())
+
+    def test_followup_after_a_plain_base_merge_reviews_only_the_branch_commits(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        self.record_clean(clean, self.base)
+        tip = self.advance_base({"upstream.go": "u\n" * 300})
+        merged = self.merge_base_branch(tip)
+        (self.wt / "b.go").write_text("own fix\n")
+        fixed = self.commit("own fix")
+        self.answer([])
+        r = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = self.prompt(fixed)
+        self.assertIn(f"git diff {merged} {fixed}  # commits on the branch", prompt)
+        self.assertNotIn(f"{clean}..HEAD", prompt)
         self.assertIn(f"Clean head: {fixed} from {tip}", (self.fake / "body.md").read_text())
 
     def test_followup_reviews_a_conflict_resolved_by_keeping_the_file_git_left(self) -> None:

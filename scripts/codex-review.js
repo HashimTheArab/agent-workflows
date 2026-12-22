@@ -124,28 +124,29 @@ const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a,
 // because review_record.py still asks for its review. `refusal` says why the range has none.
 const followUpDiffs = (from) => {
   const diffs = []
-  let end = head, first = head
+  let end = head, first = head, merged = false
   for (const line of git('rev-list', '--first-parent', '--parents', `${from}..${head}`).split('\n').filter(Boolean)) {
     const [commit, side, upstream, ...more] = line.split(' ')
     if (upstream) {
       if (more.length || !isAncestor(upstream, mergeBase)) return { refusal: `merge ${commit.slice(0, 12)} since Clean head ${from} brings in commits that are not on the PR's base; it needs a full review or owner acceptance` }
-      const merged = spawnSync('git', ['merge-tree', '--write-tree', '--name-only', side, upstream], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
-      if (merged.status !== 0 && merged.status !== 1) die(2, `git merge-tree ${side} ${upstream} failed: ${(merged.stderr || merged.error || '').toString().trim()}`)
-      const [automatic, ...conflicted] = merged.stdout.split('\n\n')[0].trim().split('\n')
+      const merge = spawnSync('git', ['merge-tree', '--write-tree', '--name-only', side, upstream], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
+      if (merge.status !== 0 && merge.status !== 1) die(2, `git merge-tree ${side} ${upstream} failed: ${(merge.stderr || merge.error || '').toString().trim()}`)
+      const [automatic, ...conflicted] = merge.stdout.split('\n\n')[0].trim().split('\n')
       if (commit !== end) diffs.unshift({ from: commit, to: end })
-      if (merged.status || automatic !== git('rev-parse', `${commit}^{tree}`)) diffs.unshift({ from: automatic, to: commit, merge: true, conflicted })
+      if (merge.status || automatic !== git('rev-parse', `${commit}^{tree}`)) diffs.unshift({ from: automatic, to: commit, merge: true, conflicted })
       end = side
+      merged = true
     }
     first = side
   }
   if (first !== from) return { refusal: `Clean head ${from} is not on the first-parent history of ${head}; a full review is needed` }
   if (end !== from) diffs.unshift({ from, to: end })
-  return { diffs }
+  return { diffs, merged }
 }
 const followUp = since && isAncestor(since, head) ? followUpDiffs(since) : {}
 if (o['--pr'] && !o['--now']) {
   if (followUp.refusal) die(2, followUp.refusal)
-  if (followUp.diffs && since !== head && !followUp.diffs.length) die(2, `only plain merges of the base since ${since}; the Review record check already covers ${head}`)
+  if (followUp.diffs && since !== head && !followUp.diffs.length) die(2, `only plain merges of the base since ${since}; there is nothing to review`)
 }
 const extractUnresolvedFollowUps = (section, sinceSha) => {
   const blocks = Array.from(section.matchAll(/^> Follow-up review — .+(?:\n> (?:Outcome \d+:|-) .+)*/gm), m => m[0])
@@ -248,7 +249,7 @@ if (o['--now']) {
 Read git diff ${base}...HEAD and the surrounding code. The brief may describe a proposed design before implementation.
 Problem and requested outcomes: ${JSON.stringify(done)}
 Is this the best way to solve the problem? Consider a simpler alternative. Return the full head SHA and a short recommendation in approach, with concrete reasons and trade-offs.` : `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
-${since ? `${followUp.diffs?.some((d) => d.merge) ? `This verifies follow-ups to the reviewed commit ${since}. The branch has merged its base since; commits that came from the base are not under review. Read these diffs, oldest first, with git diff ${base}...HEAD for context, and report only what they broke or left wrong:
+${since ? `${followUp.merged ? `This verifies follow-ups to the reviewed commit ${since}. The branch has merged its base since; commits that came from the base are not under review. Read these diffs, oldest first, with git diff ${base}...HEAD for context, and report only what they broke or left wrong:
 ${followUp.diffs.map((d) => `git diff ${d.from} ${d.to}${d.merge ? `  # conflict resolution in merge ${d.to.slice(0, 12)}: from Git's automatic merge, conflict markers included, to what was committed; conflicted files: ${d.conflicted.join(', ') || 'none listed'}` : '  # commits on the branch'}`).join('\n')}
 For each resolution, check that the changes from both sides survive and still work together. A conflicted file missing from its diff was committed as Git left it, such as a file one side deleted; compare it with both parents of the merge.` : `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.`}${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.`}
 ${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
@@ -402,7 +403,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 } else {
 ;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify((o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]).map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify((o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]).map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
