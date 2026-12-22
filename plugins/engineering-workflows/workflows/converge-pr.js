@@ -279,8 +279,9 @@ async function writeBody(text, head) {
 const result = async (extra) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
-  // A failed first review before any findings are collected must leave the prior review section intact for the next run.
-  if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
+  // A failed first review before any findings are collected must leave the prior review section intact for the next run,
+  // unless a resume checkpoint (which already saves priorAdvisory) needs its Resume marker written to the PR body.
+  if (!roundsUsed && (risks.length || priorAdvisory.length) && !carried.length && !r.resume && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
   const w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })
@@ -319,7 +320,7 @@ set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
-echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const DRAFT = fetched.output.match(/^DRAFT=([a-f0-9]{40})$/m)?.[1]
 const FORK = fetched.output.match(/^FORK=([a-f0-9]{40})$/m)?.[1]
 const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
@@ -329,13 +330,15 @@ if (!first) return finish({ ready: false, roundsUsed: 0, handBack: `failed: fetc
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
 if (USED > prior || (prior && !resume)) return finish(usedUp(Math.max(USED, prior)))
-// Carry unresolved P0/P1 findings from a standalone review or an earlier zero-round workflow handoff.
-let risks = fetched.output.split('\n').flatMap((l) => {
-  const s = l.match(/^PRIOR=- \[(P[01])\] (\[correctness\] )?(.+)$/)
+const parsePrior = (prefix, sevPattern) => fetched.output.split('\n').flatMap((l) => {
+  const s = l.match(new RegExp(`^${prefix}=- \\[(${sevPattern})\\] (\\[correctness\\] )?(.+)$`))
   if (s) return [{ severity: s[1], correctness: Boolean(s[2]), file: 'prior review', title: s[3] }]
-  const w = l.match(/^PRIOR=- \S+ (P[01]) (.+?): (\[correctness\] )?(.+)$/)
+  const w = l.match(new RegExp(`^${prefix}=- \\S+ (${sevPattern}) (.+?): (\\[correctness\\] )?(.+)$`))
   return w ? [{ severity: w[1], correctness: Boolean(w[3]), file: w[2], title: w[2] === 'prior review' || w[4].endsWith(` (${w[2]})`) ? w[4] : `${w[4]} (${w[2]})` }] : []
 })
+// Carry unresolved P0/P1 findings as mandatory risks; preserve prior P2/P3 [correctness] findings as advisory follow-ups so they are never silently dropped.
+let risks = parsePrior('PRIOR', 'P[01]')
+let priorAdvisory = parsePrior('PRIOR_ADV', 'P[23]')
 
 if (host && (requestExtra || risks.length) && !host.canRunRoleInT3('reviewRisky')) {
   const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
@@ -356,7 +359,7 @@ const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test
 const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save() {
-  const data = JSON.stringify({ identity, saved, first, risks, roundsUsed, interrupted })
+  const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed, interrupted })
   // Bound each shell argument even after quoting. Keep partial writes outside the live checkpoint.
   const tmp = await sh('start checkpoint', `${checkpoint} && mktemp "$f.XXXXXXXX"`, 'Review')
   if (tmp.exitCode || !tmp.output.trim()) return
@@ -381,6 +384,7 @@ if (resume) {
     const state = JSON.parse(json)
     if (state.identity !== identity || state.roundsUsed !== prior) throw new Error()
     ;({ saved, first, risks } = state)
+    priorAdvisory = Array.isArray(state.priorAdvisory) ? state.priorAdvisory : []
     seedRisks()
     const start = saved.primary?.head || saved.draft
     const local = saved.pendingPublish?.head || saved['bot fixer repair']?.head || saved['bot fixer']?.head || saved['fixer r1 repair']?.head || saved['fixer r1']?.head || start
@@ -442,7 +446,7 @@ try {
     const res = await opus(`Review PR ${PR} in ${WT}: git diff ${BASE}...${targetHead}. Read-only: never edit, commit or push. Return head: the full 40-char HEAD SHA ${targetHead} you reviewed, and findings. Check the outcomes against the code.
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
-A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review', 'reviewRisky')
+A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug, correctness defect or security gap; P2 a concrete test or design improvement; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review', 'reviewRisky')
     if (res.head !== targetHead) {
       delete saved['deep review r1']
       throw new Error(`deep review r1 reviewed ${res.head || 'unknown'}, expected ${targetHead}`)
@@ -539,10 +543,17 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     })
     return !matched
   }).map((r, i) => ({ id: `R${i + 1}`, before: cx.head, severity: r.severity, correctness: Boolean(r.correctness), file: r.file, title: r.title, scenario: 'Verify this earlier report against the current diff.' }))
+  const priorNotes = priorAdvisory.filter(({ title }) => {
+    const norm = oneLine(title)
+    return !(cx?.findings || []).some((f) => {
+      const loc = ` (${f.file}${f.line ? `:${f.line}` : ''})`
+      return norm === oneLine(`${f.title}${loc}`) || norm === oneLine(f.title)
+    })
+  }).map((r, i) => ({ id: `A${i + 1}`, before: cx.head, severity: r.severity, correctness: Boolean(r.correctness), file: r.file, title: r.title, scenario: 'Advisory finding carried from earlier review.' }))
   roundsUsed = 1
-  for (const k of [...rows.keys()]) if (k.startsWith('R')) rows.delete(k)
+  for (const k of [...rows.keys()]) if (k.startsWith('R') || k.startsWith('A')) rows.delete(k)
   const c1 = reports(1)
-  for (const f of [...priorRisks, ...c1]) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.', { repeat: repeatedIds.has(f.id) })
+  for (const f of [...priorRisks, ...priorNotes, ...c1]) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.', { repeat: repeatedIds.has(f.id) })
   if (extra) carried = [...priorRisks.filter(mandatory), ...c1.filter(mandatory)]
   let dp = []
   if (extra) {
@@ -556,7 +567,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       : sameModelHandBack(cx, host?.deep, DEEP)
     if (distinctProblem) {
       deepReviewer = actualDeepReviewer
-      followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+      followUps.push(...[...priorNotes, ...c1.filter(f => !mandatory(f))].map(brief))
       history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
       return finish(await result({ handBack: distinctProblem }))
     }
@@ -569,7 +580,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       const extraDistinctProblem = sameModelHandBack(cx, second.model, second.reviewer)
       if (extraDistinctProblem) {
         deepReviewer = second.reviewer
-        followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+        followUps.push(...[...priorNotes, ...c1.filter(f => !mandatory(f))].map(brief))
         history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
         return finish(await result({ handBack: extraDistinctProblem }))
       }
@@ -581,7 +592,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       deepReviewer = saved.deepModel || DEEP
       const postDistinctProblem = sameModelHandBack(cx, saved.deepModel || host?.deep, deepReviewer)
       if (postDistinctProblem) {
-        followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+        followUps.push(...[...priorNotes, ...c1.filter(f => !mandatory(f))].map(brief))
         history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
         return finish(await result({ handBack: postDistinctProblem }))
       }
@@ -591,7 +602,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   if (extra) deepReviewCount = dp.length
   const d1 = reports(1, dp).slice(c1.length)
   for (const f of d1) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.')
-  const found = [...priorRisks, ...c1, ...d1]
+  const found = [...priorRisks, ...priorNotes, ...c1, ...d1]
   carried = found.filter(mandatory)
   followUps.push(...found.filter(f => !mandatory(f)).map(brief))
   history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}${extra ? `, ${deepReviewer} ${dp.length}` : ''}, ${carried.length} to fix: ${found.map(brief).join('; ') || 'no findings'}`)

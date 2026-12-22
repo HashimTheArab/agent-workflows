@@ -965,7 +965,7 @@ exec {real} "$@"
         (self.fake / "body.md").write_text(wf_body)
         (self.wt / "a.go").write_text("bad fix\n")
         bad_head = self.commit("bad fix")
-        self.answer([{**P3, "correctness": True, "title": "lint fix dropped guard"}])
+        self.answer([{**P3, "severity": "P1", "correctness": True, "title": "lint fix dropped guard"}])
         r1 = self.review("--since", clean_head, "--pr", "1")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         body1 = (self.fake / "body.md").read_text()
@@ -978,23 +978,24 @@ exec {real} "$@"
         self.assertEqual(shop.returncode, 2)
         self.assertIn("unresolved follow-up review", shop.stderr)
         self.assertEqual((self.fake / "body.md").read_text(), body1)
-        # Fixing the finding and re-reviewing since the clean head advances Clean head without spending blocker slot 2.
+        # Fixing the finding and re-reviewing since the clean head advances Clean head without spending blocker slot 2,
+        # even when a P2 correctness advisory finding is present.
         (self.wt / "a.go").write_text("good fix\n")
         good_head = self.commit("good fix")
-        self.answer([P2])  # Advisory non-correctness P2 does not block post-clean advancement.
+        self.answer([{**P2, "correctness": True}])  # Advisory P2 does not block post-clean advancement.
         r2 = self.review("--since", clean_head, "--pr", "1")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         body2 = (self.fake / "body.md").read_text()
         self.assertIn("Follow-ups used: 1 of 2.", body2)
         self.assertIn(f"Clean head: {good_head} from {self.base}", body2)
         self.assertTrue(check(body2, good_head, [self.base], str(self.wt))[0])
-        self.assertIn("P3 &#91;correctness&#93; lint fix dropped guard", json.loads(r2.stdout)["handoff"])
+        self.assertIn("P1 &#91;correctness&#93; lint fix dropped guard", json.loads(r2.stdout)["handoff"])
         # The unresolved prior blocker was passed explicitly into the reviewer prompt.
         self.assertIn("lint fix dropped guard", (self.fake / "codex-args").read_text())
         # Second blocker spends 2 of 2; a 3rd blocker is refused, while a clean terminal verification succeeds even at 2 of 2.
         (self.wt / "a.go").write_text("bad fix 2\n")
         self.commit("bad fix 2")
-        self.answer([{**P2, "correctness": True, "title": "second regression"}])
+        self.answer([{**P2, "severity": "P1", "correctness": True, "title": "second regression"}])
         r3 = self.review("--since", good_head, "--pr", "1")
         self.assertEqual(r3.returncode, 0, r3.stderr)
         body3 = (self.fake / "body.md").read_text()
@@ -1279,6 +1280,53 @@ exec {real} "$@"
             self.git("config", "--unset", "merge.default")
             self.git("config", "--unset", "merge.conflictStyle")
 
+        # Local info/attributes with merge or binary rules must be refused even from a subdirectory,
+        # while a harmless filename containing "merge" is allowed.
+        info_attrs = Path(self.wt) / ".git" / "info" / "attributes"
+        info_attrs.parent.mkdir(parents=True, exist_ok=True)
+        sub = Path(self.wt) / "sub"
+        sub.mkdir(exist_ok=True)
+        info_attrs.write_text("* merge=union\n")
+        try:
+            local_attr_refusal = self.review("--since", clean2, "--pr", "1", base=tip2, cwd=sub)
+            self.assertEqual(local_attr_refusal.returncode, 2)
+            self.assertIn("info/attributes", local_attr_refusal.stderr)
+            info_attrs.write_text("*.go binary\n")
+            bin_attr_refusal = self.review("--since", clean2, "--pr", "1", base=tip2, cwd=sub)
+            self.assertEqual(bin_attr_refusal.returncode, 2)
+            self.assertIn("info/attributes", bin_attr_refusal.stderr)
+            info_attrs.write_text('"docs merge notes.txt" text\n')
+            self.answer([])
+            harmless_ok = self.review("--since", clean2, "--pr", "1", base=tip2, cwd=sub)
+            self.assertEqual(harmless_ok.returncode, 0, harmless_ok.stderr)
+        finally:
+            info_attrs.unlink(missing_ok=True)
+
+        # Local merge.renames=false / diff.renames=false must not hide rename/rename conflicts vs CI.
+        (self.wt / "r.go").write_text("same content\n" * 5)
+        fork3 = self.commit("add r.go")
+        (self.fake / "prbase").write_text(fork3)
+        self.git("mv", "r.go", "branch_r.go")
+        clean3 = self.commit("branch rename")
+        self.record_clean(clean3, fork3)
+        self.git("switch", "-q", "-c", "upstream-rename", fork3)
+        self.git("mv", "r.go", "base_r.go")
+        self.git("commit", "-q", "-m", "base rename")
+        tip3 = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        (self.fake / "prbase").write_text(tip3)
+        merged3 = self.merge_base_branch(tip3, {"branch_r.go": "same content\n" * 5})
+        self.git("config", "merge.renames", "false")
+        self.git("config", "diff.renames", "false")
+        try:
+            self.answer([])
+            r3 = self.review("--since", clean3, "--pr", "1", base=tip3)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn(f"# conflict resolution in merge {merged3[:12]}", self.prompt(merged3))
+        finally:
+            self.git("config", "--unset", "merge.renames")
+            self.git("config", "--unset", "diff.renames")
+
     def test_followup_reviews_a_conflict_resolved_by_keeping_the_file_git_left(self) -> None:
         original = self.git("rev-parse", "HEAD")
         (self.fake / "prbase").write_text(original)
@@ -1454,11 +1502,38 @@ exec {real} "$@"
         self.assertEqual(r_url.returncode, 0, r_url.stderr)
         r_ghe = self.review("--pr", "https://ghe.example.com/acme/repo/pull/7")
         self.assertEqual(r_ghe.returncode, 0, r_ghe.stderr)
-        gh_calls = (self.fake / "gh-calls").read_text().splitlines()
-        self.assertTrue(any("api --hostname github.com repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
-        self.assertTrue(any("api --hostname github.com -X PATCH repos/acme/repo/pulls/42" in c for c in gh_calls), gh_calls)
-        self.assertTrue(any("api --hostname ghe.example.com repos/acme/repo/pulls/7" in c for c in gh_calls), gh_calls)
-        self.assertFalse(any("pr view" in c or "pr edit" in c for c in gh_calls), gh_calls)
+        url_calls = (self.fake / "gh-calls").read_text().splitlines()
+        self.assertTrue(any("api --hostname github.com repos/acme/repo/pulls/42" in c for c in url_calls), url_calls)
+        self.assertTrue(any("api --hostname github.com -X PATCH repos/acme/repo/pulls/42" in c for c in url_calls), url_calls)
+        self.assertTrue(any("api --hostname ghe.example.com repos/acme/repo/pulls/7" in c for c in url_calls), url_calls)
+        self.assertFalse(any("pr view" in c or "pr edit" in c for c in url_calls), url_calls)
+        # Numeric --pr with an SSH alias omits --hostname; GHE HTTPS origin passes --hostname unless GH_HOST is set;
+        # ssh.github.com maps to github.com.
+        orig_url = self.git("remote", "get-url", "origin")
+        try:
+            self.git("remote", "set-url", "origin", "git@github-work:acme/repo.git")
+            (self.fake / "gh-calls").unlink(missing_ok=True)
+            r_num = self.review("--pr", "1")
+            self.assertEqual(r_num.returncode, 0, r_num.stderr)
+            num_calls = (self.fake / "gh-calls").read_text().splitlines()
+            self.assertTrue(any("api repos/{owner}/{repo}/pulls/1" in c for c in num_calls), num_calls)
+            self.assertFalse(any("--hostname github-work" in c for c in num_calls), num_calls)
+
+            self.git("remote", "set-url", "origin", "https://ghe.example.com/acme/repo.git")
+            (self.fake / "gh-calls").unlink(missing_ok=True)
+            r_ghe_num = self.review("--pr", "1")
+            self.assertEqual(r_ghe_num.returncode, 0, r_ghe_num.stderr)
+            ghe_num_calls = (self.fake / "gh-calls").read_text().splitlines()
+            self.assertTrue(any("api --hostname ghe.example.com repos/{owner}/{repo}/pulls/1" in c for c in ghe_num_calls), ghe_num_calls)
+
+            self.git("remote", "set-url", "origin", "ssh://git@ssh.github.com:443/acme/repo.git")
+            (self.fake / "gh-calls").unlink(missing_ok=True)
+            r_ssh443 = self.review("--pr", "1")
+            self.assertEqual(r_ssh443.returncode, 0, r_ssh443.stderr)
+            ssh443_calls = (self.fake / "gh-calls").read_text().splitlines()
+            self.assertTrue(any("api --hostname github.com repos/{owner}/{repo}/pulls/1" in c for c in ssh443_calls), ssh443_calls)
+        finally:
+            self.git("remote", "set-url", "origin", orig_url)
 
 
 if __name__ == "__main__":
