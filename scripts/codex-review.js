@@ -44,10 +44,23 @@ const run = (cmd, args, opts = {}) => {
 }
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
+const originHost = () => {
+  if (process.env.GH_HOST) return ''
+  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8' })
+  if (r.status !== 0) return ''
+  const u = r.stdout.trim()
+  const https = u.match(/^https?:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1]
+  if (https) return https
+  const sshHost = u.match(/^ssh:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1] || u.match(/^[^@/\s]+@([^:/\s]+):/)?.[1] || ''
+  if (!sshHost) return ''
+  const resolved = spawnSync('ssh', ['-G', sshHost], { encoding: 'utf8' }).stdout?.match(/^hostname\s+(\S+)$/mi)?.[1] || sshHost
+  const host = resolved === 'ssh.github.com' ? 'github.com' : resolved
+  return host.includes('.') ? host : ''
+}
 const prApiTarget = (ref) => {
   const url = String(ref || '').match(/^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#]|$)/)
   if (url) return { host: url[1], path: `repos/${url[2]}/${url[3]}/pulls/${url[4]}` }
-  if (/^\d+$/.test(String(ref || ''))) return { host: '', path: `repos/{owner}/{repo}/pulls/${ref}` }
+  if (/^\d+$/.test(String(ref || ''))) return { host: originHost(), path: `repos/{owner}/{repo}/pulls/${ref}` }
   die(2, `invalid PR identifier: ${ref}`)
 }
 const ghHostArgs = (host) => (host ? ['--hostname', host] : [])
@@ -120,8 +133,13 @@ const followUpDiffs = (from) => {
     const [commit, side, upstream, ...more] = line.split(' ')
     if (upstream) {
       if (spawnSync('git', ['config', '--get-regexp', '^merge\\..*\\.driver$'], { cwd: root }).status === 0) return { refusal: `custom merge drivers are configured here and CI has none, so merge ${commit.slice(0, 12)} cannot be checked; use a clone without them, a full review or owner acceptance` }
-      const localAttrs = read(path.resolve(root, git('rev-parse', '--git-path', 'info/attributes')))
-      if (localAttrs.split(/\r?\n/).some((l) => { const t = l.trim(); return t && !t.startsWith('#') && /(?:^|\s)[!-]?merge(?:=|\s|$)/.test(t) })) {
+      const localAttrs = read(git('rev-parse', '--path-format=absolute', '--git-path', 'info/attributes'))
+      if (localAttrs.split(/\r?\n/).some((l) => {
+        const t = l.trim()
+        if (!t || t.startsWith('#')) return false
+        const attrs = t.replace(/^(?:"(?:\\.|[^"])*"|\S+)/, '')
+        return /(?:^|\s)[!-]?(?:merge(?:=|\s|$)|binary(?:\s|$))/.test(attrs)
+      })) {
         return { refusal: `local info/attributes configures merge rules that CI does not have, so merge ${commit.slice(0, 12)} cannot be checked; remove them, use a full review or owner acceptance` }
       }
       if (more.length || !isAncestor(upstream, mergeBase)) return { refusal: `merge ${commit.slice(0, 12)} since Clean head ${from} brings in commits that are not on the PR's base; it needs a full review or owner acceptance` }

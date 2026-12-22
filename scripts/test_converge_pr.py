@@ -1630,13 +1630,17 @@ exec {shutil.which("git")} "$@"
                      "- [P2] [correctness] Advisory note (a.go:3)\n"
                      "- [P3] [correctness] Minor note (a.go:4)\nClean head: none yet\n"
                      "<!-- converge-pr:review:end -->\n")
+        # A failed gate/first review must preserve prior P2/P3 [correctness] findings in the PR body.
+        failed_p23 = self.run_workflow([[]], body=prior_p23, gate="false", risk={"risky": False, "reason": "none"})
+        self.assertFalse(failed_p23["result"]["ready"])
+        self.assertEqual((self.fake / "body.md").read_text(), prior_p23)
         skipped_p23 = self.run_workflow([[]], body=prior_p23, risk={"risky": False, "reason": "none"})
         self.assertTrue(skipped_p23["result"]["ready"], skipped_p23["result"])
         self.assertNotIn("deep review r1", skipped_p23["calls"])
-        # Prior P2/P3 [correctness] findings stay visible as advisory follow-ups instead of disappearing silently.
-        self.assertTrue(any("Advisory note (a.go:3)" in f for f in skipped_p23["result"]["followUps"]))
-        self.assertTrue(any("Minor note (a.go:4)" in f for f in skipped_p23["result"]["followUps"]))
-        self.assertIn("Advisory note (a.go:3)", skipped_p23["result"]["handoff"])
+        # Prior P2/P3 [correctness] findings stay visible as advisory follow-ups (A1, A2) instead of disappearing silently.
+        self.assertTrue(any("A1 P2" in f and "Advisory note (a.go:3)" in f for f in skipped_p23["result"]["followUps"]))
+        self.assertTrue(any("A2 P3" in f and "Minor note (a.go:4)" in f for f in skipped_p23["result"]["followUps"]))
+        self.assertIn("A1 P2 [correctness] Advisory note (a.go:3)", skipped_p23["result"]["handoff"])
         self.assertIn("Minor note (a.go:4)", skipped_p23["result"]["review"])
         prior_p1_plain = ("<!-- converge-pr:review:start -->\n### Review\n"
                           "- [P1] Unchecked error path (a.go:7)\nClean head: none yet\n"

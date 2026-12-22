@@ -1280,14 +1280,25 @@ exec {real} "$@"
             self.git("config", "--unset", "merge.default")
             self.git("config", "--unset", "merge.conflictStyle")
 
-        # Local info/attributes with merge rules must be refused before launching a reviewer.
+        # Local info/attributes with merge or binary rules must be refused even from a subdirectory,
+        # while a harmless filename containing "merge" is allowed.
         info_attrs = Path(self.wt) / ".git" / "info" / "attributes"
         info_attrs.parent.mkdir(parents=True, exist_ok=True)
+        sub = Path(self.wt) / "sub"
+        sub.mkdir(exist_ok=True)
         info_attrs.write_text("* merge=union\n")
         try:
-            local_attr_refusal = self.review("--since", clean2, "--pr", "1", base=tip2)
+            local_attr_refusal = self.review("--since", clean2, "--pr", "1", base=tip2, cwd=sub)
             self.assertEqual(local_attr_refusal.returncode, 2)
             self.assertIn("info/attributes", local_attr_refusal.stderr)
+            info_attrs.write_text("*.go binary\n")
+            bin_attr_refusal = self.review("--since", clean2, "--pr", "1", base=tip2, cwd=sub)
+            self.assertEqual(bin_attr_refusal.returncode, 2)
+            self.assertIn("info/attributes", bin_attr_refusal.stderr)
+            info_attrs.write_text('"docs merge notes.txt" text\n')
+            self.answer([])
+            harmless_ok = self.review("--since", clean2, "--pr", "1", base=tip2, cwd=sub)
+            self.assertEqual(harmless_ok.returncode, 0, harmless_ok.stderr)
         finally:
             info_attrs.unlink(missing_ok=True)
 
@@ -1496,16 +1507,31 @@ exec {real} "$@"
         self.assertTrue(any("api --hostname github.com -X PATCH repos/acme/repo/pulls/42" in c for c in url_calls), url_calls)
         self.assertTrue(any("api --hostname ghe.example.com repos/acme/repo/pulls/7" in c for c in url_calls), url_calls)
         self.assertFalse(any("pr view" in c or "pr edit" in c for c in url_calls), url_calls)
-        # Numeric --pr with an SSH config host alias on origin must not pass --hostname <alias>.
+        # Numeric --pr with an SSH alias omits --hostname; GHE HTTPS origin passes --hostname unless GH_HOST is set;
+        # ssh.github.com maps to github.com.
         orig_url = self.git("remote", "get-url", "origin")
-        self.git("remote", "set-url", "origin", "git@github-work:acme/repo.git")
         try:
+            self.git("remote", "set-url", "origin", "git@github-work:acme/repo.git")
             (self.fake / "gh-calls").unlink(missing_ok=True)
             r_num = self.review("--pr", "1")
             self.assertEqual(r_num.returncode, 0, r_num.stderr)
             num_calls = (self.fake / "gh-calls").read_text().splitlines()
             self.assertTrue(any("api repos/{owner}/{repo}/pulls/1" in c for c in num_calls), num_calls)
             self.assertFalse(any("--hostname github-work" in c for c in num_calls), num_calls)
+
+            self.git("remote", "set-url", "origin", "https://ghe.example.com/acme/repo.git")
+            (self.fake / "gh-calls").unlink(missing_ok=True)
+            r_ghe_num = self.review("--pr", "1")
+            self.assertEqual(r_ghe_num.returncode, 0, r_ghe_num.stderr)
+            ghe_num_calls = (self.fake / "gh-calls").read_text().splitlines()
+            self.assertTrue(any("api --hostname ghe.example.com repos/{owner}/{repo}/pulls/1" in c for c in ghe_num_calls), ghe_num_calls)
+
+            self.git("remote", "set-url", "origin", "ssh://git@ssh.github.com:443/acme/repo.git")
+            (self.fake / "gh-calls").unlink(missing_ok=True)
+            r_ssh443 = self.review("--pr", "1")
+            self.assertEqual(r_ssh443.returncode, 0, r_ssh443.stderr)
+            ssh443_calls = (self.fake / "gh-calls").read_text().splitlines()
+            self.assertTrue(any("api --hostname github.com repos/{owner}/{repo}/pulls/1" in c for c in ssh443_calls), ssh443_calls)
         finally:
             self.git("remote", "set-url", "origin", orig_url)
 

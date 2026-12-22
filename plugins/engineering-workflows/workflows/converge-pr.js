@@ -280,7 +280,7 @@ const result = async (extra) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
   // A failed first review before any findings are collected must leave the prior review section intact for the next run.
-  if (!roundsUsed && risks.length && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
+  if (!roundsUsed && (risks.length || priorAdvisory.length) && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
   const w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })
@@ -546,11 +546,11 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     const norm = oneLine(title)
     return !(cx?.findings || []).some((f) => {
       const loc = ` (${f.file}${f.line ? `:${f.line}` : ''})`
-      return norm === oneLine(`${f.title}${loc}`) || (norm.endsWith(loc) && norm.startsWith(oneLine(f.title)))
+      return norm === oneLine(`${f.title}${loc}`) || norm === oneLine(f.title)
     })
-  }).map((r, i) => ({ id: `P${i + 1}`, before: cx.head, severity: r.severity, correctness: Boolean(r.correctness), file: r.file, title: r.title, scenario: 'Advisory finding carried from earlier review.' }))
+  }).map((r, i) => ({ id: `A${i + 1}`, before: cx.head, severity: r.severity, correctness: Boolean(r.correctness), file: r.file, title: r.title, scenario: 'Advisory finding carried from earlier review.' }))
   roundsUsed = 1
-  for (const k of [...rows.keys()]) if (k.startsWith('R') || k.startsWith('P')) rows.delete(k)
+  for (const k of [...rows.keys()]) if (k.startsWith('R') || k.startsWith('A')) rows.delete(k)
   const c1 = reports(1)
   for (const f of [...priorRisks, ...priorNotes, ...c1]) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.', { repeat: repeatedIds.has(f.id) })
   if (extra) carried = [...priorRisks.filter(mandatory), ...c1.filter(mandatory)]
@@ -566,7 +566,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       : sameModelHandBack(cx, host?.deep, DEEP)
     if (distinctProblem) {
       deepReviewer = actualDeepReviewer
-      followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+      followUps.push(...[...priorNotes, ...c1.filter(f => !mandatory(f))].map(brief))
       history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
       return finish(await result({ handBack: distinctProblem }))
     }
@@ -579,7 +579,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       const extraDistinctProblem = sameModelHandBack(cx, second.model, second.reviewer)
       if (extraDistinctProblem) {
         deepReviewer = second.reviewer
-        followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+        followUps.push(...[...priorNotes, ...c1.filter(f => !mandatory(f))].map(brief))
         history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
         return finish(await result({ handBack: extraDistinctProblem }))
       }
@@ -591,7 +591,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       deepReviewer = saved.deepModel || DEEP
       const postDistinctProblem = sameModelHandBack(cx, saved.deepModel || host?.deep, deepReviewer)
       if (postDistinctProblem) {
-        followUps.push(...c1.filter(f => !mandatory(f)).map(brief))
+        followUps.push(...[...priorNotes, ...c1.filter(f => !mandatory(f))].map(brief))
         history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
         return finish(await result({ handBack: postDistinctProblem }))
       }
