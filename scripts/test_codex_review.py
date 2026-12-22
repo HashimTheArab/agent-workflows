@@ -1196,6 +1196,27 @@ exec {real} "$@"
         self.assertIn("limit 200", over.stderr)
         self.assertIn(f"Clean head: {fixed} from {tip}", (self.fake / "body.md").read_text())
 
+    def test_followup_reviews_a_conflict_resolved_by_keeping_the_file_git_left(self) -> None:
+        original = self.git("rev-parse", "HEAD")
+        (self.fake / "prbase").write_text(original)
+        self.git("rm", "-q", "a.go")
+        clean = self.commit("delete a.go")
+        self.record_clean(clean, original)
+        tip = self.advance_base({"a.go": "upstream\n" * 300})
+        merged = self.merge_base_branch(tip, {"a.go": "upstream\n" * 300})
+        automatic = subprocess.run(["git", "-C", str(self.wt), "merge-tree", "--write-tree", clean, tip], env=self.env, capture_output=True, text=True)
+        self.assertEqual((automatic.returncode, automatic.stdout.split()[0]), (1, self.git("rev-parse", "HEAD^{tree}")))
+        self.assertIn("resolved conflicts", check((self.fake / "body.md").read_text(), merged, [tip], str(self.wt))[1])
+
+        self.answer([])
+        r = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertRegex(self.prompt(merged), rf"{merged}  # conflict resolution in merge .*; conflicted files: a\.go\n")
+        body = (self.fake / "body.md").read_text()
+        self.assertIn(f"Clean head: {merged} from {tip}", body)
+        self.assertTrue(check(body, merged, [tip], str(self.wt))[0])
+
     def test_followup_refuses_unreviewed_merges_before_starting_a_reviewer(self) -> None:
         clean = self.git("rev-parse", "HEAD")
         self.record_clean(clean, self.base)

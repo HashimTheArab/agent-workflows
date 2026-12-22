@@ -120,7 +120,8 @@ const mergeBase = git('merge-base', '--all', base, head)
 if (!mergeBase || mergeBase.includes('\n')) die(2, 'review requires a unique merge base')
 const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: root }).status === 0
 // The [from, to] diffs, oldest first, holding every change made on the branch after `from`: its own commits, and for a
-// merge of the base what the resolution changed from Git's automatic merge. `refusal` says why the range has none.
+// merge of the base what the resolution changed from Git's automatic merge, listed even when a conflict kept Git's result
+// because review_record.py still asks for its review. `refusal` says why the range has none.
 const followUpDiffs = (from) => {
   const diffs = []
   let end = head, first = head
@@ -128,11 +129,11 @@ const followUpDiffs = (from) => {
     const [commit, side, upstream, ...more] = line.split(' ')
     if (upstream) {
       if (more.length || !isAncestor(upstream, mergeBase)) return { refusal: `merge ${commit.slice(0, 12)} since Clean head ${from} brings in commits that are not on the PR's base; it needs a full review or owner acceptance` }
-      const merged = spawnSync('git', ['merge-tree', '--write-tree', side, upstream], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
+      const merged = spawnSync('git', ['merge-tree', '--write-tree', '--name-only', side, upstream], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
       if (merged.status !== 0 && merged.status !== 1) die(2, `git merge-tree ${side} ${upstream} failed: ${(merged.stderr || merged.error || '').toString().trim()}`)
-      const automatic = merged.stdout.split('\n')[0]
+      const [automatic, ...conflicted] = merged.stdout.split('\n\n')[0].trim().split('\n')
       if (commit !== end) diffs.unshift({ from: commit, to: end })
-      if (automatic !== git('rev-parse', `${commit}^{tree}`)) diffs.unshift({ from: automatic, to: commit, merge: true })
+      if (merged.status || automatic !== git('rev-parse', `${commit}^{tree}`)) diffs.unshift({ from: automatic, to: commit, merge: true, conflicted })
       end = side
     }
     first = side
@@ -248,8 +249,8 @@ Read git diff ${base}...HEAD and the surrounding code. The brief may describe a 
 Problem and requested outcomes: ${JSON.stringify(done)}
 Is this the best way to solve the problem? Consider a simpler alternative. Return the full head SHA and a short recommendation in approach, with concrete reasons and trade-offs.` : `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
 ${since ? `${followUp.diffs?.some((d) => d.merge) ? `This verifies follow-ups to the reviewed commit ${since}. The branch has merged its base since; commits that came from the base are not under review. Read these diffs, oldest first, with git diff ${base}...HEAD for context, and report only what they broke or left wrong:
-${followUp.diffs.map((d) => `git diff ${d.from} ${d.to}${d.merge ? `  # conflict resolution in merge ${d.to.slice(0, 12)}: from Git's automatic merge, conflict markers included, to what was committed` : '  # commits on the branch'}`).join('\n')}
-For each resolution, check that the changes from both sides survive and still work together.` : `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.`}${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.`}
+${followUp.diffs.map((d) => `git diff ${d.from} ${d.to}${d.merge ? `  # conflict resolution in merge ${d.to.slice(0, 12)}: from Git's automatic merge, conflict markers included, to what was committed; conflicted files: ${d.conflicted.join(', ') || 'none listed'}` : '  # commits on the branch'}`).join('\n')}
+For each resolution, check that the changes from both sides survive and still work together. A conflicted file missing from its diff was committed as Git left it, such as a file one side deleted; compare it with both parents of the merge.` : `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.`}${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.`}
 ${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
 Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as correctness findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.
