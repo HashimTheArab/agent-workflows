@@ -1633,6 +1633,11 @@ exec {shutil.which("git")} "$@"
         skipped_p23 = self.run_workflow([[]], body=prior_p23, risk={"risky": False, "reason": "none"})
         self.assertTrue(skipped_p23["result"]["ready"], skipped_p23["result"])
         self.assertNotIn("deep review r1", skipped_p23["calls"])
+        # Prior P2/P3 [correctness] findings stay visible as advisory follow-ups instead of disappearing silently.
+        self.assertTrue(any("Advisory note (a.go:3)" in f for f in skipped_p23["result"]["followUps"]))
+        self.assertTrue(any("Minor note (a.go:4)" in f for f in skipped_p23["result"]["followUps"]))
+        self.assertIn("Advisory note (a.go:3)", skipped_p23["result"]["handoff"])
+        self.assertIn("Minor note (a.go:4)", skipped_p23["result"]["review"])
         prior_p1_plain = ("<!-- converge-pr:review:start -->\n### Review\n"
                           "- [P1] Unchecked error path (a.go:7)\nClean head: none yet\n"
                           "<!-- converge-pr:review:end -->\n")

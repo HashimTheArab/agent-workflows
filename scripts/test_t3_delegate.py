@@ -22,10 +22,24 @@ CONVERGE_PR = SCRIPTS / "converge-pr.js"
 
 # Fake T3 acp-mcp-call dispatcher driven by JSON files in $FAKE.
 FAKE_T3_NODE = """#!/usr/bin/env python3
-import json, os, re, subprocess, sys, time
+import fcntl, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 fake = Path(os.environ["FAKE"])
+def append_jsonl(path, obj):
+    with (fake / "io.lock").open("a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        with path.open("a") as f:
+            f.write(json.dumps(obj) + "\\n")
+            f.flush()
+
+def next_seq():
+    with (fake / "io.lock").open("a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        seq_file = fake / "seq"
+        n = int(seq_file.read_text()) + 1 if seq_file.exists() and seq_file.read_text().strip() else 1
+        seq_file.write_text(str(n))
+        return n
 # argv: [entrypoint?, "acp-mcp-call", tool_name, json_arg_or_dash]
 args = sys.argv[1:]
 idx = args.index("acp-mcp-call")
@@ -46,18 +60,14 @@ if tool == "orchestrator_capabilities":
     sys.exit(0)
 
 if tool == "delegate_task":
-    calls = fake / "t3-calls.jsonl"
-    with calls.open("a") as f:
-        f.write(json.dumps(payload) + "\\n")
+    append_jsonl(fake / "t3-calls.jsonl", payload)
     if (fake / "reject-worktree").exists() and payload.get("isolation") == "worktree":
         if (fake / "slow-review").exists():
             time.sleep(float((fake / "slow-review").read_text()))
         msg = (fake / "reject-worktree").read_text().strip()
         emit(msg if msg and msg != "1" else "isolation: worktree requires a git repository", is_error=True)
         sys.exit(0)
-    seq_file = fake / "seq"
-    n = int(seq_file.read_text()) + 1 if seq_file.exists() else 1
-    seq_file.write_text(str(n))
+    n = next_seq()
     tid = f"task-{n}"
     (fake / f"{tid}.req.json").write_text(json.dumps(payload))
     (fake / f"{tid}.polls").write_text("0")
@@ -149,8 +159,7 @@ if tool == "task_status":
     sys.exit(0)
 
 if tool == "task_cancel":
-    with (fake / "t3-cancels.jsonl").open("a") as f:
-        f.write(json.dumps(payload) + "\\n")
+    append_jsonl(fake / "t3-cancels.jsonl", payload)
     if (fake / "ambiguous-cancel").exists():
         emit({"taskId": payload["taskId"]})
         sys.exit(0)
@@ -1362,7 +1371,12 @@ t3.runTaskAsync({{
                 proc.kill()
                 proc.communicate(timeout=5)
             (self.fake / "hang").unlink(missing_ok=True)
+        # Poll briefly for detached codex-review worker cancellation to settle.
+        cancel_deadline = time.time() + 4
         cancelled_ids = {c["taskId"] for c in self.t3_cancels()}
+        while time.time() < cancel_deadline and len(cancelled_ids) < 2:
+            time.sleep(0.05)
+            cancelled_ids = {c["taskId"] for c in self.t3_cancels()}
         self.assertEqual(cancelled_ids, {"task-1", "task-2"}, f"expected both parallel tasks cancelled, got {cancelled_ids}")
         # 3) If T3 reports executedModel matching the primary model for deep review r1, distinctness fails closed.
         (self.fake / "body.md").write_text("Intro\n")
@@ -1476,6 +1490,29 @@ t3.runTaskAsync({{
         (self.wt / "stray-closure.txt").unlink(missing_ok=True)
         self.assertEqual(r4.returncode, 1, r4.stderr + r4.stdout)
         self.assertIn("worktree changed during isolated-worktree task", r4.stderr)
+
+    def test_cancel_during_worktree_rejection_skips_shared_fallback(self) -> None:
+        (self.fake / "reject-worktree").write_text("isolation: worktree requires a git repository")
+        (self.fake / "slow-review").write_text("0.4")
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+;(async () => {{
+  let cancelFn = null
+  const p = t3.runTaskAsync({{
+    target: {{ providerInstanceId: 'codexProxy', driverKind: 'codex', model: {json.dumps(PRIMARY["id"])} }},
+    prompt: 'review', role: 'review', title: 'Review test', readOnly: true, allowSharedFallback: true,
+    timeoutMs: 10000, onCancelRegister: (fn) => {{ cancelFn = fn; return () => {{}} }},
+  }})
+  setTimeout(() => cancelFn && cancelFn('interrupted'), 80)
+  const r = await p
+  console.log(JSON.stringify(r))
+}})()
+"""
+        r = subprocess.run(["node", "-e", script], cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.t3_calls()
+        self.assertEqual(len(calls), 1, f"cancelled launch must not trigger shared fallback: {calls}")
+        self.assertEqual(calls[0].get("isolation"), "worktree")
 
 
 if __name__ == "__main__":

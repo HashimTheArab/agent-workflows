@@ -108,7 +108,7 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
       resolveClosed({ settled: true, taskId: '' })
       finish({ ok: false, rejected: true, error: err.message })
     })
-    child.on('close', (code) => {
+    child.on('close', async (code) => {
       if (spawnFailed) return
       const reply = parseMcpOutput(stdout, stderr, code ?? 1)
       let lateResult = { settled: true, taskId: reply.data?.taskId || '' }
@@ -118,6 +118,7 @@ function callToolAsync(toolName, payload, { env = process.env, timeout = 30000, 
           const res = callToolSync('task_cancel', { taskId, reason: 'timed out' }, { env, timeout: 10000 })
           let settled = Boolean(res.ok && res.data?.cancelled === true)
           for (let i = 0; !settled && i < 3; i++) {
+            await sleepAsync(200)
             const st = callToolSync('task_status', { taskId }, { env, timeout: 5000 })
             if (st.ok && isTaskDone(st.data)) settled = true
           }
@@ -347,15 +348,14 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
       clientRequestId: crypto.randomUUID(),
     }, { env, timeout: Math.min(30000, remaining), onLateCancel })
   }
-  let usedSharedFallback = false
+  let usedSharedFallback = false, cancelled = false, cancelPromise = null
   const starting = (async () => {
     const first = await launch(readOnly ? { isolation: 'worktree' } : {})
-    if (!readOnly || !allowSharedFallback || first.ok || first.timedOut || !first.rejected || !NON_GIT_WORKSPACE.test(String(first.error || ''))) return first
+    if (cancelled || !readOnly || !allowSharedFallback || first.ok || first.timedOut || !first.rejected || !NON_GIT_WORKSPACE.test(String(first.error || ''))) return first
     usedSharedFallback = true
     return launch({})
   })()
   const isolation = () => (usedSharedFallback ? 'shared-fallback' : (readOnly ? 'worktree' : 'shared'))
-  let cancelled = false, cancelPromise = null
   const cancel = (reason) => {
     cancelled = true
     return cancelPromise ||= (async () => {

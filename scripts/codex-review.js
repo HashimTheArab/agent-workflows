@@ -44,19 +44,10 @@ const run = (cmd, args, opts = {}) => {
 }
 const git = (...a) => run('git', a)
 const read = (f) => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
-const originHost = () => {
-  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8' })
-  if (r.status !== 0) return ''
-  const u = r.stdout.trim()
-  return u.match(/^https?:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1]
-    || u.match(/^ssh:\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\//)?.[1]
-    || u.match(/^[^@/\s]+@([^:/\s]+):/)?.[1]
-    || ''
-}
 const prApiTarget = (ref) => {
   const url = String(ref || '').match(/^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#]|$)/)
   if (url) return { host: url[1], path: `repos/${url[2]}/${url[3]}/pulls/${url[4]}` }
-  if (/^\d+$/.test(String(ref || ''))) return { host: originHost(), path: `repos/{owner}/{repo}/pulls/${ref}` }
+  if (/^\d+$/.test(String(ref || ''))) return { host: '', path: `repos/{owner}/{repo}/pulls/${ref}` }
   die(2, `invalid PR identifier: ${ref}`)
 }
 const ghHostArgs = (host) => (host ? ['--hostname', host] : [])
@@ -129,12 +120,17 @@ const followUpDiffs = (from) => {
     const [commit, side, upstream, ...more] = line.split(' ')
     if (upstream) {
       if (spawnSync('git', ['config', '--get-regexp', '^merge\\..*\\.driver$'], { cwd: root }).status === 0) return { refusal: `custom merge drivers are configured here and CI has none, so merge ${commit.slice(0, 12)} cannot be checked; use a clone without them, a full review or owner acceptance` }
+      const localAttrs = read(path.resolve(root, git('rev-parse', '--git-path', 'info/attributes')))
+      if (localAttrs.split(/\r?\n/).some((l) => { const t = l.trim(); return t && !t.startsWith('#') && /(?:^|\s)[!-]?merge(?:=|\s|$)/.test(t) })) {
+        return { refusal: `local info/attributes configures merge rules that CI does not have, so merge ${commit.slice(0, 12)} cannot be checked; remove them, use a full review or owner acceptance` }
+      }
       if (more.length || !isAncestor(upstream, mergeBase)) return { refusal: `merge ${commit.slice(0, 12)} since Clean head ${from} brings in commits that are not on the PR's base; it needs a full review or owner acceptance` }
       const merge = spawnSync('git', [
         '-c', 'merge.default=text', '-c', 'merge.renormalize=false',
-        '-c', 'merge.directoryRenames=conflict', '-c', 'merge.conflictStyle=merge',
-        '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotePath=true',
-        `--attr-source=${side}`, 'merge-tree', '--write-tree', '--name-only', side, upstream,
+        '-c', 'merge.renames=true', '-c', 'merge.directoryRenames=conflict',
+        '-c', 'merge.conflictStyle=merge', '-c', 'core.attributesFile=/dev/null',
+        '-c', 'core.quotePath=true', `--attr-source=${side}`,
+        'merge-tree', '--write-tree', '--name-only', side, upstream,
       ], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
       if (merge.status !== 0 && merge.status !== 1) die(2, `git merge-tree ${side} ${upstream} failed: ${(merge.stderr || merge.error || '').toString().trim()}`)
       const [automatic, ...conflicted] = merge.stdout.split('\n\n')[0].trim().split('\n')
@@ -169,7 +165,7 @@ const extractUnresolvedFollowUps = (section, sinceSha) => {
     const m = b.match(/^> Follow-up review — .* reviewed ([0-9a-f]{40}) since ([0-9a-f]{40}) /)
     if (!m || m[2] !== sinceSha) continue
     const items = Array.from(b.matchAll(/^> - \[(P[0-3])\] (.+)$/gm))
-      .filter(([, sev, text]) => sev <= 'P1' || text.startsWith('[correctness] '))
+      .filter(([, sev]) => sev === 'P0' || sev === 'P1')
       .map(([, sev, text]) => `[${sev}] ${text}`)
     if (items.length) {
       heads.push(m[1])
@@ -270,7 +266,7 @@ For each resolution, check that the changes from both sides survive and still wo
 ${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
 Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as correctness findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.
-A finding needs a realistic trigger (who or what hits it) and a material effect, with evidence; trace it to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug or security gap; P2 a concrete correctness, test or design problem; P3 a nit. No findings is a valid answer.
+A finding needs a realistic trigger (who or what hits it) and a material effect, with evidence; trace it to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug, correctness defect or security gap; P2 a concrete test or design improvement; P3 a nit. No findings is a valid answer.
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
 Return head: the full HEAD SHA you reviewed. findings: severity, file relative to the repository root, line (0 if none), title, and scenario: who hits it, the trigger and the effect. risky: true only if the whole change (git diff ${base}...HEAD) changes concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a runtime dependency, or re-derives data another component already serves; false for ordinary edits; risk: which, in a few words, or "none".`
@@ -559,7 +555,7 @@ if (o['--pr']) {
     // verification of a fix can still advance Clean head even after 2 prior blocker follow-ups.
     if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
     if (cleanLines.length > 1) die(2, 'ambiguous Clean head lines in the PR review section')
-    const blocks = v.findings.some((f) => f.correctness || f.severity <= 'P1')
+    const blocks = v.findings.some((f) => f.severity === 'P0' || f.severity === 'P1')
     const capNotice = '\n> Blocker budget exhausted.'
     const capError = `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews and ${head.slice(0, 12)} still has blocking findings; the owner decides what runs next`
     if (old.includes(followUpBlock + capNotice)) die(2, capError)
