@@ -62,7 +62,7 @@ const prApiTarget = (ref) => {
 const ghHostArgs = (host) => (host ? ['--hostname', host] : [])
 const readPrRest = (ref, { bestEffort = false } = {}) => {
   const { host, path: apiPath } = prApiTarget(ref)
-  const args = ['api', ...ghHostArgs(host), apiPath, '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha}']
+  const args = ['api', ...ghHostArgs(host), apiPath, '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha, stacked: (.base.ref != .base.repo.default_branch)}']
   if (bestEffort) {
     const r = spawnSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 28 })
     if (r.status !== 0) return null
@@ -129,7 +129,7 @@ const followUpDiffs = (from) => {
     const [commit, side, upstream, ...more] = line.split(' ')
     if (upstream) {
       if (more.length || !isAncestor(upstream, mergeBase)) return { refusal: `merge ${commit.slice(0, 12)} since Clean head ${from} brings in commits that are not on the PR's base; it needs a full review or owner acceptance` }
-      const merge = spawnSync('git', ['merge-tree', '--write-tree', '--name-only', side, upstream], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
+      const merge = spawnSync('git', ['merge-tree', '--write-tree', '--name-only', side, upstream], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, GIT_ATTR_SOURCE: side } })
       if (merge.status !== 0 && merge.status !== 1) die(2, `git merge-tree ${side} ${upstream} failed: ${(merge.stderr || merge.error || '').toString().trim()}`)
       const [automatic, ...conflicted] = merge.stdout.split('\n\n')[0].trim().split('\n')
       if (commit !== end) diffs.unshift({ from: commit, to: end })
@@ -147,6 +147,13 @@ const followUp = since && isAncestor(since, head) ? followUpDiffs(since) : {}
 if (o['--pr'] && !o['--now']) {
   if (followUp.refusal) die(2, followUp.refusal)
   if (followUp.diffs && since !== head && !followUp.diffs.length) die(2, `only plain merges of the base since ${since}; there is nothing to review`)
+}
+// The review covers the PR's diff only when base forks from HEAD where the PR's own base does. Commits merged into a
+// stacked PR come from a parent branch that has no review of its own yet, so review_record.py refuses them too.
+const requirePrBase = (pr) => {
+  const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
+  if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  if (followUp.merged && pr.stacked) die(2, `PR ${o['--pr']} does not target the default branch, so merges since Clean head ${since} need a full review or owner acceptance`)
 }
 const extractUnresolvedFollowUps = (section, sinceSha) => {
   const blocks = Array.from(section.matchAll(/^> Follow-up review — .+(?:\n> (?:Outcome \d+:|-) .+)*/gm), m => m[0])
@@ -177,8 +184,9 @@ if (o['--now']) {
   } catch {}
 } else if (o['--pr'] && since) {
   // Best-effort REST read before launching the worker so unresolved follow-up blockers are checked explicitly.
-  const pre = readPrRest(o['--pr'], { bestEffort: true })
+  const pre = readPrRest(o['--pr'], { bestEffort: !followUp.merged })
   if (pre) {
+    if (followUp.merged) requirePrBase(pre)
     promptPriorBlockers = extractUnresolvedFollowUps(readReviewSection(pre.body || ''), since).findings
   }
 }
@@ -474,9 +482,7 @@ if (o['--pr']) {
   process.once('exit', () => printReview(...handoff))
   const pr = readPrRest(o['--pr'])
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
-  // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
-  const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
-  if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  requirePrBase(pr)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), end = body.indexOf(END)
   const old = s >= 0 && end > s ? body.slice(s, end + 1).join('\n') : ''

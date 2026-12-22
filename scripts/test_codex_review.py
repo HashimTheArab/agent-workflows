@@ -45,8 +45,8 @@ case "$*" in
     jq -j .body > "$FAKE/body.md" ;;
   "api "*)
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
-    jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" \\
-      '{body: $b, head: {sha: $h}, base: {sha: $o}}' |
+    jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" --arg r "$(cat "$FAKE/prbaseref" 2>/dev/null || echo main)" \\
+      '{body: $b, head: {sha: $h}, base: {sha: $o, ref: $r, repo: {default_branch: "main"}}}' |
       if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
   *) echo "unexpected gh call: $*" >&2; exit 99 ;;
 esac
@@ -1210,6 +1210,42 @@ exec {real} "$@"
         self.assertIn(f"git diff {merged} {fixed}  # commits on the branch", prompt)
         self.assertNotIn(f"{clean}..HEAD", prompt)
         self.assertIn(f"Clean head: {fixed} from {tip}", (self.fake / "body.md").read_text())
+
+    def test_followup_with_a_merge_refuses_stacked_prs_and_other_bases_before_starting_a_reviewer(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        self.record_clean(clean, self.base)
+        tip = self.advance_base({"upstream.go": "u\n"})
+        self.merge_base_branch(tip)
+        (self.wt / "b.go").write_text("own fix\n")
+        self.commit("own fix")
+        self.answer([])
+        (self.fake / "prbaseref").write_text("parent")
+        stacked = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(stacked.returncode, 2)
+        self.assertIn("does not target the default branch", stacked.stderr)
+        (self.fake / "prbaseref").unlink()
+        (self.fake / "prbase").write_text(self.base)
+        retargeted = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(retargeted.returncode, 2)
+        self.assertIn("is not PR 1's base", retargeted.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_followup_reads_merge_attributes_from_the_merged_branch(self) -> None:
+        (self.wt / ".gitattributes").write_text("a.go -merge\n")
+        (self.wt / "a.go").write_text("1\n2\n3\n4\n5\n")
+        fork = self.commit("lines")
+        (self.fake / "prbase").write_text(fork)
+        (self.wt / "a.go").write_text("own\n2\n3\n4\n5\n")
+        clean = self.commit("own line")
+        self.record_clean(clean, fork)
+        tip = self.advance_base({"a.go": "1\n2\n3\n4\nupstream\n"})
+        merged = self.merge_base_branch(tip, {"a.go": "own\n2\n3\n4\nupstream\n"})
+        (self.wt / ".gitattributes").write_text("")
+        fixed = self.commit("drop the attribute")
+        self.answer([])
+        r = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"# conflict resolution in merge {merged[:12]}", self.prompt(fixed))
 
     def test_followup_reviews_a_conflict_resolved_by_keeping_the_file_git_left(self) -> None:
         original = self.git("rev-parse", "HEAD")
