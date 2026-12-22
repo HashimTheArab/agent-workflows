@@ -1232,6 +1232,15 @@ exec {real} "$@"
         self.assertIn("is not PR 1's base", retargeted.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_since_without_a_pr_still_reviews_a_plain_base_merge(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        tip = self.advance_base({"upstream.go": "u\n"})
+        merged = self.merge_base_branch(tip)
+        self.answer([])
+        r = self.review("--since", clean, base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"Read git diff {clean}..HEAD", self.prompt(merged))
+
     def test_followup_reads_merge_attributes_from_the_merged_branch(self) -> None:
         (self.wt / ".gitattributes").write_text("a.go -merge\n")
         (self.wt / "a.go").write_text("1\n2\n3\n4\n5\n")
@@ -1280,6 +1289,13 @@ exec {real} "$@"
         self.assertEqual(plain.returncode, 2)
         self.assertIn("only plain merges of the base", plain.stderr)
         self.assertTrue(check((self.fake / "body.md").read_text(), self.git("rev-parse", "HEAD"), [tip], str(self.wt))[0])
+
+        # A custom merge driver resolves conflicts here that CI, which has none, still reports.
+        self.git("config", "merge.keep.driver", "true")
+        driver = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(driver.returncode, 2)
+        self.assertIn("custom merge drivers", driver.stderr)
+        self.git("config", "--unset", "merge.keep.driver")
 
         # A merge of anything the base does not have, such as an unreviewed parent branch, is not a base merge.
         self.git("switch", "-q", "-c", "parent", self.base)
