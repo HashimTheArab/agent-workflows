@@ -145,6 +145,7 @@ const followUpDiffs = (from) => {
 }
 const followUp = since && isAncestor(since, head) ? followUpDiffs(since) : {}
 if (o['--pr'] && !o['--now']) {
+  if (since && !isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
   if (followUp.refusal) die(2, followUp.refusal)
   if (followUp.diffs && since !== head && !followUp.diffs.length) die(2, `only plain merges of the base since ${since}; there is nothing to review`)
 }
@@ -565,7 +566,6 @@ if (o['--pr']) {
         if (!activeClean || !activeFork) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
         if (activeClean === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
         if (since !== activeClean) die(2, `--since must match the PR's Clean head (${activeClean}), not ${since}`)
-        if (!isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
         if (activeFork !== git('merge-base', '--all', base, since)) die(2, `PR merge base changed since Clean head ${since}; a retargeted or rewritten base needs a full review or owner acceptance`)
         const unresolved = checkUnresolvedFollowUps()
         if (!blocks && unresolved.findings.some((f) => !promptPriorBlockers.includes(f))) {

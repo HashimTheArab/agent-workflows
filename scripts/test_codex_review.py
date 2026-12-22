@@ -1102,8 +1102,10 @@ exec {real} "$@"
         rebased_head = self.git("rev-parse", "HEAD")
         self.git("push", "-q", "--force", "origin", "main")
         (self.fake / "prhead").write_text(rebased_head)
+        before = len(self.calls())
         r_rebase = self.review("--since", clean_head, "--pr", "1")
         self.assertEqual(r_rebase.returncode, 2)
+        self.assertEqual(len(self.calls()), before)
         self.assertIn("not an ancestor", r_rebase.stderr)
         # Retargeted PR (cleanFork is not an ancestor of new mergeBase) -> refused.
         (self.wt / "a.go").write_text("after clean\n")
