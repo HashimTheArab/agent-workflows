@@ -1258,6 +1258,27 @@ exec {real} "$@"
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"# conflict resolution in merge {merged[:12]}", self.prompt(fixed))
 
+        # Local merge.default=union and merge.conflictStyle=diff3 must not hide conflicts or inflate line counts vs CI.
+        (self.wt / "a.go").write_text("1\n2\n3\n4\n5\n")
+        fork2 = self.commit("reset lines")
+        (self.fake / "prbase").write_text(fork2)
+        (self.wt / "a.go").write_text("1\n2\nbranch\n4\n5\n")
+        clean2 = self.commit("branch edit")
+        self.record_clean(clean2, fork2)
+        tip2 = self.advance_base({"a.go": "1\n2\nupstream\n4\n5\n"})
+        merged2 = self.merge_base_branch(tip2, {"a.go": "1\n2\nbranch\nupstream\n4\n5\n"})
+        self.git("config", "merge.default", "union")
+        self.git("config", "merge.conflictStyle", "diff3")
+        try:
+            self.answer([])
+            r2 = self.review("--since", clean2, "--pr", "1", base=tip2)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn(f"# conflict resolution in merge {merged2[:12]}", self.prompt(merged2))
+            self.assertIn(f"Clean head: {merged2} from {tip2}", (self.fake / "body.md").read_text())
+        finally:
+            self.git("config", "--unset", "merge.default")
+            self.git("config", "--unset", "merge.conflictStyle")
+
     def test_followup_reviews_a_conflict_resolved_by_keeping_the_file_git_left(self) -> None:
         original = self.git("rev-parse", "HEAD")
         (self.fake / "prbase").write_text(original)

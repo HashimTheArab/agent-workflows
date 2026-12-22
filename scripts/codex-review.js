@@ -130,7 +130,12 @@ const followUpDiffs = (from) => {
     if (upstream) {
       if (spawnSync('git', ['config', '--get-regexp', '^merge\\..*\\.driver$'], { cwd: root }).status === 0) return { refusal: `custom merge drivers are configured here and CI has none, so merge ${commit.slice(0, 12)} cannot be checked; use a clone without them, a full review or owner acceptance` }
       if (more.length || !isAncestor(upstream, mergeBase)) return { refusal: `merge ${commit.slice(0, 12)} since Clean head ${from} brings in commits that are not on the PR's base; it needs a full review or owner acceptance` }
-      const merge = spawnSync('git', ['merge-tree', '--write-tree', '--name-only', side, upstream], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, GIT_ATTR_SOURCE: side } })
+      const merge = spawnSync('git', [
+        '-c', 'merge.default=text', '-c', 'merge.renormalize=false',
+        '-c', 'merge.directoryRenames=conflict', '-c', 'merge.conflictStyle=merge',
+        '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotePath=true',
+        `--attr-source=${side}`, 'merge-tree', '--write-tree', '--name-only', side, upstream,
+      ], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
       if (merge.status !== 0 && merge.status !== 1) die(2, `git merge-tree ${side} ${upstream} failed: ${(merge.stderr || merge.error || '').toString().trim()}`)
       const [automatic, ...conflicted] = merge.stdout.split('\n\n')[0].trim().split('\n')
       if (commit !== end) diffs.unshift({ from: commit, to: end })
