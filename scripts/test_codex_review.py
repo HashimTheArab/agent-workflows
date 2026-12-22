@@ -45,8 +45,8 @@ case "$*" in
     jq -j .body > "$FAKE/body.md" ;;
   "api "*)
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
-    jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" \\
-      '{body: $b, head: {sha: $h}, base: {sha: $o}}' |
+    jq -n --rawfile b "$FAKE/body.md" --arg h "$(cat "$FAKE/prhead")" --arg o "$(cat "$FAKE/prbase")" --arg r "$(cat "$FAKE/prbaseref" 2>/dev/null || echo main)" \\
+      '{body: $b, head: {sha: $h}, base: {sha: $o, ref: $r, repo: {default_branch: "main"}}}' |
       if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
   *) echo "unexpected gh call: $*" >&2; exit 99 ;;
 esac
@@ -1102,8 +1102,10 @@ exec {real} "$@"
         rebased_head = self.git("rev-parse", "HEAD")
         self.git("push", "-q", "--force", "origin", "main")
         (self.fake / "prhead").write_text(rebased_head)
+        before = len(self.calls())
         r_rebase = self.review("--since", clean_head, "--pr", "1")
         self.assertEqual(r_rebase.returncode, 2)
+        self.assertEqual(len(self.calls()), before)
         self.assertIn("not an ancestor", r_rebase.stderr)
         # Retargeted PR (cleanFork is not an ancestor of new mergeBase) -> refused.
         (self.wt / "a.go").write_text("after clean\n")
@@ -1125,35 +1127,222 @@ exec {real} "$@"
         # --last combined with --since -> refused immediately.
         self.assertEqual(self.review("--since", clean_head, "--pr", "1", "--last").returncode, 2)
 
-    def test_post_clean_followup_refuses_moved_base_merges_and_owner_accepted(self) -> None:
-        clean_head = self.git("rev-parse", "HEAD")
-        # Merging a moved base branch (mergeBase != recorded fork) is refused instead of trying to diff across merges.
+    def advance_base(self, files: dict[str, str]) -> str:
         base_wt = self.tmp / "base-wt"
-        self.git("worktree", "add", "-q", "-b", "base-advance", str(base_wt), self.base)
-        (base_wt / "upstream.go").write_text("u\n")
-        subprocess.run(["git", "-C", str(base_wt), "add", "-A"], env=self.env, check=True)
-        subprocess.run(["git", "-C", str(base_wt), "commit", "-q", "-m", "upstream"], env=self.env, check=True)
-        new_base = subprocess.check_output(["git", "-C", str(base_wt), "rev-parse", "HEAD"], env=self.env, text=True).strip()
+        self.git("worktree", "add", "-q", "--detach", str(base_wt), (self.fake / "prbase").read_text().strip())
+        for name, text in files.items():
+            (base_wt / name).write_text(text)
+        self.git("-C", str(base_wt), "add", "-A")
+        self.git("-C", str(base_wt), "commit", "-q", "-m", "upstream")
+        tip = self.git("-C", str(base_wt), "rev-parse", "HEAD")
         self.git("worktree", "remove", "--force", str(base_wt))
+        (self.fake / "prbase").write_text(tip)
+        return tip
+
+    def record_clean(self, clean: str, fork: str) -> None:
+        (self.fake / "body.md").write_text(
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            f"Rounds used: 1 of 1. Ready.\nClean head: {clean} from {fork}\n<!-- converge-pr:review:end -->\n"
+        )
+
+    def merge_base_branch(self, tip: str, resolved: dict[str, str] | None = None) -> str:
+        r = subprocess.run(["git", "-C", str(self.wt), "merge", "-q", "--no-edit", tip], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode != 0, bool(resolved), r.stdout)
+        for name, text in (resolved or {}).items():
+            (self.wt / name).write_text(text)
+        if resolved:
+            return self.commit("merge base")
+        self.git("push", "-q", "origin", "main")
+        (self.fake / "prhead").write_text(self.git("rev-parse", "HEAD"))
+        return self.git("rev-parse", "HEAD")
+
+    def prompt(self, head: str) -> str:
+        return next((self.wt / ".git" / "codex-review").glob(f"{head[:12]}-*/prompt.md")).read_text()
+
+    def test_followup_reviews_only_the_conflict_resolution_of_a_base_merge(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        self.record_clean(clean, self.base)
+        tip = self.advance_base({"a.go": "upstream\n", "upstream.go": "u\n" * 300})
+        (self.wt / "b.go").write_text("own fix\n")
+        own = self.commit("own fix")
+        merged = self.merge_base_branch(tip, {"a.go": "both\n"})
+        self.assertIn("resolved conflicts", check((self.fake / "body.md").read_text(), merged, [tip], str(self.wt))[1])
+
+        self.answer([{**P3, "severity": "P1", "correctness": True, "title": "resolution drops the upstream value"}])
+        blocked = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(blocked.returncode, 0, blocked.stderr)
+        self.assertIn(f"Clean head: {clean} from {self.base}", (self.fake / "body.md").read_text())
+        automatic = subprocess.run(["git", "-C", str(self.wt), "merge-tree", "--write-tree", own, tip], env=self.env, capture_output=True, text=True).stdout.split()[0]
+        prompt = self.prompt(merged)
+        self.assertIn(f"git diff {clean} {own}  # commits on the branch\ngit diff {automatic} {merged}  # conflict resolution", prompt)
+        self.assertNotIn(f"{clean}..HEAD", prompt)
+        self.assertNotIn("upstream.go", self.git("diff", "--name-only", automatic, merged))
+
+        (self.wt / "a.go").write_text("both, fixed\n")
+        fixed = self.commit("fix resolution")
+        self.answer([])
+        r = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"git diff {merged} {fixed}  # commits on the branch", self.prompt(fixed))
+        body = (self.fake / "body.md").read_text()
+        self.assertIn(f"Clean head: {fixed} from {tip}", body)
+        self.assertEqual(check(body, fixed, [tip], str(self.wt)), (True, f"review covers {fixed[:12]}"))
+
+        # A second base merge continues from the advanced head, and the line limit still counts from the first clean head.
+        tip2 = self.advance_base({"a.go": "upstream 2\n"})
+        self.merge_base_branch(tip2, {"a.go": "both 2\n"})
+        (self.wt / "c.go").write_text("x\n" * 190)
+        self.commit("grow")
+        over = self.review("--since", fixed, "--pr", "1", base=tip2)
+        self.assertEqual(over.returncode, 2)
+        self.assertRegex(over.stderr, r"cumulative follow-up delta .* \(limit 200\)")
+        self.assertIn(f"Clean head: {fixed} from {tip}", (self.fake / "body.md").read_text())
+
+    def test_followup_after_a_plain_base_merge_reviews_only_the_branch_commits(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        self.record_clean(clean, self.base)
+        tip = self.advance_base({"upstream.go": "u\n" * 300})
+        merged = self.merge_base_branch(tip)
+        (self.wt / "b.go").write_text("own fix\n")
+        fixed = self.commit("own fix")
+        self.answer([])
+        r = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = self.prompt(fixed)
+        self.assertIn(f"git diff {merged} {fixed}  # commits on the branch", prompt)
+        self.assertNotIn(f"{clean}..HEAD", prompt)
+        self.assertIn(f"Clean head: {fixed} from {tip}", (self.fake / "body.md").read_text())
+
+    def test_followup_with_a_merge_refuses_stacked_prs_and_other_bases_before_starting_a_reviewer(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        self.record_clean(clean, self.base)
+        tip = self.advance_base({"upstream.go": "u\n"})
+        self.merge_base_branch(tip)
+        (self.wt / "b.go").write_text("own fix\n")
+        self.commit("own fix")
+        self.answer([])
+        (self.fake / "prbaseref").write_text("parent")
+        stacked = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(stacked.returncode, 2)
+        self.assertIn("does not target the default branch", stacked.stderr)
+        (self.fake / "prbaseref").unlink()
+        (self.fake / "prbase").write_text(self.base)
+        retargeted = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(retargeted.returncode, 2)
+        self.assertIn("is not PR 1's base", retargeted.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_since_without_a_pr_still_reviews_a_plain_base_merge(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        tip = self.advance_base({"upstream.go": "u\n"})
+        merged = self.merge_base_branch(tip)
+        self.answer([])
+        r = self.review("--since", clean, base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"Read git diff {clean}..HEAD", self.prompt(merged))
+
+    def test_followup_reads_merge_attributes_from_the_merged_branch(self) -> None:
+        (self.wt / ".gitattributes").write_text("a.go -merge\n")
+        (self.wt / "a.go").write_text("1\n2\n3\n4\n5\n")
+        fork = self.commit("lines")
+        (self.fake / "prbase").write_text(fork)
+        (self.wt / "a.go").write_text("own\n2\n3\n4\n5\n")
+        clean = self.commit("own line")
+        self.record_clean(clean, fork)
+        tip = self.advance_base({"a.go": "1\n2\n3\n4\nupstream\n"})
+        merged = self.merge_base_branch(tip, {"a.go": "own\n2\n3\n4\nupstream\n"})
+        (self.wt / ".gitattributes").write_text("")
+        fixed = self.commit("drop the attribute")
+        self.answer([])
+        r = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"# conflict resolution in merge {merged[:12]}", self.prompt(fixed))
+
+        # Local merge.default=union and merge.conflictStyle=diff3 must not hide conflicts or inflate line counts vs CI.
+        (self.wt / "a.go").write_text("1\n2\n3\n4\n5\n")
+        fork2 = self.commit("reset lines")
+        (self.fake / "prbase").write_text(fork2)
+        (self.wt / "a.go").write_text("1\n2\nbranch\n4\n5\n")
+        clean2 = self.commit("branch edit")
+        self.record_clean(clean2, fork2)
+        tip2 = self.advance_base({"a.go": "1\n2\nupstream\n4\n5\n"})
+        merged2 = self.merge_base_branch(tip2, {"a.go": "1\n2\nbranch\nupstream\n4\n5\n"})
+        self.git("config", "merge.default", "union")
+        self.git("config", "merge.conflictStyle", "diff3")
+        try:
+            self.answer([])
+            r2 = self.review("--since", clean2, "--pr", "1", base=tip2)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn(f"# conflict resolution in merge {merged2[:12]}", self.prompt(merged2))
+            self.assertIn(f"Clean head: {merged2} from {tip2}", (self.fake / "body.md").read_text())
+        finally:
+            self.git("config", "--unset", "merge.default")
+            self.git("config", "--unset", "merge.conflictStyle")
+
+    def test_followup_reviews_a_conflict_resolved_by_keeping_the_file_git_left(self) -> None:
+        original = self.git("rev-parse", "HEAD")
+        (self.fake / "prbase").write_text(original)
+        self.git("rm", "-q", "a.go")
+        clean = self.commit("delete a.go")
+        self.record_clean(clean, original)
+        tip = self.advance_base({"a.go": "upstream\n" * 300})
+        merged = self.merge_base_branch(tip, {"a.go": "upstream\n" * 300})
+        automatic = subprocess.run(["git", "-C", str(self.wt), "merge-tree", "--write-tree", clean, tip], env=self.env, capture_output=True, text=True)
+        self.assertEqual((automatic.returncode, automatic.stdout.split()[0]), (1, self.git("rev-parse", "HEAD^{tree}")))
+        self.assertIn("resolved conflicts", check((self.fake / "body.md").read_text(), merged, [tip], str(self.wt))[1])
+
+        self.answer([])
+        r = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertRegex(self.prompt(merged), rf"{merged}  # conflict resolution in merge .*; conflicted files: a\.go\n")
+        body = (self.fake / "body.md").read_text()
+        self.assertIn(f"Clean head: {merged} from {tip}", body)
+        self.assertTrue(check(body, merged, [tip], str(self.wt))[0])
+
+    def test_followup_refuses_unreviewed_merges_before_starting_a_reviewer(self) -> None:
+        clean = self.git("rev-parse", "HEAD")
+        self.record_clean(clean, self.base)
+        self.answer([])
+        tip = self.advance_base({"upstream.go": "u\n"})
+        self.merge_base_branch(tip)
+        plain = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(plain.returncode, 2)
+        self.assertIn("only plain merges of the base", plain.stderr)
+        self.assertTrue(check((self.fake / "body.md").read_text(), self.git("rev-parse", "HEAD"), [tip], str(self.wt))[0])
+
+        # A custom merge driver resolves conflicts here that CI, which has none, still reports.
+        self.git("config", "merge.keep.driver", "true")
+        driver = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(driver.returncode, 2)
+        self.assertIn("custom merge drivers", driver.stderr)
+        self.git("config", "--unset", "merge.keep.driver")
+
+        # A merge of anything the base does not have, such as an unreviewed parent branch, is not a base merge.
+        self.git("switch", "-q", "-c", "parent", self.base)
+        (self.wt / "parent.go").write_text("unreviewed\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "parent")
+        parent = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        self.merge_base_branch(parent)
+        foreign = self.review("--since", clean, "--pr", "1", base=tip)
+        self.assertEqual(foreign.returncode, 2)
+        self.assertIn("not on the PR's base", foreign.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_post_clean_followup_refuses_wrong_fork_and_owner_accepted(self) -> None:
+        clean_head = self.git("rev-parse", "HEAD")
+        new_base = self.advance_base({"upstream.go": "u\n"})
         self.git("merge", "-q", "--no-edit", new_base)
         (self.wt / "a.go").write_text("post-merge fix\n")
         merged_head = self.commit("fix after merge")
-        (self.fake / "prbase").write_text(new_base)
-        wf_body = (
-            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
-            f"Rounds used: 1 of 1. Ready.\nClean head: {clean_head} from {self.base}\n<!-- converge-pr:review:end -->\n"
-        )
-        (self.fake / "body.md").write_text(wf_body)
+        # The record must name the fork its Clean head was reviewed against.
+        self.record_clean(clean_head, new_base)
         self.answer([])
         r_moved = self.review("--since", clean_head, "--pr", "1", base=new_base)
         self.assertEqual(r_moved.returncode, 2)
         self.assertIn("PR merge base changed", r_moved.stderr)
-        # Same-base merge commit between clean_head and HEAD is also refused.
-        wf_same_base = wf_body.replace(f"from {self.base}", f"from {new_base}")
-        (self.fake / "body.md").write_text(wf_same_base)
-        r_merge = self.review("--since", clean_head, "--pr", "1", base=new_base)
-        self.assertEqual(r_merge.returncode, 2)
-        self.assertIn("merge commits since Clean head", r_merge.stderr)
         # owner-accepted without a Clean head: <sha> from <fork> in the review section is refused.
         owner_body = (
             f"Intro\n\nClean head: owner-accepted {merged_head}\n\n"

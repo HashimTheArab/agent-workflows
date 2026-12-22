@@ -8,8 +8,9 @@
 // --pr (base must be the PR's) writes the result into the PR body's review section; a small, low-risk change gets a
 // Clean head line naming HEAD only when nothing counts, or with --last (the one re-review, on the fixed head) when no
 // P0, P1 or correctness finding is left. With --since <clean head> --pr <n> on a PR that already has a Clean head
-// with a recorded merge base, clean linear follow-ups (<=200 cumulative non-test lines) advance Clean head in place
-// without spending the 2-blocker repair budget (including terminal verification of a fix).
+// with a recorded merge base, clean follow-ups (<=200 cumulative non-test lines) advance Clean head in place
+// without spending the 2-blocker repair budget (including terminal verification of a fix). Follow-ups may merge the
+// PR's base: only what the conflict resolution changed from Git's own merge is reviewed and counted.
 // Exit 75: still running, run the same command again; 3: no usable review; 2: refused.
 const fs = require('node:fs')
 const path = require('node:path')
@@ -61,7 +62,7 @@ const prApiTarget = (ref) => {
 const ghHostArgs = (host) => (host ? ['--hostname', host] : [])
 const readPrRest = (ref, { bestEffort = false } = {}) => {
   const { host, path: apiPath } = prApiTarget(ref)
-  const args = ['api', ...ghHostArgs(host), apiPath, '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha}']
+  const args = ['api', ...ghHostArgs(host), apiPath, '--jq', '{body: (.body // ""), headRefOid: .head.sha, baseRefOid: .base.sha, stacked: (.base.ref != .base.repo.default_branch)}']
   if (bestEffort) {
     const r = spawnSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 28 })
     if (r.status !== 0) return null
@@ -117,6 +118,50 @@ if (!o.approach && !o['--now'] && spawnSync('git', ['rev-parse', '@{u}'], { enco
 const base = sha(o._[0]), since = o['--since'] ? sha(o['--since']) : ''
 const mergeBase = git('merge-base', '--all', base, head)
 if (!mergeBase || mergeBase.includes('\n')) die(2, 'review requires a unique merge base')
+const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: root }).status === 0
+// The [from, to] diffs, oldest first, holding every change made on the branch after `from`: its own commits, and for a
+// merge of the base what the resolution changed from Git's automatic merge, listed even when a conflict kept Git's result
+// because review_record.py still asks for its review. `refusal` says why the range has none.
+const followUpDiffs = (from) => {
+  const diffs = []
+  let end = head, first = head, merged = false
+  for (const line of git('rev-list', '--first-parent', '--parents', `${from}..${head}`).split('\n').filter(Boolean)) {
+    const [commit, side, upstream, ...more] = line.split(' ')
+    if (upstream) {
+      if (spawnSync('git', ['config', '--get-regexp', '^merge\\..*\\.driver$'], { cwd: root }).status === 0) return { refusal: `custom merge drivers are configured here and CI has none, so merge ${commit.slice(0, 12)} cannot be checked; use a clone without them, a full review or owner acceptance` }
+      if (more.length || !isAncestor(upstream, mergeBase)) return { refusal: `merge ${commit.slice(0, 12)} since Clean head ${from} brings in commits that are not on the PR's base; it needs a full review or owner acceptance` }
+      const merge = spawnSync('git', [
+        '-c', 'merge.default=text', '-c', 'merge.renormalize=false',
+        '-c', 'merge.directoryRenames=conflict', '-c', 'merge.conflictStyle=merge',
+        '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotePath=true',
+        `--attr-source=${side}`, 'merge-tree', '--write-tree', '--name-only', side, upstream,
+      ], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
+      if (merge.status !== 0 && merge.status !== 1) die(2, `git merge-tree ${side} ${upstream} failed: ${(merge.stderr || merge.error || '').toString().trim()}`)
+      const [automatic, ...conflicted] = merge.stdout.split('\n\n')[0].trim().split('\n')
+      if (commit !== end) diffs.unshift({ from: commit, to: end })
+      if (merge.status || automatic !== git('rev-parse', `${commit}^{tree}`)) diffs.unshift({ from: automatic, to: commit, merge: true, conflicted })
+      end = side
+      merged = true
+    }
+    first = side
+  }
+  if (first !== from) return { refusal: `Clean head ${from} is not on the first-parent history of ${head}; a full review is needed` }
+  if (end !== from) diffs.unshift({ from, to: end })
+  return { diffs, merged }
+}
+const followUp = since && isAncestor(since, head) ? followUpDiffs(since) : {}
+if (o['--pr'] && !o['--now']) {
+  if (since && !isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
+  if (followUp.refusal) die(2, followUp.refusal)
+  if (followUp.diffs && since !== head && !followUp.diffs.length) die(2, `only plain merges of the base since ${since}; there is nothing to review`)
+}
+// The review covers the PR's diff only when base forks from HEAD where the PR's own base does. Commits merged into a
+// stacked PR come from a parent branch that has no review of its own yet, so review_record.py refuses them too.
+const requirePrBase = (pr) => {
+  const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
+  if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  if (followUp.merged && pr.stacked) die(2, `PR ${o['--pr']} does not target the default branch, so merges since Clean head ${since} need a full review or owner acceptance`)
+}
 const extractUnresolvedFollowUps = (section, sinceSha) => {
   const blocks = Array.from(section.matchAll(/^> Follow-up review — .+(?:\n> (?:Outcome \d+:|-) .+)*/gm), m => m[0])
   const heads = [], findings = []
@@ -146,8 +191,9 @@ if (o['--now']) {
   } catch {}
 } else if (o['--pr'] && since) {
   // Best-effort REST read before launching the worker so unresolved follow-up blockers are checked explicitly.
-  const pre = readPrRest(o['--pr'], { bestEffort: true })
+  const pre = readPrRest(o['--pr'], { bestEffort: !followUp.merged })
   if (pre) {
+    if (followUp.merged) requirePrBase(pre)
     promptPriorBlockers = extractUnresolvedFollowUps(readReviewSection(pre.body || ''), since).findings
   }
 }
@@ -218,7 +264,9 @@ if (o['--now']) {
 Read git diff ${base}...HEAD and the surrounding code. The brief may describe a proposed design before implementation.
 Problem and requested outcomes: ${JSON.stringify(done)}
 Is this the best way to solve the problem? Consider a simpler alternative. Return the full head SHA and a short recommendation in approach, with concrete reasons and trade-offs.` : `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
-${since ? `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.`}
+${since ? `${followUp.merged && followUp.diffs.length ? `This verifies follow-ups to the reviewed commit ${since}. The branch has merged its base since; commits that came from the base are not under review. Read these diffs, oldest first, with git diff ${base}...HEAD for context, and report only what they broke or left wrong:
+${followUp.diffs.map((d) => `git diff ${d.from} ${d.to}${d.merge ? `  # conflict resolution in merge ${d.to.slice(0, 12)}: from Git's automatic merge, conflict markers included, to what was committed; conflicted files: ${d.conflicted.join(', ') || 'none listed'}` : '  # commits on the branch'}`).join('\n')}
+For each resolution, check that the changes from both sides survive and still work together. A conflicted file missing from its diff was committed as Git left it, such as a file one side deleted; compare it with both parents of the merge.` : `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.`}${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.`}
 ${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
 Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as correctness findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.
@@ -370,7 +418,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 } else {
 ;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify((o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]).map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify((o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]).map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -441,9 +489,7 @@ if (o['--pr']) {
   process.once('exit', () => printReview(...handoff))
   const pr = readPrRest(o['--pr'])
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
-  // The review covers the PR's diff only when base forks from HEAD where the PR's own base does.
-  const fork = spawnSync('git', ['merge-base', '--all', pr.baseRefOid, head], { encoding: 'utf8' })
-  if (fork.status !== 0 || fork.stdout.trim() !== mergeBase) die(2, `${o._[0]} is not PR ${o['--pr']}'s base ${pr.baseRefOid}: fetch that and pass it`)
+  requirePrBase(pr)
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), end = body.indexOf(END)
   const old = s >= 0 && end > s ? body.slice(s, end + 1).join('\n') : ''
@@ -483,8 +529,7 @@ if (o['--pr']) {
     ...Array.from(remaining.matchAll(/^- (\S+ P[0-3] .+)$/gm), m => m[1])
   ]
   handoff = [v, reviews, findings]
-  const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: root }).status === 0
-  const countLines = (spec) => run('git', ['diff', '--numstat', '-M', spec, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
+  const countLines = (...revs) => run('git', ['diff', '--numstat', '-M', ...revs, '--', '.', ...SKIP.map((p) => `:(exclude,glob)${p}`)], { cwd: root }).split('\n').reduce((t, l) => t + (Number(l.split('\t')[0]) || 0) + (Number(l.split('\t')[1]) || 0), 0)
   const used = Number(old.match(/^Rounds used: (\d+)/m)?.[1] || 0)
   const followUpCounts = Array.from(old.matchAll(/^Follow-ups used:[ \t]*(\d+) of \d+\.?[ \t]*$/gm), m => Number(m[1]))
   const usedFollowUps = followUpCounts.length ? Math.max(...followUpCounts) : 0
@@ -509,7 +554,7 @@ if (o['--pr']) {
     return unresolved
   }
   if (since) {
-    // Post-clean follow-up path: advance an existing Clean head (same merge base, linear commits, <=200 cumulative lines)
+    // Post-clean follow-up path: advance an existing Clean head (own commits and merges of the base, <=200 cumulative lines)
     // when no P0/P1 or correctness blocker remains. Clean follow-ups do not spend the 2-blocker repair budget, so terminal
     // verification of a fix can still advance Clean head even after 2 prior blocker follow-ups.
     if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
@@ -527,16 +572,13 @@ if (o['--pr']) {
         if (!activeClean || !activeFork) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
         if (activeClean === head) die(2, `HEAD (${head}) is already the PR's Clean head`)
         if (since !== activeClean) die(2, `--since must match the PR's Clean head (${activeClean}), not ${since}`)
-        if (!isAncestor(since, head)) die(2, `Clean head ${since} is not an ancestor of ${head}; a rebased branch needs a full review`)
-        if (activeFork !== mergeBase) die(2, `PR merge base changed since Clean head ${since}; a moved or retargeted base needs a full review or owner acceptance`)
-        if (run('git', ['rev-list', '--merges', `${since}..${head}`], { cwd: root })) {
-          die(2, `merge commits since Clean head ${since} need a full review or owner acceptance`)
-        }
+        if (activeFork !== git('merge-base', '--all', base, since)) die(2, `PR merge base changed since Clean head ${since}; a retargeted or rewritten base needs a full review or owner acceptance`)
         const unresolved = checkUnresolvedFollowUps()
         if (!blocks && unresolved.findings.some((f) => !promptPriorBlockers.includes(f))) {
           die(2, 'PR received an unresolved follow-up finding while this review ran; rerun to verify it')
         }
-        const deltaN = countLines(`${since}..${head}`)
+        const countDiffs = (diffs) => diffs.reduce((n, d) => n + countLines(d.from, d.to), 0)
+        const deltaN = countDiffs(followUp.diffs)
         if (deltaN > FOLLOWUP_MAX_LINES) {
           die(2, `follow-up delta is ${deltaN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); the owner decides what runs next`)
         }
@@ -544,7 +586,9 @@ if (o['--pr']) {
           .map((b) => b.match(/^> Follow-up review — .* reviewed [0-9a-f]{40} since ([0-9a-f]{40}) /)?.[1])
           .find((s) => s && isAncestor(s, since)) || since
         if (originClean !== since) {
-          const cumN = countLines(`${originClean}..${head}`)
+          const all = followUpDiffs(originClean)
+          if (all.refusal) die(2, all.refusal)
+          const cumN = countDiffs(all.diffs)
           if (cumN > FOLLOWUP_MAX_LINES) {
             die(2, `cumulative follow-up delta from ${originClean.slice(0, 12)} is ${cumN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); a larger change needs a full review`)
           }
