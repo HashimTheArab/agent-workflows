@@ -279,8 +279,9 @@ async function writeBody(text, head) {
 const result = async (extra) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
-  // A failed first review before any findings are collected must leave the prior review section intact for the next run.
-  if (!roundsUsed && (risks.length || priorAdvisory.length) && !carried.length && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
+  // A failed first review before any findings are collected must leave the prior review section intact for the next run,
+  // unless a resume checkpoint (which already saves priorAdvisory) needs its Resume marker written to the PR body.
+  if (!roundsUsed && (risks.length || priorAdvisory.length) && !carried.length && !r.resume && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
   const w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })

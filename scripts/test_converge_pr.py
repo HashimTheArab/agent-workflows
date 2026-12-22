@@ -1630,10 +1630,19 @@ exec {shutil.which("git")} "$@"
                      "- [P2] [correctness] Advisory note (a.go:3)\n"
                      "- [P3] [correctness] Minor note (a.go:4)\nClean head: none yet\n"
                      "<!-- converge-pr:review:end -->\n")
-        # A failed gate/first review must preserve prior P2/P3 [correctness] findings in the PR body.
+        # A failed gate/first review without a resume token preserves prior P2/P3 [correctness] findings in the PR body.
         failed_p23 = self.run_workflow([[]], body=prior_p23, gate="false", risk={"risky": False, "reason": "none"})
         self.assertFalse(failed_p23["result"]["ready"])
         self.assertEqual((self.fake / "body.md").read_text(), prior_p23)
+        # When deep review succeeds before codex r1 fails, the resume token must be written to the body and resume reuses deep review.
+        interrupted_p23 = self.run_workflow([[]], body=prior_p23, deepReview=True, codex_fail=["codex r1"], risk={"risky": False, "reason": "none"})
+        self.assertFalse(interrupted_p23["result"]["ready"])
+        self.assertTrue(interrupted_p23["result"]["resume"])
+        self.assertIn(f"Resume: {interrupted_p23['result']['resume']}", (self.fake / "body.md").read_text())
+        resumed_p23 = self.run_workflow([[]], body=(self.fake / "body.md").read_text(), deepReview=True, risk={"risky": False, "reason": "none"})
+        self.assertTrue(resumed_p23["result"]["ready"], resumed_p23["result"])
+        self.assertNotIn("deep review r1", resumed_p23["calls"])
+        self.assertTrue(any("A1 P2" in f and "Advisory note (a.go:3)" in f for f in resumed_p23["result"]["followUps"]))
         skipped_p23 = self.run_workflow([[]], body=prior_p23, risk={"risky": False, "reason": "none"})
         self.assertTrue(skipped_p23["result"]["ready"], skipped_p23["result"])
         self.assertNotIn("deep review r1", skipped_p23["calls"])
