@@ -959,6 +959,55 @@ signal.pause()
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
         self.assertEqual(resumed["result"]["roundsUsed"], 2)
 
+    def test_a_round_interrupted_before_the_upgrade_counts_once(self) -> None:
+        self.size_repo()
+        out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True)
+        self.assertEqual(out["result"]["roundsUsed"], 1)
+        # Versions before 0.17 saved the primary review and roundsUsed, with no other mark of the round.
+        checkpoint = Path(subprocess.check_output(["git", "-C", self.wt, "rev-parse", "--absolute-git-dir"], text=True).strip()) / "converge-interrupted.json"
+        state = json.loads(checkpoint.read_text())
+        state["saved"].pop("round", None)
+        checkpoint.write_text(json.dumps(state))
+        token = subprocess.check_output(["git", "hash-object", checkpoint], text=True).strip()
+        body = (self.fake / "body.md").read_text().replace(out["result"]["resume"], token).replace("Rounds used: 1 of 3", "Rounds used: 1 of 1")
+        resumed = self.run_workflow([[]], base="base", body=body, deepReview=True)
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("codex r1", resumed["calls"])
+        self.assertEqual(resumed["result"]["roundsUsed"], 1)
+
+    def test_a_primary_outage_in_a_later_round_keeps_the_clean_head_body(self) -> None:
+        body = self.fake / "body.md"
+        self.assertTrue(self.run_workflow([[]], body="Intro\n")["result"]["ready"])
+        saved = body.read_text()
+        failed = self.run_workflow([[]], body=saved, deepReview=True, codex_fail=["codex r1"])
+        self.assertIn("deep review r1", failed["calls"])
+        self.assertFalse(failed["result"]["ready"], failed["result"])
+        self.assertEqual(failed["result"]["roundsUsed"], 1)
+        self.assertEqual(body.read_text(), saved)
+
+    def test_a_later_round_body_keeps_open_follow_up_blockers_and_their_count(self) -> None:
+        body = self.fake / "body.md"
+        self.assertTrue(self.run_workflow([[]], body="Intro\n")["result"]["ready"])
+        old, mid, new = "a" * 40, "b" * 40, "c" * 40
+        block = lambda head, since, *rows: "".join(f"{r}\n" for r in (
+            f"> Follow-up review — Codex reviewed {head} since {since} against {old}: {len(rows)} findings, {len(rows)} counted.",
+            "> Outcome 1: checked", *(f"> - {r}" for r in rows)))
+        settled = block(mid, old, "[P1] [correctness] settled bug (a.go:1)")
+        verified = block(new, old)
+        blocker = block(self.head(), new, "[P1] [correctness] follow-up bug (a.go:3)", "[P2] [correctness] note (a.go:4)")
+        end = "<!-- converge-pr:review:end -->"
+        clean = body.read_text()
+        for blocks, still_open in ((settled + verified + blocker, True), (settled + verified, False)):
+            followed = clean.replace(end, f"\nFollow-ups used: 2 of 2.\n{blocks}{end}")
+            out = self.run_workflow([[]], body=followed, fixers={"fixer r1": {"outcome": "blocked", "reason": "still broken"}})
+            self.assertEqual(out["result"]["ready"], not still_open, out["result"])
+            self.assertEqual("deep review r1" in out["calls"], still_open)
+            text = body.read_text()
+            self.assertEqual("- R1 P1 prior review: [correctness] follow-up bug (a.go:3)" in text, still_open)
+            self.assertEqual("A1 P2 prior review: [correctness] note (a.go:4)" in text, still_open)
+            self.assertNotIn("settled bug", text)
+            self.assertRegex(text, r"(?m)^Rounds used: 2 of 3\..*\nFollow-ups used: 2 of 2\.\nClean head: ")
+
     def test_interrupted_bot_triage_does_not_republish_a_verified_fix(self) -> None:
         self.size_repo()
         threads = [[thread(1, "**Check**")]]

@@ -911,7 +911,7 @@ exec {real} "$@"
         (self.fake / "body.md").write_text(body)
         result = self.review("--pr", "1")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("the owner decides", result.stderr)
+        self.assertIn("run converge-pr for another round", result.stderr)
         self.assertEqual((self.fake / "body.md").read_text(), body)
         handoff = json.loads(result.stdout)["handoff"]
         self.assertIn("Round 1 at abcdef012345: Codex 2, 1 to fix", handoff)
