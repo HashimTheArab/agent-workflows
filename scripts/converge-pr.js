@@ -22,6 +22,9 @@ const ROLE_POLICY = {
   arbiter: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
   closure: { mode: 'isolated-worktree', t3Role: 'review', readOnly: false, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
 }
+// Under opusOnly every role has this one model and no fallback; arbiter and closure judge.
+const OPUS_ONLY = t3.PROFILES['opus-only']
+const opusOnlyChain = (role) => [t3.MODELS[OPUS_ONLY[role] || OPUS_ONLY.judge]]
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -76,6 +79,7 @@ async function runShell(label, cmd) {
 
 async function main() {
   const args = JSON.parse(fs.readFileSync(0, 'utf8'))
+  const opusOnly = args.opusOnly === true
   const source = fs.readFileSync(workflow, 'utf8').replace(/^export const meta =/, 'const meta =')
   const AsyncFunction = (async () => {}).constructor
   const run = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', 'codexHost', source)
@@ -98,7 +102,7 @@ async function main() {
     const policy = ROLE_POLICY[role]
     if (!policy) throw new Error(`Unknown semantic role: ${role}`)
     const entries = []
-    for (const m of policy.chain) {
+    for (const m of opusOnly ? opusOnlyChain(role) : policy.chain) {
       const t3Target = resolveModelTarget(m)
       if (t3Target) {
         entries.push({ model: m, t3Target, kind: 't3' })
@@ -133,9 +137,9 @@ async function main() {
   }
   const host = {
     scripts: __dirname,
-    primary: t3.model('reviewPrimary').id,
-    deep: defaultDeepEntry ? defaultDeepEntry.model.id : CODEX_JUDGE.id,
-    deepFallback: CODEX_JUDGE.id,
+    primary: opusOnly ? opusOnlyChain('reviewPrimary')[0].id : t3.model('reviewPrimary').id,
+    deep: defaultDeepEntry ? defaultDeepEntry.model.id : (opusOnly ? opusOnlyChain('reviewRisky')[0] : CODEX_JUDGE).id,
+    deepFallback: opusOnly ? '' : CODEX_JUDGE.id,
     risky: t3.model('reviewRisky').label,
     canRunRoleInT3,
     roleConfig,
@@ -205,6 +209,12 @@ async function main() {
     for (let idx = 0; idx < entries.length; idx++) {
       const entry = entries[idx]
       const { model: m, t3Target } = entry
+      const refusal = t3.modelRefusal(m.id)
+      if (refusal) {
+        // The workflow reports only that the step was interrupted.
+        console.error(`${label}: ${refusal}`)
+        throw new Error(`${label} returned no usable result\n${refusal}`)
+      }
       const isClaude = m.driver === 'claudeAgent'
       const hasFallback = idx + 1 < entries.length
       let fellBack = false

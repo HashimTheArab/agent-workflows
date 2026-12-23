@@ -51,6 +51,10 @@ class ModelsManifestTest(unittest.TestCase):
         for key, m in MANIFEST["models"].items():
             self.assertLessEqual({"id", "driver", "effort", "label"}, m.keys(), key)
 
+    def test_opus_only_profile_routes_every_step_to_opus(self) -> None:
+        self.assertEqual(MANIFEST["profiles"]["opus-only"], dict.fromkeys(("execute", "reviewPrimary", "reviewRisky", "judge"), "opus"))
+        self.assertEqual(MANIFEST["models"]["opus"]["driver"], "claudeAgent")
+
     def test_no_banned_model_is_defined_or_used(self) -> None:
         banned = re.compile(r"\b(?:" + "|".join(map(re.escape, MANIFEST["banned"])) + r")\b", re.I)
         for key, m in MANIFEST["models"].items():

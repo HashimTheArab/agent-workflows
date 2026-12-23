@@ -18,7 +18,8 @@
     "coordinatorDefault": "host"
   },
   "profiles": {
-    "neon-lead": { "coordinator": "neon", "backfillEfficiency": "neon" }
+    "neon-lead": { "coordinator": "neon", "backfillEfficiency": "neon" },
+    "opus-only": { "execute": "opus", "reviewPrimary": "opus", "reviewRisky": "opus", "judge": "opus" }
   },
   "banned": ["fable", "haiku"]
 }

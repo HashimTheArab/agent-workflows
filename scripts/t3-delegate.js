@@ -8,11 +8,20 @@ const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 
 // models.json at the repo root is the only place model IDs, efforts and labels live.
-const { models: MODELS, roles: ROLES } = require(path.join(__dirname, '..', 'models.json'))
+const { models: MODELS, roles: ROLES, profiles: PROFILES } = require(path.join(__dirname, '..', 'models.json'))
 const model = (role) => MODELS[ROLES[role]]
 const EFFORT_OPTION_IDS = ['reasoningEffort', 'effort', 'reasoning_effort', 'thought_level']
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'interrupted', 'timed_out'])
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Why AGENT_WORKFLOWS_ALLOWED_MODELS (comma-separated models.json keys or exact IDs) forbids this model ID, or '' if it
+// may run. An unknown entry allows nothing, so a typo cannot open the lock.
+function modelRefusal(id, env = process.env) {
+  const list = (env.AGENT_WORKFLOWS_ALLOWED_MODELS || '').trim()
+  if (!list) return ''
+  const allowed = list.split(',').map((s) => s.trim()).filter(Boolean).map((s) => (Object.hasOwn(MODELS, s) ? MODELS[s].id : s))
+  return allowed.includes(id) ? '' : `model ${id || 'unknown'} is not in AGENT_WORKFLOWS_ALLOWED_MODELS (${list})`
+}
 
 function isAvailable(env = process.env) {
   if (env.AGENT_WORKFLOWS_NO_T3 === '1') return false
@@ -333,6 +342,8 @@ function evaluateCompletedTask(status, validate) {
 }
 
 async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, mode, allowSharedFallback = false, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister, onLateCancel }) {
+  const refusal = modelRefusal(target?.model, env)
+  if (refusal) return { ok: false, rejected: true, settled: true, timedOut: false, isolation: '', status: 'refused', error: refusal, text: '' }
   const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
   const deadline = Date.now() + timeoutMs
   const launch = (extra) => {
@@ -437,7 +448,8 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
 }
 
 module.exports = {
-  MODELS, ROLES, model,
+  MODELS, ROLES, PROFILES, model,
+  modelRefusal,
   isAvailable,
   callToolSync,
   callToolAsync,
