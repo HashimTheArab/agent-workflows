@@ -445,8 +445,8 @@ const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
-async function save() {
-  const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed: roundsUsed || prior, interrupted })
+async function save(count = roundsUsed) {
+  const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed: count, interrupted })
   // Bound each shell argument even after quoting. Keep partial writes outside the live checkpoint.
   const tmp = await sh('start checkpoint', `${checkpoint} && mktemp "$f.XXXXXXXX"`, 'Review')
   if (tmp.exitCode || !tmp.output.trim()) return
@@ -471,7 +471,7 @@ if (resume) {
     const state = JSON.parse(json)
     if (state.identity !== identity || state.roundsUsed !== prior) throw new Error()
     ;({ saved, first, risks } = state)
-    if (saved.primary) round = prior // the review this checkpoint holds is already counted
+    if (saved.primary) round = prior || 1 // already counted, except in a first round saved before 0.17 after the draft moved
     priorAdvisory = Array.isArray(state.priorAdvisory) ? state.priorAdvisory : []
     seedRisks()
     const start = saved.primary?.head || saved.draft
@@ -1166,6 +1166,9 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
   if (e.moved) return finish({ ready: false, roundsUsed: roundsUsed || prior, reviewedHead, bodyWritten: false, handBack: resume ? 'the PR base moved during review. Reconcile the old checkpoint before a fresh review' : e.message })
   // Before the primary review, a later round has nothing to checkpoint that is worth replacing the earlier section and its Clean head.
   const canResume = Boolean(interrupted && (saved.primary || (saved['deep review r1'] && !risks.length && !prior)))
-  const token = canResume ? await save().catch(() => null) : null
+  // A saved primary review uses its round even when the draft moved before it was reported.
+  const count = roundsUsed || (saved.primary ? round : prior)
+  const token = canResume ? await save(count).catch(() => null) : null
+  if (token) roundsUsed = count
   return finish(await result({ handBack: `failed: ${e.message || e}`, failure: e.failure, resume: token }))
 }

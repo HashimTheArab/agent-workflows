@@ -975,6 +975,40 @@ signal.pause()
         self.assertNotIn("codex r1", resumed["calls"])
         self.assertEqual(resumed["result"]["roundsUsed"], 1)
 
+    def test_a_round_resumed_after_the_draft_moved_counts_once(self) -> None:
+        self.size_repo()
+        body = self.fake / "body.md"
+        start, end = "<!-- converge-pr:review:start -->", "<!-- converge-pr:review:end -->"
+        checkpoint = Path(subprocess.check_output(["git", "-C", self.wt, "rev-parse", "--absolute-git-dir"], text=True).strip()) / "converge-interrupted.json"
+        for prior, legacy in ((0, False), (0, True), (1, False), (2, False)):
+            with self.subTest(prior=prior, legacy=legacy):
+                before = f"{start}\nRounds used: {prior} of 3. Handed back: x\nClean head: none yet\n{end}\n" if prior else "Intro\n"
+                out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True, sync=True, body=before)
+                self.assertIn("the draft moved before review", out["result"]["handBack"])
+                self.assertEqual(out["result"]["roundsUsed"], prior + 1)
+                text = body.read_text()
+                if legacy:
+                    # Versions before 0.17 saved this checkpoint without counting its review.
+                    state = json.loads(checkpoint.read_text())
+                    state["roundsUsed"] = 0
+                    checkpoint.write_text(json.dumps(state))
+                    token = subprocess.check_output(["git", "hash-object", checkpoint], text=True).strip()
+                    text = text.replace(out["result"]["resume"], token).replace("Rounds used: 1 of 3", "Rounds used: 0 of 1")
+                resumed = self.run_workflow([[]], base="base", body=text, deepReview=True)
+                self.assertTrue(resumed["result"]["ready"], resumed["result"])
+                self.assertNotIn("codex r1", resumed["calls"])
+                self.assertEqual(resumed["result"]["roundsUsed"], prior + 1)
+                self.assertIn(f"Rounds used: {prior + 1} of 3. Ready.", body.read_text())
+        spent = self.run_workflow([[]], base="base", body=body.read_text())
+        self.assertIn("the owner decides", spent["result"]["handBack"])
+        self.assertEqual(spent["calls"], ["fetch base"])
+        # Nothing can resume a moved round whose reviewers all answered, so it keeps the earlier section and count.
+        before = f"{start}\nRounds used: 1 of 3. Ready.\nClean head: {self.head()} from {self.head('base')}\n{end}\n"
+        moved = self.run_workflow([[]], base="base", deepReview=True, sync=True, body=before)
+        self.assertIn("the draft moved before review", moved["result"]["handBack"])
+        self.assertEqual(moved["result"]["roundsUsed"], 1)
+        self.assertEqual(body.read_text(), before)
+
     def test_a_primary_outage_in_a_later_round_keeps_the_clean_head_body(self) -> None:
         body = self.fake / "body.md"
         self.assertTrue(self.run_workflow([[]], body="Intro\n")["result"]["ready"])
