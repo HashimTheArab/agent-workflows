@@ -60,7 +60,7 @@ if (!host && requestedModels.length && !requestedModels.some((m) => /^opus$/i.te
 let nativeShellOpus = !host && requestedModels.length > 0 && !requestedModels.some((m) => /sonnet/i.test(m))
 let singleModelLabel = host ? (host.singleModel?.label || '') : ''
 if (opusFirst && singleModelLabel) throw new Error('opusFirst requires a fallback model; use deep: true with a single-model lock')
-let nativeProfileName = '', nativeDefaultDeep = false, nativeProfileRisky = null
+let nativeProfileName = '', nativeDefaultDeep = false, nativeProfileRisky = null, nativePrimaryModel = null
 const DEEP = host ? host.deep : 'Opus'
 // Claude Code's native runtime cannot read files; test_models.py keeps these aliases and efforts in step with models.json.
 const JUDGE = { model: 'opus', effort: 'high' }, SHELL = { model: 'sonnet', effort: 'low' }
@@ -363,6 +363,7 @@ const MODEL_PREFLIGHT = host
   const chain = t3.filterChain(unique([t3.findModel(profile.roles.reviewPrimary), ...(profile.roles.reviewFallback || []).map((k) => t3.findModel(k))]), allowed)
   const first = chain[0]
   if (!first) { console.error("no allowed review model"); process.exit(1) }
+  console.log("PRIMARY_MODEL=" + first.id + "|" + first.label)
   const hasCli = (cmd) => cp.spawnSync("sh", ["-c", "command -v " + cmd + " >/dev/null"]).status === 0
   if (first.driver === "codex" && hasCli("codex")) process.exit(0)
   if (first.driver === "claudeAgent" && hasCli("claude")) process.exit(0)
@@ -383,12 +384,12 @@ const MODEL_PREFLIGHT = host
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER} ] || { echo "reviewer script not found: ${REVIEWER}"; exit 1; }
 [ -f ${scripts}/converge-ops.js ] || { echo "missing converge-ops.js"; exit 1; }
-(${MODEL_PREFLIGHT}) || exit 1
+mp="$(${MODEL_PREFLIGHT})" || { [ -n "$mp" ] && printf '%s\\n' "$mp"; exit 1; }
 set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && pr="$(gh api ${PR_API})" && u="$(jq -r .html_url <<<"$pr")" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
-echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; printf %s "\${AGENT_WORKFLOWS_PROFILE:+profile=$AGENT_WORKFLOWS_PROFILE}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')} && { [ -z "$mp" ] || printf '%s\\n' "$mp"; }`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const DRAFT = fetched.output.match(/^DRAFT=([a-f0-9]{40})$/m)?.[1]
 const FORK = fetched.output.match(/^FORK=([a-f0-9]{40})$/m)?.[1]
 const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
@@ -404,6 +405,9 @@ if (!host) {
   if (/^PROFILE_DUAL=1$/m.test(fetched.output)) nativeDefaultDeep = true
   const riskyFromPreflight = fetched.output.match(/^PROFILE_RISKY=([^|]+)\|(.+)$/m)
   if (riskyFromPreflight) nativeProfileRisky = { id: riskyFromPreflight[1].trim(), label: riskyFromPreflight[2].trim() }
+  const primaryFromPreflight = fetched.output.match(/^PRIMARY_MODEL=([^|]+)\|(.+)$/m)
+  if (primaryFromPreflight) nativePrimaryModel = { id: primaryFromPreflight[1].trim(), label: primaryFromPreflight[2].trim() }
+  if (PROFILE_ARG && !nativeProfileName) return finish({ ready: false, roundsUsed: 0, handBack: 'failed: fetch base lost profile metadata' })
 }
 const defaultDeep = host ? Boolean(host.defaultDeep) : nativeDefaultDeep
 const requestExtra = A.deep === true || opusFirst || (A.deep !== false && defaultDeep)
@@ -420,15 +424,6 @@ const parsePrior = (prefix, sevPattern) => fetched.output.split('\n').flatMap((l
 // Carry unresolved P0/P1 findings as mandatory risks; preserve prior P2/P3 [correctness] findings as advisory follow-ups so they are never silently dropped.
 let risks = parsePrior('PRIOR', 'P[01]')
 let priorAdvisory = parsePrior('PRIOR_ADV', 'P[23]')
-
-if (!host && (requestExtra || risks.length) && !singleModelLabel && nativeProfileRisky && !/opus/i.test(nativeProfileRisky.id)) {
-  return finish({ ready: false, roundsUsed: prior, handBack: `failed: profile ${effectiveProfile} routes extra review to ${nativeProfileRisky.label}, which native Claude Code cannot run; use the Codex/T3 launcher` })
-}
-if (host && (requestExtra || risks.length) && !host.canRunRoleInT3('reviewRisky')) {
-  if (!host.canRunRole('reviewRisky')) return finish({ ready: false, roundsUsed: 0, handBack: `failed: no runnable provider or CLI for extra review (${DEEP})` })
-  const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
-  if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: 0, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
-}
 
 const seedRisks = () => {
   for (const k of [...rows.keys()]) if (k.startsWith('R')) rows.delete(k)
@@ -484,6 +479,19 @@ if (resume) {
     }
     log(`Resuming ${state.interrupted}`)
   } catch { return finish({ ready: false, roundsUsed: prior, handBack: 'interrupted review needs the same worktree, head, base, request and settings' }) }
+}
+if (!host && (requestExtra || risks.length) && !singleModelLabel) {
+  if (nativeProfileRisky && !/opus/i.test(nativeProfileRisky.id)) {
+    return finish({ ready: false, roundsUsed: prior, handBack: `failed: profile ${effectiveProfile} routes extra review to ${nativeProfileRisky.label}, which native Claude Code cannot run; use the Codex/T3 launcher` })
+  }
+  if (nativePrimaryModel && /opus/i.test(nativePrimaryModel.id)) {
+    return finish({ ready: false, roundsUsed: prior, handBack: `failed: native Claude Code cannot run a distinct second reviewer when primary review is ${nativePrimaryModel.label}; use the Codex/T3 launcher or a single-model Opus lock` })
+  }
+}
+if (host && (requestExtra || risks.length) && !host.canRunRoleInT3('reviewRisky')) {
+  if (!host.canRunRole('reviewRisky')) return finish({ ready: false, roundsUsed: prior, handBack: `failed: no runnable provider or CLI for extra review (${DEEP})` })
+  const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
+  if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: prior, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
 }
 try {
   const rules = `Work in ${WT} (PR ${PR}). Follow ${RULES}. Commit locally only. Never push, edit the PR, merge, start another workflow or change branches. Return the full local HEAD SHA. The workflow runs this gate: ${GATE}.${NOTES}`

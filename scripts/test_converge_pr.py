@@ -2657,6 +2657,47 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(lead["result"]["ready"], lead["result"])
         self.assertNotIn("deep review r1", lead["calls"])
         self.assertTrue(all("--profile neon-lead" in r for r in self.reviews()), self.reviews())
+        # 6) neon-opus with mixed allowlist (opus+sol via arg or env) refuses before spending a round.
+        for kw in ({"models": ["opus", "sol"]}, {"allowed": "sol,opus"}):
+            with self.subTest(kw=kw):
+                mixed = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None, **kw)
+                self.assertFalse(mixed["result"]["ready"])
+                self.assertEqual(mixed["result"]["roundsUsed"], 0)
+                self.assertEqual(mixed["calls"], ["fetch base"])
+                self.assertIn("distinct second reviewer", mixed["result"]["handBack"])
+        # 7) Large prior P2 correctness rows never drop preflight profile markers silently:
+        # within the 6000-char tail they still trigger the profile refusal, and beyond it fetch base fails closed.
+        for count, expected_msg in ((28, "use the Codex/T3 launcher"), (35, "fetch base failed")):
+            long_prior = "\n".join(
+                f"- [P2] [correctness] Prior advisory {i:02d}: " + ("x" * 145)
+                for i in range(count)
+            )
+            long_body = (
+                "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+                f"Rounds used: 0 of 1.\nClean head: none yet\n\n**Remaining, not fixed here:**\n{long_prior}\n<!-- converge-pr:review:end -->\n"
+            )
+            trunc_refused = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None, body=long_body)
+            self.assertFalse(trunc_refused["result"]["ready"])
+            self.assertEqual(trunc_refused["calls"], ["fetch base"])
+            self.assertIn(expected_msg, trunc_refused["result"]["handBack"])
+        # 8) Interrupted single-review neon-opus (deep: false) with open P1 resumes cleanly without triggering extra-review refusal.
+        bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
+        interrupted = self.run_workflow(
+            [[]], base="base", profile="neon-opus", deepReview=False,
+            reviewer=f"{RISKY['label']} ({RISKY['effort']})",
+            codex={"1": [bug]}, nulls=["fixer r1"],
+        )
+        self.assertFalse(interrupted["result"]["ready"])
+        self.assertTrue(interrupted["result"].get("resume"), interrupted["result"])
+        resumed = self.run_workflow(
+            [[]], base="base", profile="neon-opus", deepReview=False,
+            body=(self.fake / "body.md").read_text(),
+            reviewer=f"{RISKY['label']} ({RISKY['effort']})",
+            codex={"1": [bug]},
+            fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}},
+        )
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("deep review r1", resumed["calls"])
 
     def host_env(self) -> dict:
         """A clean, pushed PR worktree for scripts/converge-pr.js outside T3 Code."""

@@ -21,7 +21,8 @@ function findModel(token) {
 }
 
 // Resolve an optional models.json profile (explicit --profile / args.profile overrides AGENT_WORKFLOWS_PROFILE).
-// Blank or unknown names fail closed so a typo never silently falls back to default routing.
+// Empty AGENT_WORKFLOWS_PROFILE clears the env var (matching AGENT_WORKFLOWS_ALLOWED_MODELS); whitespace-only env values,
+// explicit blank args, and unknown names fail closed so a typo never silently falls back to default routing.
 function resolveProfile(explicitName, env = process.env) {
   const hasExplicit = explicitName !== undefined && explicitName !== null
   const envRaw = env?.AGENT_WORKFLOWS_PROFILE

@@ -1644,6 +1644,7 @@ const t3 = require({json.dumps(str(T3_MOD))})
 const t3 = require({json.dumps(str(T3_MOD))})
 console.log(JSON.stringify({{
   none: t3.resolveProfile(undefined, {{}}),
+  emptyEnv: t3.resolveProfile(undefined, {{ AGENT_WORKFLOWS_PROFILE: '' }}),
   neonOpus: t3.resolveProfile('neon-opus', {{}}),
   fromEnv: t3.resolveProfile(undefined, {{ AGENT_WORKFLOWS_PROFILE: 'neon-opus' }}),
   overrideEnv: t3.resolveProfile('neon-lead', {{ AGENT_WORKFLOWS_PROFILE: 'neon-opus' }}),
@@ -1656,6 +1657,7 @@ console.log(JSON.stringify({{
         r = subprocess.run(["node", "-e", script], cwd=self.wt, env=self.env, capture_output=True, text=True, check=True)
         out = json.loads(r.stdout)
         self.assertFalse(out["none"]["active"])
+        self.assertFalse(out["emptyEnv"]["active"])
         self.assertEqual(out["none"]["roles"]["execute"], "sol")
         self.assertTrue(out["neonOpus"]["active"])
         self.assertEqual(out["neonOpus"]["error"], "")
@@ -1801,10 +1803,7 @@ console.log(JSON.stringify({{
         answer["findings"] = [{"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"}]
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "fix").touch()
-        # Use models=["sol","opus","astra"]? Wait: primary runs Opus; to isolate fixer limit cleanly, use deep=False and limit RISKY after review?
-        # Even cleaner: run with models=["opus","astra"], primary succeeds via cached answer, then test fixer fallback by letting primary run via Astra (profile neon-opus with limit-RISKY).
         (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
-        # Task 1 = primary (Opus -> limited -> Astra), Task 2 = fixer (Opus -> limited -> Astra), Task 3 = closure (Opus -> limited -> Astra).
         # Because limit-RISKY is active, primary falls back to Astra (task-2), fixer falls back to Astra (task-4), closure falls back to Astra (task-6).
         (self.fake / "answer-task-4.json").write_text(json.dumps({
             "outcome": "done", "reason": "fixed", "head": "HEAD_SHA",
@@ -1849,6 +1848,14 @@ console.log(JSON.stringify({{
         )
         self.assertEqual(r_mismatch.returncode, 1, r_mismatch.stderr + r_mismatch.stdout)
         self.assertIn("same worktree, head, base", json.loads(r_mismatch.stdout)["handBack"])
+        # Resuming with explicit profile="neon-opus" succeeds even if an overridden AGENT_WORKFLOWS_PROFILE differs across shells.
+        r_override_int = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus checkpoint"}),
+            cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_PROFILE": "neon-lead"}, capture_output=True, text=True,
+        )
+        self.assertEqual(r_override_int.returncode, 0, r_override_int.stderr + r_override_int.stdout)
+        self.assertTrue(json.loads(r_override_int.stdout)["ready"])
 
 
 if __name__ == "__main__":

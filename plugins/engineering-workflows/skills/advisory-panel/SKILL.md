@@ -58,6 +58,6 @@ Write one short brief that every panelist receives unchanged:
 
 - Delegate implementation and fixes to the active profile's `execute` role (Opus under `neon-opus`) in isolated
   worktrees with clear outcomes and the chosen design.
-- Run **blind** PR reviews through `converge-pr` (`profile: "neon-opus"` automatically runs parallel blind Opus and
-  Astra reviews via `reviewPrimary` and `reviewRisky`). Pass only the diff, repo rules, and requested outcomes—never
-  targeted review hints, panel transcripts, or builder rationale.
+- Run **blind** PR reviews through `converge-pr` (using the Codex/T3 launcher, `profile: "neon-opus"` automatically
+  runs parallel blind Opus and Astra reviews via `reviewPrimary` and `reviewRisky`). Pass only the diff, repo rules,
+  and requested outcomes—never targeted review hints, panel transcripts, or builder rationale.
