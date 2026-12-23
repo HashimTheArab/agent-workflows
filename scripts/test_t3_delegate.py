@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -554,6 +555,7 @@ t3.runTaskAsync({{ target: {{}}, prompt: 'check', schema: {{}}, timeoutMs: 1000 
         self.git("remote", "set-url", "origin", "git@github.com:o/r.git")
         self.env["GIT_SSH_COMMAND"] = "ssh"
         self.git("config", f"url.{self.tmp}/up.git.insteadOf", "https://github.com/o/r")
+        upstream = shlex.quote(str(self.tmp / "up.git"))
         # Fake gh matching converge-pr's pr view / repo view / graphql calls.
         (self.fake / "threads.json").write_text(json.dumps({
             "data": {"node": {"headRefOid": pr_head, "commits": {"nodes": [{"commit": {"oid": pr_head, "statusCheckRollup": {"contexts": {"nodes": []}}}}]}, "reviewThreads": {"nodes": []}}}
@@ -578,9 +580,9 @@ case "$1 $2" in
   "api -X") jq -j .body > "$FAKE/body.md"; date -u +%Y-%m-%dT%H:%M:%SZ ;;
   "api -i") : ;;
   "api repos/"*/compare/*) range="${{2##*/compare/}}"; range="${{range%%[?]*}}"
-    git -C "{self.tmp}/up.git" merge-base "${{range%%...*}}" "${{range##*...}}" ;;
+    git -C {upstream} merge-base "${{range%%...*}}" "${{range##*...}}" ;;
   "api repos/"*/pulls/*)
-    h="$(git -C "{self.tmp}/up.git" rev-parse refs/heads/work)"
+    h="$(git -C {upstream} rev-parse refs/heads/work)"
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
     jq -n --arg url "https://github.com/o/r/pull/1" --arg h "$h" --arg b "{self.base}" \\
       --arg body "$(cat "$FAKE/body.md" 2>/dev/null)" \\
@@ -589,7 +591,7 @@ case "$1 $2" in
       if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
   "api repos/"*) echo '{{"node_id":"REPO_ID","default_branch":"main"}}' ;;
   "api graphql")
-    h="$(git -C "{self.tmp}/up.git" rev-parse refs/heads/work)"
+    h="$(git -C {upstream} rev-parse refs/heads/work)"
     jq --arg h "$h" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h | [.]' "$FAKE/threads.json" ;;
 esac
 """)
