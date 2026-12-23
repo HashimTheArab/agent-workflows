@@ -1879,6 +1879,20 @@ console.log(JSON.stringify({{
         self.assertIn("codex is not installed", res_no_astra["handBack"])
         self.assertEqual(self.t3_calls(), [])
 
+        # 10) Unavailable T3-only primary reviewer (e.g. neon with Sol-only T3) fails in preflight before launching any review.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        r_no_neon = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "models": ["neon", "sol"], "done": "missing neon"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_no_neon.returncode, 1, r_no_neon.stderr + r_no_neon.stdout)
+        res_no_neon = json.loads(r_no_neon.stdout)
+        self.assertEqual(res_no_neon["roundsUsed"], 0)
+        self.assertIn("requires T3 Code", res_no_neon["handBack"])
+        self.assertEqual(self.t3_calls(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

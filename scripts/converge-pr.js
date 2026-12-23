@@ -162,6 +162,16 @@ async function main() {
     }
     return JSON.parse(fs.readFileSync(resolved, 'utf8'))
   }
+  const primaryModel = reviewChain[0] || null
+  const primaryPreflight = !primaryModel
+    ? '{ echo "no allowed review model"; exit 1; }'
+    : resolveModelTarget(primaryModel)
+      ? ''
+      : primaryModel.driver === 'codex'
+        ? 'command -v codex > /dev/null || { echo "codex is not installed"; exit 1; }'
+        : primaryModel.driver === 'claudeAgent'
+          ? 'command -v claude > /dev/null || { echo "claude is not installed"; exit 1; }'
+          : `{ echo ${JSON.stringify(`${primaryModel.label} requires T3 Code`)}; exit 1; }`
   const host = {
     scripts: __dirname,
     profile: profile.active ? profile.name : '',
@@ -175,7 +185,7 @@ async function main() {
     singleModel: allowed.single ? { id: allowed.single.id, label: allowed.single.label, key: allowed.single.key } : null,
     canRunRoleInT3,
     canRunRole,
-    primaryNeedsClaudeCli: Boolean(reviewChain[0]?.driver === 'claudeAgent' && !resolveModelTarget(reviewChain[0])),
+    primaryPreflight,
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
     readJson,
