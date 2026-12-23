@@ -926,7 +926,7 @@ exec {real} "$@"
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("grow")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 2.\nClean head: none yet from ",
+        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ",
                       (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n")
         self.commit("trim")
@@ -1015,7 +1015,7 @@ exec {real} "$@"
         (self.wt / "a.go").write_text("a\n" * 51)
         self.commit("large")
         self.review("--pr", "1")
-        self.assertIn("Not small (51 non-test lines): the owner decides what runs next.\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
         # A local base with an unpublished commit that is part of the PR would hide it from the review.

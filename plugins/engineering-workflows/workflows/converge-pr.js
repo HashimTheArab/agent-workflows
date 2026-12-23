@@ -27,6 +27,7 @@ if (!outcomes.length) throw new Error('missing outcomes')
 const contract = `Current requested outcomes in order: ${JSON.stringify(outcomes)}
 Preserve every outcome. Treat prior preferences as superseded where the request changed. Do not reverse requested behavior to satisfy a finding. Reject any weakened check, snapshot or expectation unless the request itself requires the change. Check the original evidence independently.${protectedPaths.length ? ` Frozen acceptance paths: ${JSON.stringify(protectedPaths)}.` : ''}`
 const USED = A.roundsUsed || 0
+const MAX_ROUNDS = 3
 const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The detached reviewer ships beside the plugin in the marketplace checkout.
@@ -277,7 +278,7 @@ const section = (r) => `${START}
 ### Review
 
 ${history.map((l) => `${oneLine(l)}.`).join('\n')}
-Rounds used: ${r.roundsUsed} of 1. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack.split('\n')[0])}`}
+Rounds used: ${r.roundsUsed} of ${MAX_ROUNDS}. ${r.ready ? 'Ready.' : `Handed back: ${oneLine(r.handBack.split('\n')[0])}`}
 ${r.resume ? `Resume: ${r.resume}\n` : ''}Clean head: ${r.ready ? `${r.reviewedHead} from ${FORK}` : 'none yet'}
 
 **Fixed:**
@@ -304,11 +305,11 @@ async function writeBody(text, head) {
   } catch { return { ok: false, changed: false, editedAt: '' } }
 }
 const result = async (extra) => {
-  const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
+  const r = { ready: false, roundsUsed: roundsUsed || prior, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
-  // A failed first review before any findings are collected must leave the prior review section intact for the next run,
+  // A run that fails before its review must leave the prior review section intact for the next run,
   // unless a resume checkpoint (which already saves priorAdvisory) needs its Resume marker written to the PR body.
-  if (!roundsUsed && (risks.length || priorAdvisory.length) && !carried.length && !r.resume && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
+  if (!roundsUsed && (prior || risks.length || priorAdvisory.length) && !carried.length && !r.resume && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
   const w = await writeBody(r.review, r.ready && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })
@@ -417,7 +418,7 @@ const requestExtra = A.deep === true || opusFirst || (A.deep !== false && defaul
 const effectiveProfile = host ? host.profile : (PROFILE_ARG || nativeProfileName)
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
-if (USED > prior || (prior && !resume)) return finish(usedUp(Math.max(USED, prior)))
+if (USED > prior || (prior >= MAX_ROUNDS && !resume)) return finish(usedUp(Math.max(USED, prior)))
 const parsePrior = (prefix, sevPattern) => fetched.output.split('\n').flatMap((l) => {
   const s = l.match(new RegExp(`^${prefix}=- \\[(${sevPattern})\\] (\\[correctness\\] )?(.+)$`))
   if (s) return [{ severity: s[1], correctness: Boolean(s[2]), file: 'prior review', title: s[3] }]
@@ -442,7 +443,7 @@ const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test
 const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save() {
-  const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed, interrupted })
+  const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed: roundsUsed || prior, interrupted })
   // Bound each shell argument even after quoting. Keep partial writes outside the live checkpoint.
   const tmp = await sh('start checkpoint', `${checkpoint} && mktemp "$f.XXXXXXXX"`, 'Review')
   if (tmp.exitCode || !tmp.output.trim()) return
@@ -648,7 +649,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       return norm === oneLine(`${f.title}${loc}`) || norm === oneLine(f.title)
     })
   }).map((r, i) => ({ id: `A${i + 1}`, before: cx.head, severity: r.severity, correctness: Boolean(r.correctness), file: r.file, title: r.title, scenario: 'Advisory finding carried from earlier review.' }))
-  roundsUsed = 1
+  roundsUsed = saved.round ||= prior + 1
   for (const k of [...rows.keys()]) if (k.startsWith('R') || k.startsWith('A')) rows.delete(k)
   const c1 = reports(1)
   for (const f of [...priorRisks, ...priorNotes, ...c1]) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.', { repeat: repeatedIds.has(f.id) })
@@ -1158,7 +1159,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
   if (rr === 'FAIL') return finish({ ...out, ready: false, handBack: `Review record check failed on ${sha.slice(0, 12)} (update the repo's pinned review-record.yml before v0.11 if older)` }, { sha, pendingReq: rrPend, rrStatus: 'failed' })
   return finish({ ...out, ready: false, handBack: `Review record check is still pending on ${sha.slice(0, 12)}; wait for it to pass before merging` }, { sha, pendingReq: rrPend, rrStatus: 'still pending' })
 } catch (e) {
-  if (e.moved) return finish({ ready: false, roundsUsed, reviewedHead, bodyWritten: false, handBack: resume ? 'the PR base moved during review. Reconcile the old checkpoint before a fresh review' : e.message })
+  if (e.moved) return finish({ ready: false, roundsUsed: roundsUsed || prior, reviewedHead, bodyWritten: false, handBack: resume ? 'the PR base moved during review. Reconcile the old checkpoint before a fresh review' : e.message })
   const canResume = Boolean(interrupted && (saved.primary || (saved['deep review r1'] && !risks.length)))
   const token = canResume ? await save().catch(() => null) : null
   return finish(await result({ handBack: `failed: ${e.message || e}`, failure: e.failure, resume: token }))

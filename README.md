@@ -42,7 +42,7 @@ Investigations stay solo. Code changes follow four steps:
 
 1. **Cut:** Pick the component that already owns the data, then write at most five outcome-based done lines (and an optional size budget) before editing. Only the owner settles product decisions; a PR under review takes no new behavior.
 2. **Build:** Implement the smallest change that meets the done lines, with a test that fails on the old code and passes on the new.
-3. **Review:** Run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) for one independent review against the requested outcomes. Explicit `deep: true` or unresolved prior P0/P1 findings add a second opinion.
+3. **Review:** Run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) for one independent review against the requested outcomes, with up to three rounds per PR when findings stay open. Explicit `deep: true` or unresolved prior P0/P1 findings add a second opinion.
 4. **Verify and record:** P0/P1 findings get up to two locally verified fix attempts before pushing, with automatic recovery for transient reviewer or push failures; P2/P3 findings stay advisory follow-ups. The workflow reads review bots once on the final head (settling open findings with independent verification or arbitration for P0/P1), checks required CI, and writes the findings and `Clean head:` record into the PR body.
 
 Both hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex runs [`scripts/converge-pr.js`](scripts/converge-pr.js) via the installed command below or `node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js`.

@@ -866,7 +866,7 @@ signal.pause()
             r = self.run_workflow([[]], body="Intro\n")["result"]
             self.assertFalse(r["ready"], r)
             self.assertIn("save the returned review", r["handBack"])
-            self.assertIn("Rounds used: 1 of 1. Handed back:", r["review"])
+            self.assertIn("Rounds used: 1 of 3. Handed back:", r["review"])
             self.assertIn("Clean head: none yet", r["review"])
             self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
             (self.fake / fail).unlink()
@@ -902,19 +902,62 @@ signal.pause()
             self.assertEqual("Outro" in text, "Outro" in before)
             self.assertIn(r["review"], text)
             for want in ("Codex 0, Opus 3, 1 to fix: D1.1 P1", "Verified " + self.head()[:12],
-                         "Rounds used: 1 of 1. Ready.\nClean head: " + self.head(), "- D1.1 P1 a.go:3: bug (test: t)",
+                         "Rounds used: 1 of 3. Ready.\nClean head: " + self.head(), "- D1.1 P1 a.go:3: bug (test: t)",
                          "- D1.3 P3 a.go: nit", "- D1.2 P2 a.go: b"):
                 self.assertIn(want, text)
         # A count pasted after the section, and a body GitHub saved with CRLF, do not override the section's.
-        text = (text + "Rounds used: 0 of 3\n").replace("\n", "\r\n")
+        text = (text.replace("Rounds used: 1 of 3", "Rounds used: 3 of 3") + "Rounds used: 0 of 3\n").replace("\n", "\r\n")
         out = self.run_workflow([[]], body=text)
         self.assertEqual(body.read_bytes(), text.encode())
-        self.assertIn("already used 1", out["result"]["handBack"])
+        self.assertIn("already used 3", out["result"]["handBack"])
         self.assertFalse(any(c.startswith(("codex r", "deep review", "write PR body")) for c in out["calls"]))
         # A legacy count outside a marked section that holds none still stops the run.
         out = self.run_workflow([[]], body="Rounds used: 3 of 3\n\n<!-- converge-pr:review:start -->\npending\n<!-- converge-pr:review:end -->\n")
         self.assertIn("already used 3", out["result"].get("handBack", ""))
         self.assertFalse(any(c.startswith(("codex r", "deep review")) for c in out["calls"]))
+
+    def test_open_findings_get_up_to_three_rounds_without_the_owner(self) -> None:
+        body = self.fake / "body.md"
+        bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 3, "title": "bug", "scenario": "s"}
+        blocked = {"fixer r1": {"outcome": "blocked", "reason": "cannot reproduce", "dispositions": []}}
+        for used in (1, 2):
+            out = self.run_workflow([[]], codex={"1": [bug]}, fixers=blocked, body=body.read_text() if used > 1 else "Intro\n")
+            self.assertFalse(out["result"]["ready"], out["result"])
+            self.assertEqual(out["result"]["roundsUsed"], used)
+            self.assertIn(f"Rounds used: {used} of 3. Handed back:", body.read_text())
+        # The second round got another opinion because the first left a P1 open.
+        self.assertIn("deep review r1", out["calls"])
+        # A round that fails before its review keeps the count and the open finding.
+        saved = body.read_text()
+        failed = self.run_workflow([[]], gate="false", body=saved)
+        self.assertFalse(failed["result"]["ready"], failed["result"])
+        self.assertEqual(failed["result"]["roundsUsed"], 2)
+        self.assertEqual(body.read_text(), saved)
+        last = self.run_workflow([[]], codex={"1": [bug]}, fixers=blocked, body=saved)
+        self.assertEqual(last["result"]["roundsUsed"], 3)
+        spent = self.run_workflow([[]], body=body.read_text())
+        self.assertIn("already used 3", spent["result"]["handBack"])
+        self.assertEqual(spent["calls"], ["fetch base"])
+
+    def test_a_failed_later_round_keeps_the_clean_head(self) -> None:
+        body = self.fake / "body.md"
+        self.assertTrue(self.run_workflow([[]], body="Intro\n")["result"]["ready"])
+        saved = body.read_text()
+        failed = self.run_workflow([[]], gate="false", body=saved)
+        self.assertFalse(failed["result"]["ready"], failed["result"])
+        self.assertEqual(body.read_text(), saved)
+
+    def test_a_resumed_round_counts_once(self) -> None:
+        self.size_repo()
+        deep = {"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]}
+        fixers = {"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}}
+        prior = "<!-- converge-pr:review:start -->\nRounds used: 1 of 3. Handed back: x\nClean head: none yet\n<!-- converge-pr:review:end -->\n"
+        out = self.run_workflow([[]], base="base", nulls=["closure r1"], deep=deep, fixers=fixers, body=prior)
+        self.assertTrue(out["result"]["resume"], out["result"])
+        self.assertEqual(out["result"]["roundsUsed"], 2)
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertEqual(resumed["result"]["roundsUsed"], 2)
 
     def test_interrupted_bot_triage_does_not_republish_a_verified_fix(self) -> None:
         self.size_repo()
