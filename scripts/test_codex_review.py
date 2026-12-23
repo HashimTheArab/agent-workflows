@@ -67,7 +67,7 @@ class CodexReviewTest(unittest.TestCase):
         for name, text in (("codex", CODEX), ("claude", CLAUDE), ("gh", GH)):
             (bin_ / name).write_text(text)
             (bin_ / name).chmod(0o755)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         self.env = {**base_env, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "FAKE": str(self.fake),
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
@@ -514,6 +514,57 @@ echo "$c"'''))
         self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("no allowed fallback remains", r.stderr)
         self.assertEqual(len(self.claude_calls()), before)
+
+    def test_profile_routes_primary_approach_cache_isolation_and_allowlist_precedence(self) -> None:
+        # 1) --profile neon-opus runs Opus primary in its own hashed directory, isolated from default codex-review/.
+        r_prof = self.review("--profile", "neon-opus")
+        self.assertEqual(r_prof.returncode, 0, r_prof.stderr)
+        out = json.loads(r_prof.stdout)
+        self.assertEqual(out["model"], RISKY["id"])
+        self.assertEqual((len(self.calls()), len(self.claude_calls())), (0, 1))
+        self.assertTrue(list((self.wt / ".git").glob("codex-review-*/*/out")))
+        self.assertFalse((self.wt / ".git" / "codex-review").exists())
+
+        # 2) Strict Claude usage limit under --profile neon-opus falls back to Astra.
+        (self.fake / "claude-fails").write_text("You've hit your weekly Opus usage limit")
+        r_fb = self.review("--profile", "neon-opus", "--done", "fallback check")
+        self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+        fb_out = json.loads(r_fb.stdout)
+        self.assertEqual(fb_out["model"], LAST["id"])
+        self.assertIn("Opus was over its usage limit", fb_out["reviewer"])
+        (self.fake / "claude-fails").unlink()
+
+        # 3) --profile neon-opus --approach runs reviewRisky (Astra) first.
+        (self.fake / "answer.json").write_text(json.dumps({"head": "HEAD_SHA", "approach": "Keep the helper small."}))
+        r_app = self.review("--profile", "neon-opus", "--approach", "--done", "Evaluate approach")
+        self.assertEqual(r_app.returncode, 0, r_app.stderr)
+        self.assertIn(LAST["id"], json.loads(r_app.stdout)["reviewer"])
+        self.answer([])
+
+        # 4) AGENT_WORKFLOWS_PROFILE=neon-opus works via env; explicit --profile neon-lead overrides it.
+        self.env["AGENT_WORKFLOWS_PROFILE"] = "neon-opus"
+        r_env = self.review("--done", "env profile")
+        self.assertEqual(r_env.returncode, 0, r_env.stderr)
+        self.assertEqual(json.loads(r_env.stdout)["model"], RISKY["id"])
+        r_ovr = self.review("--profile", "neon-lead", "--done", "override profile")
+        self.assertEqual(r_ovr.returncode, 0, r_ovr.stderr)
+        self.assertEqual(json.loads(r_ovr.stdout)["model"], PRIMARY["id"])
+
+        # 5) --models / AGENT_WORKFLOWS_ALLOWED_MODELS always overrides profile.
+        r_lock = self.review("--profile", "neon-opus", "--models", "sol", "--done", "lock beats profile")
+        self.assertEqual(r_lock.returncode, 0, r_lock.stderr)
+        self.assertEqual(json.loads(r_lock.stdout)["model"], PRIMARY["id"])
+
+        # 6) Invalid/empty profile fails closed before launching any CLI.
+        before = (len(self.calls()), len(self.claude_calls()))
+        for bad in ("", "   ", "no-such-profile"):
+            with self.subTest(bad=bad):
+                r_bad = self.review("--profile", bad)
+                self.assertEqual(r_bad.returncode, 2)
+        self.env["AGENT_WORKFLOWS_PROFILE"] = "no-such-profile"
+        self.assertEqual(self.review().returncode, 2)
+        self.env.pop("AGENT_WORKFLOWS_PROFILE", None)
+        self.assertEqual((len(self.calls()), len(self.claude_calls())), before)
 
     def test_review_uses_astra_after_both_usage_limits(self) -> None:
         (self.fake / "limit").write_text("You've hit your usage limit.")

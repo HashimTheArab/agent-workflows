@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// codex-review <base> [--done <outcomes>] [--approach | --opus-first] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
-// Review the pushed, clean HEAD with models.json's reviewPrimary or, with --opus-first, reviewRisky. Only usage limits
-// trigger a fallback along reviewFallback. --models <list> and AGENT_WORKFLOWS_ALLOWED_MODELS restrict and reroute the
-// review chain to the allowed models (intersected when both are set), with no fallback outside the allowlist.
+// codex-review <base> [--done <outcomes>] [--approach | --opus-first] [--profile <name>] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
+// Review the pushed, clean HEAD with models.json's reviewPrimary or, with --opus-first, reviewRisky (or the active
+// --profile / AGENT_WORKFLOWS_PROFILE overrides). Only usage limits trigger a fallback along reviewFallback.
+// --models <list> and AGENT_WORKFLOWS_ALLOWED_MODELS restrict and reroute the review chain to the allowed models
+// (intersected when both are set), with no fallback outside the allowlist.
 // Prints {head, base, since, evidence, reviewer, risky, risk, counted, findings};
 // --approach checks a clean local commit with reviewRisky (quota-only fallback to the last reviewFallback model) and
 // prints {head, base, reviewer, approach}. --since and --pr also include handoff and beforeReply;
@@ -92,13 +93,13 @@ function acquire(file) {
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
-  if (['--since', '--pr', '--wait', '--now', '--done', '--approach-timeout', '--prior-blockers', '--models'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
+  if (['--since', '--pr', '--wait', '--now', '--done', '--approach-timeout', '--prior-blockers', '--models', '--profile'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
   else if (a[i] === '--approach') o.approach = true
   else if (a[i] === '--opus-first') o.opusFirst = true
   else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
-if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--profile <name>] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 const rawWait = '--wait' in o ? (String(o['--wait']).trim() ? Number(o['--wait']) : NaN) : 540
 if (!Number.isFinite(rawWait) || rawWait < 0) die(2, `invalid --wait: ${o['--wait']}`)
 if ('--pr' in o) prApiTarget(o['--pr'])
@@ -113,10 +114,19 @@ if (o.approach) {
   if (!done.length || '--pr' in o || '--since' in o || o.last) die(2, '--approach requires --done and cannot record or re-review a PR')
   o.opusFirst = true
 }
+const profileSpec = '--profile' in o ? o['--profile'] : undefined
+const profile = t3.resolveProfile(profileSpec)
+if (profile.active && profile.error) die(2, profile.error)
 const modelsSpec = '--models' in o ? o['--models'] : undefined
 const allowed = t3.effectiveAllowedModels(modelsSpec)
 if (allowed.active && allowed.error) die(2, allowed.error)
-const defaultChain = o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]
+const uniqueModels = (xs) => xs.filter((m, i) => m && xs.findIndex((x) => x?.id === m.id) === i)
+const profPrimary = t3.findModel(profile.roles.reviewPrimary)
+const profRisky = t3.findModel(profile.roles.reviewRisky)
+const profFallbacks = (profile.roles.reviewFallback || []).map((k) => t3.findModel(k)).filter(Boolean)
+const defaultChain = o.opusFirst
+  ? uniqueModels([profRisky, ...profFallbacks])
+  : uniqueModels([profPrimary, ...profFallbacks])
 const chain = t3.filterChain(defaultChain, allowed)
 if (!chain.length) die(2, 'no allowed review models available')
 const startupRefusal = t3.modelRefusal(chain[0].id, process.env, modelsSpec)
@@ -225,11 +235,15 @@ const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 const request = (done.length || promptPriorBlockers.length)
   ? require('node:crypto').createHash('sha256').update(JSON.stringify([done, promptPriorBlockers])).digest('hex')
   : ''
-const allowHash = allowed.active
-  ? require('node:crypto').createHash('sha256').update(allowed.canonical).digest('hex').slice(0, 8)
+const scopeTag = [
+  allowed.active ? allowed.canonical : '',
+  profile.active ? `profile=${profile.name}` : '',
+].filter(Boolean).join('|')
+const scopeHash = scopeTag
+  ? require('node:crypto').createHash('sha256').update(scopeTag).digest('hex').slice(0, 8)
   : ''
 const dirBase = o.approach ? 'approach-review' : o.opusFirst ? 'opus-review' : 'codex-review'
-const dir = path.join(common, allowHash ? `${dirBase}-${allowHash}` : dirBase, [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
+const dir = path.join(common, scopeHash ? `${dirBase}-${scopeHash}` : dirBase, [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
@@ -497,7 +511,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
 } else {
 ;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify(chain.map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}${allowed.active ? ` allowed=${allowed.canonical}` : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify(chain.map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}${allowed.active ? ` allowed=${allowed.canonical}` : ''}${profile.active ? ` profile=${profile.name}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -528,7 +542,7 @@ if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   if (running()) die(2, `another review is running in ${dir}`)
   for (const f of ['exit', 'exit.tmp', 'timed_out', 't3.active', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...('--models' in o ? ['--models', o['--models']] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(profile.active ? ['--profile', profile.name] : []), ...('--models' in o ? ['--models', o['--models']] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
@@ -580,7 +594,7 @@ if (o['--pr']) {
     ...v.findings.map((f) => `- [${f.severity}] ${f.correctness ? '[correctness] ' : ''}${f.title} (${f.file}${f.line ? `:${f.line}` : ''})`.replace(/\s+/g, ' '))
   ].join('\n')
   const summary = text => {
-    const title = text.match(/^(?:Codex|Claude).* reviewed [0-9a-f]{40} .*?\d+ findings, \d+ counted/m)?.[0]
+    const title = text.match(/^(?:Codex|Claude|Gemini).* reviewed [0-9a-f]{40} .*?\d+ findings, \d+ counted/m)?.[0]
     const rows = Array.from(text.matchAll(/^- \[(P[0-3])\] (.+)$/gm), ([, severity, finding]) => `> - ${severity} ${finding}`)
     return title && [`> Prior review — ${title}`, ...rows].join('\n')
   }

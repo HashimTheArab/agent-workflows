@@ -75,7 +75,7 @@ Record the returned reviewer and recommendation when the check succeeds.
 ## Review
 
 Use the installed commands or `node <marketplace>/scripts/<command>.js` (`~/.codex/.tmp/marketplaces/hashim-workflows` in Codex, `~/.claude/plugins/marketplaces/hashim-workflows` in Claude Code).
-Its `models.json` alone sets every model, effort and role; its `neon-lead` profile (Gemini Neon coordinates) is opt-in. Use Sol (`roles.execute`) for code and tests, and Opus or Neon for ops, browser or CI tasks where Sol declines.
+Its `models.json` alone sets every model, effort and role; opt-in profiles (`neon-lead`, `neon-opus` via `profile` / `AGENT_WORKFLOWS_PROFILE`) override roles (`neon-opus` uses Opus builders and parallel blind Opus/Astra reviews). Otherwise use Sol (`roles.execute`) for code and tests, and Opus or Neon for ops, browser or CI tasks where Sol declines.
 
 - Pass `wt` (absolute path), `base` (target branch), `pr` (number), `gate` (trusted shell command) and
   `done` (current PR outcomes, one per line, including compatibility and acceptance checks). Put rationale

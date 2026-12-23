@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Review a PR against the current request, verify one batch of fixes locally and publish only checked commits',
-  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), opusFirst? (Codex-hosted extra review with Astra on Claude usage exhaustion), models? (allowlist of models.json keys or IDs; intersects AGENT_WORKFLOWS_ALLOWED_MODELS), replyBots?}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
+  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), opusFirst? (Codex-hosted extra review with Astra on Claude usage exhaustion), profile? (models.json profile name, e.g. neon-opus; overrides AGENT_WORKFLOWS_PROFILE), models? (allowlist of models.json keys or IDs; intersects AGENT_WORKFLOWS_ALLOWED_MODELS), replyBots?}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
   phases: [
     { title: 'Review', detail: 'one independent review, a second opinion on explicit request or prior P0/P1 findings, then up to two locally verified fix attempts' },
     { title: 'Bots', detail: 'read the review bots once on the final head; settle open threads (verifying fixes or arbitrating P0/P1 rejections); reply and resolve when replyBots is set' },
@@ -33,6 +33,13 @@ const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:revie
 const host = typeof codexHost === 'undefined' ? null : codexHost
 const opusFirst = A.opusFirst === true
 if (opusFirst && !host) throw new Error('opusFirst requires the Codex workflow launcher')
+let PROFILE_ARG = ''
+if (A.profile !== undefined) {
+  if (typeof A.profile !== 'string' || !A.profile.trim()) {
+    throw new Error('profile must be a non-empty models.json profile name')
+  }
+  PROFILE_ARG = A.profile.trim()
+}
 let MODELS_ARG = ''
 if (A.models !== undefined) {
   let rawTokens
@@ -53,7 +60,7 @@ if (!host && requestedModels.length && !requestedModels.some((m) => /^opus$/i.te
 let nativeShellOpus = !host && requestedModels.length > 0 && !requestedModels.some((m) => /sonnet/i.test(m))
 let singleModelLabel = host ? (host.singleModel?.label || '') : ''
 if (opusFirst && singleModelLabel) throw new Error('opusFirst requires a fallback model; use deep: true with a single-model lock')
-const requestExtra = A.deep === true || opusFirst
+let nativeProfileName = '', nativeDefaultDeep = false, nativeProfileRisky = null
 const DEEP = host ? host.deep : 'Opus'
 // Claude Code's native runtime cannot read files; test_models.py keeps these aliases and efforts in step with models.json.
 const JUDGE = { model: 'opus', effort: 'high' }, SHELL = { model: 'sonnet', effort: 'low' }
@@ -331,16 +338,29 @@ const MODEL_PREFLIGHT = host
   const cp = require("node:child_process")
   const t3 = require("node:module").createRequire(process.argv[1])("./t3-delegate.js")
   const spec = process.argv[2] || undefined
+  const profSpec = process.argv[3] || undefined
+  const profile = t3.resolveProfile(profSpec)
+  if (profile.active && profile.error) { console.error(profile.error); process.exit(1) }
   const allowed = t3.effectiveAllowedModels(spec)
   if (allowed.active && allowed.error) { console.error(allowed.error); process.exit(1) }
+  const opusId = t3.model("judge").id, sonnetId = t3.model("shell").id
   if (allowed.active) {
-    const opusId = t3.model("judge").id, sonnetId = t3.model("shell").id
     if (!allowed.ids.has(opusId)) { console.error("native Claude Code requires Opus for review and judge steps; use the Codex/T3 launcher for non-Opus model locks"); process.exit(1) }
     console.log("ALLOW_SONNET=" + (allowed.ids.has(sonnetId) ? "1" : "0"))
     const nonShell = allowed.entries.filter((m) => m.id !== sonnetId)
     if (allowed.single || nonShell.length === 1) console.log("SINGLE_MODEL=" + (allowed.single || nonShell[0]).label)
   }
-  const chain = t3.filterChain([t3.model("reviewPrimary"), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
+  const unique = (xs) => xs.filter((m, i) => m && xs.findIndex((x) => x?.id === m.id) === i)
+  if (profile.active) {
+    console.log("PROFILE_NAME=" + profile.name)
+    const judgeM = t3.filterChain([t3.findModel(profile.roles.judge)], allowed)[0]
+    if (!judgeM || judgeM.id !== opusId) { console.error("native Claude Code requires Opus for judge steps; use the Codex/T3 launcher for profile " + profile.name); process.exit(1) }
+    const dual = Boolean(profile.profile && Object.hasOwn(profile.profile, "reviewPrimary") && Object.hasOwn(profile.profile, "reviewRisky") && profile.roles.reviewPrimary !== profile.roles.reviewRisky)
+    console.log("PROFILE_DUAL=" + (dual ? "1" : "0"))
+    const riskyM = t3.filterChain(unique([t3.findModel(profile.roles.reviewRisky), ...(profile.roles.reviewFallback || []).map((k) => t3.findModel(k))]), allowed)[0]
+    if (riskyM) console.log("PROFILE_RISKY=" + riskyM.id + "|" + riskyM.label)
+  }
+  const chain = t3.filterChain(unique([t3.findModel(profile.roles.reviewPrimary), ...(profile.roles.reviewFallback || []).map((k) => t3.findModel(k))]), allowed)
   const first = chain[0]
   if (!first) { console.error("no allowed review model"); process.exit(1) }
   const hasCli = (cmd) => cp.spawnSync("sh", ["-c", "command -v " + cmd + " >/dev/null"]).status === 0
@@ -350,7 +370,7 @@ const MODEL_PREFLIGHT = host
   if (t3.resolveTarget(caps, { driverKinds: [first.driver], model: first.id, allowAnyDriver: first.driver === "claudeAgent" })) process.exit(0)
   console.error(first.driver === "codex" ? "codex is not installed" : first.label + " is not available")
   process.exit(1)
-' ${REVIEWER} ${q(MODELS_ARG)}`
+' ${REVIEWER} ${q(MODELS_ARG)} ${q(PROFILE_ARG)}`
 
 // Preflight and fetch once so all reviewers compare against the same base: a branch name means the commit the PR's own
 // base repository (not origin, which may be a fork) advertises for exactly that branch now, passed as a SHA so no local branch or
@@ -368,7 +388,7 @@ set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
-echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; printf %s "\${AGENT_WORKFLOWS_PROFILE:+profile=$AGENT_WORKFLOWS_PROFILE}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const DRAFT = fetched.output.match(/^DRAFT=([a-f0-9]{40})$/m)?.[1]
 const FORK = fetched.output.match(/^FORK=([a-f0-9]{40})$/m)?.[1]
 const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
@@ -379,7 +399,15 @@ if (!host) {
   if (/^ALLOW_SONNET=0$/m.test(fetched.output)) nativeShellOpus = true
   const singleFromPreflight = fetched.output.match(/^SINGLE_MODEL=(.+)$/m)?.[1]?.trim()
   if (singleFromPreflight) singleModelLabel = singleFromPreflight
+  const profFromPreflight = fetched.output.match(/^PROFILE_NAME=(.+)$/m)?.[1]?.trim()
+  if (profFromPreflight) nativeProfileName = profFromPreflight
+  if (/^PROFILE_DUAL=1$/m.test(fetched.output)) nativeDefaultDeep = true
+  const riskyFromPreflight = fetched.output.match(/^PROFILE_RISKY=([^|]+)\|(.+)$/m)
+  if (riskyFromPreflight) nativeProfileRisky = { id: riskyFromPreflight[1].trim(), label: riskyFromPreflight[2].trim() }
 }
+const defaultDeep = host ? Boolean(host.defaultDeep) : nativeDefaultDeep
+const requestExtra = A.deep === true || opusFirst || (A.deep !== false && defaultDeep)
+const effectiveProfile = host ? host.profile : (PROFILE_ARG || nativeProfileName)
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
 if (USED > prior || (prior && !resume)) return finish(usedUp(Math.max(USED, prior)))
@@ -393,6 +421,9 @@ const parsePrior = (prefix, sevPattern) => fetched.output.split('\n').flatMap((l
 let risks = parsePrior('PRIOR', 'P[01]')
 let priorAdvisory = parsePrior('PRIOR_ADV', 'P[23]')
 
+if (!host && (requestExtra || risks.length) && !singleModelLabel && nativeProfileRisky && !/opus/i.test(nativeProfileRisky.id)) {
+  return finish({ ready: false, roundsUsed: prior, handBack: `failed: profile ${effectiveProfile} routes extra review to ${nativeProfileRisky.label}, which native Claude Code cannot run; use the Codex/T3 launcher` })
+}
 if (host && (requestExtra || risks.length) && !host.canRunRoleInT3('reviewRisky')) {
   if (!host.canRunRole('reviewRisky')) return finish({ ready: false, roundsUsed: 0, handBack: `failed: no runnable provider or CLI for extra review (${DEEP})` })
   const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
@@ -407,7 +438,7 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([6, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : [])])
+const identity = JSON.stringify([6, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : []), ...(effectiveProfile ? [`profile=${effectiveProfile}`] : [])])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
@@ -477,7 +508,7 @@ try {
   const codex = async (label, preferOpus = false) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}-$(printf %s ${q(identity)} | git hash-object --stdin).json"`
     const fields = '{severity, correctness, file, line, title: .title[:120]}'
-    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE}${preferOpus ? ' --opus-first' : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
+    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE}${preferOpus ? ' --opus-first' : ''}${PROFILE_ARG ? ` --profile ${q(PROFILE_ARG)}` : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
     let out
     try {
       out = await gated(label, tail)
@@ -528,7 +559,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       if (pModel === dModel) {
         return `extra review requires a distinct second model, but the primary review already fell back to ${extraReviewer || DEEP}`
       }
-      if (!parallelDeep && opusFirst && host.deep === host.riskyId && host.deepFallback && pModel === host.deepFallback) {
+      if (!parallelDeep && opusFirst && host.deep === host.riskyId && host.deepFallback && pModel !== host.primary && pModel === host.deepFallback) {
         return `extra review requires a distinct second model, but the primary review already fell back to ${host.deepFallback}`
       }
       return ''

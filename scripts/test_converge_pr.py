@@ -269,12 +269,15 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
+        deep_opt = args.pop("deepReview", bool(deep))
+        wf_args = {"wt": str(self.wt), "base": "main", "pr": "1", "gate": "true", "done": "x", **args}
+        if deep_opt is not None:
+            wf_args["deep"] = deep_opt
         scen = {
-            "args": {"wt": str(self.wt), "base": "main", "pr": "1", "gate": "true", "done": "x",
-                     "deep": args.pop("deepReview", bool(deep)), **args},
+            "args": wf_args,
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
@@ -283,11 +286,13 @@ class ConvergeBotsTest(unittest.TestCase):
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
         (self.tmp / "harness.cjs").write_text(HARNESS)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         out = subprocess.run(["node", str(self.tmp / "harness.cjs"), str(WORKFLOW), str(self.tmp / "scen.json")],
                              check=True, capture_output=True, text=True,
                              env={**base_env, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
-                                  "GIT_TERMINAL_PROMPT": "0", **({"AGENT_WORKFLOWS_ALLOWED_MODELS": allowed} if allowed else {})})
+                                  "GIT_TERMINAL_PROMPT": "0",
+                                  **({"AGENT_WORKFLOWS_ALLOWED_MODELS": allowed} if allowed else {}),
+                                  **({"AGENT_WORKFLOWS_PROFILE": env_profile} if env_profile else {})})
         return json.loads(out.stdout)
 
     def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
@@ -381,7 +386,7 @@ Path(arg("-o")).write_text(json.dumps(answer))
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
         args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="original outcome", deep=True)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         env["AGENT_WORKFLOWS_BIN"] = str(self.bin)
@@ -429,7 +434,7 @@ signal.pause()
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
         args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", deep=True)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         env = {**base_env, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         proc = subprocess.Popen(["node", ROOT / "scripts/converge-pr.js"], stdin=subprocess.PIPE,
@@ -1783,7 +1788,7 @@ sys.exit(1)
 """))
         codex.chmod(0o755)
         args = dict(wt=str(wt2), base="main", pr=1, gate="true", done="x")
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         env = {**base_env, "WT": str(wt2), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
@@ -2609,11 +2614,49 @@ exec {shutil.which("git")} "$@"
             ({"models": ["sol"]}, "native Claude Code requires Opus"),
             ({"models": ["sonnet"]}, "native Claude Code requires Opus"),
             ({"models": ["opus"], "opusFirst": True}, "opusFirst"),
+            ({"profile": 123}, "non-empty models.json profile name"),
+            ({"profile": ""}, "non-empty models.json profile name"),
+            ({"profile": "   "}, "non-empty models.json profile name"),
         ):
             with self.subTest(args=args):
                 out = self.run_workflow([[]], **args)
                 self.assertIn(error, out["error"])
                 self.assertEqual(out["calls"], [])
+
+    def test_profile_support_in_native_claude_mode(self) -> None:
+        self.size_repo()
+        (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "claude").chmod(0o755)
+        # 1) Unknown profile stops at fetch base without spending a round.
+        bad = self.run_workflow([[]], base="base", profile="no-such-profile", deepReview=None)
+        self.assertFalse(bad["result"]["ready"])
+        self.assertEqual(bad["calls"], ["fetch base"])
+        self.assertIn("unknown profile", bad["result"]["handBack"])
+        # 2) neon-opus with deep omitted (auto dual review) refuses cleanly in native mode because native cannot run Astra for deep review.
+        dual_refused = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None)
+        self.assertFalse(dual_refused["result"]["ready"])
+        self.assertEqual(dual_refused["calls"], ["fetch base"])
+        self.assertIn("use the Codex/T3 launcher", dual_refused["result"]["handBack"])
+        # Same when set via AGENT_WORKFLOWS_PROFILE env var.
+        env_refused = self.run_workflow([[]], base="base", env_profile="neon-opus", deepReview=None)
+        self.assertFalse(env_refused["result"]["ready"])
+        self.assertEqual(env_refused["calls"], ["fetch base"])
+        self.assertIn("use the Codex/T3 launcher", env_refused["result"]["handBack"])
+        # 3) neon-opus with deep: false passes --profile neon-opus to codex-review and converges on Opus.
+        single = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=False, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(single["result"]["ready"], single["result"])
+        self.assertTrue(all("--profile neon-opus" in r for r in self.reviews()), self.reviews())
+        # 4) neon-opus + models: ["opus"] (single-model lock) runs dual fresh Opus reviews cleanly in native mode.
+        locked = self.run_workflow([[]], base="base", profile="neon-opus", models=["opus"], deepReview=None, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(locked["result"]["ready"], locked["result"])
+        self.assertIn("deep review r1", locked["calls"])
+        self.assertIn(f"Model lock ({RISKY['label']})", (self.fake / "body.md").read_text())
+        # 5) neon-lead keeps single-review default and passes --profile neon-lead.
+        (self.fake / "codex.log").unlink(missing_ok=True)
+        lead = self.run_workflow([[]], base="base", profile="neon-lead", deepReview=None)
+        self.assertTrue(lead["result"]["ready"], lead["result"])
+        self.assertNotIn("deep review r1", lead["calls"])
+        self.assertTrue(all("--profile neon-lead" in r for r in self.reviews()), self.reviews())
 
     def host_env(self) -> dict:
         """A clean, pushed PR worktree for scripts/converge-pr.js outside T3 Code."""
@@ -2622,7 +2665,7 @@ exec {shutil.which("git")} "$@"
         subprocess.run(["git", "-C", self.wt, "branch", "-q", "-u", "origin/work"], check=True, capture_output=True)
         (self.fake / "head").write_text(self.head())
         (self.fake / "threads.json").write_text(self.snapshot([], []))
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         return {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                 "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
 
@@ -2699,7 +2742,7 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         (self.fake / "head").write_text(self.head())
         (self.fake / "body.md").write_text("")
         (self.fake / "threads.json").write_text(self.snapshot([], []))
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"],
