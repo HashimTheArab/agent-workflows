@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_models import HOST_JUDGE, PRIMARY, fill
+from test_models import HOST_JUDGE, PRIMARY, RISKY, fill
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / "plugins" / "engineering-workflows" / "workflows" / "converge-pr.js"
@@ -29,7 +29,7 @@ const src = fs.readFileSync(wf, 'utf8').replace(/^export const meta/m, 'const me
 const run = new (async () => {}).constructor('args', 'agent', 'parallel', 'phase', 'log', src)
 let head
 const setHead = (h) => fs.writeFileSync(path.join(S.fake, 'head'), head = h) // the PR head the fake gh reports
-const calls = [], prompts = {}, agentTypes = {}
+const calls = [], prompts = {}, agentTypes = {}, models = {}
 // With aliases, the step runs as in a user's interactive shell, where any short name may be an alias.
 const shell = (cmd) => {
   const r = spawnSync(S.zsh ? 'zsh' : '/bin/bash', ['-c', S.aliases ? `shopt -s expand_aliases\n${S.aliases}\neval "$CMD"` : cmd],
@@ -39,8 +39,9 @@ const shell = (cmd) => {
 const git = cmd => shell(`cd ${JSON.stringify(S.args.wt)} && git ${cmd}`).output.trim()
 if (!S.resume) git('branch -f work HEAD')
 setHead(git('rev-parse work'))
-async function agent(prompt, { label, agentType, schema }) {
+async function agent(prompt, { label, agentType, schema, model }) {
   calls.push(label)
+  models[label] = model
   if (agentType) agentTypes[label] = agentType
   prompts[label] = prompt
   if ((S.moves || []).includes(label)) setHead('f'.repeat(40)) // HEAD advances under this step
@@ -100,7 +101,7 @@ async function agent(prompt, { label, agentType, schema }) {
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
 run(S.args, agent, parallel, () => {}, () => {})
   .then((result) => ({ result }), (e) => ({ error: String(e.message || e) }))
-  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, agentTypes })))
+  .then((out) => console.log(JSON.stringify({ ...out, calls, prompts, agentTypes, models })))
 """
 
 # Stands in for scripts/codex-review.js at its marketplace path: prints $FAKE/codex.json and logs its arguments.
@@ -232,6 +233,8 @@ class ConvergeBotsTest(unittest.TestCase):
         reviewer.parent.mkdir(parents=True)
         reviewer.write_text(REVIEWER)
         shutil.copy(ROOT / "scripts/converge-ops.js", reviewer.parent)
+        shutil.copy(ROOT / "scripts/t3-delegate.js", reviewer.parent)
+        shutil.copy(ROOT / "models.json", reviewer.parent.parent)
         self.wt = self.tmp / "wt"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
@@ -266,7 +269,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -280,11 +283,11 @@ class ConvergeBotsTest(unittest.TestCase):
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
         (self.tmp / "harness.cjs").write_text(HARNESS)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
         out = subprocess.run(["node", str(self.tmp / "harness.cjs"), str(WORKFLOW), str(self.tmp / "scen.json")],
                              check=True, capture_output=True, text=True,
                              env={**base_env, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
-                                  "GIT_TERMINAL_PROMPT": "0"})
+                                  "GIT_TERMINAL_PROMPT": "0", **({"AGENT_WORKFLOWS_ALLOWED_MODELS": allowed} if allowed else {})})
         return json.loads(out.stdout)
 
     def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
@@ -378,7 +381,7 @@ Path(arg("-o")).write_text(json.dumps(answer))
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
         args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="original outcome", deep=True)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
         env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         env["AGENT_WORKFLOWS_BIN"] = str(self.bin)
@@ -426,7 +429,7 @@ signal.pause()
         (self.fake / "head").write_text(head)
         (self.fake / "threads.json").write_text(self.snapshot([], []))
         args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", deep=True)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
         env = {**base_env, "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         proc = subprocess.Popen(["node", ROOT / "scripts/converge-pr.js"], stdin=subprocess.PIPE,
@@ -754,6 +757,24 @@ signal.pause()
         self.assertNotIn("fixer r1", resumed["calls"])
         self.assertNotIn("codex r1", resumed["calls"])
         self.assertNotIn("Resume: ", (self.fake / "body.md").read_text())
+
+    def test_model_lock_refuses_an_unlocked_checkpoint(self) -> None:
+        self.size_repo()
+        (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "claude").chmod(0o755)
+        out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True)
+        self.assertTrue(out["result"]["resume"])
+        body = (self.fake / "body.md").read_text()
+        locked = self.run_workflow([[]], base="base", body=body, deepReview=True, allowed="opus")
+        self.assertFalse(locked["result"]["ready"], locked["result"])
+        self.assertIn("same worktree, head, base", locked["result"]["handBack"])
+        self.assertNotIn("deep review r1", locked["calls"])
+        locked_arg = self.run_workflow([[]], base="base", body=body, deepReview=True, models=["opus"])
+        self.assertFalse(locked_arg["result"]["ready"], locked_arg["result"])
+        self.assertIn("same worktree, head, base", locked_arg["result"]["handBack"])
+        unlocked = self.run_workflow([[]], base="base", body=body, deepReview=True)
+        self.assertTrue(unlocked["result"]["ready"], unlocked["result"])
+        self.assertNotIn("codex r1", unlocked["calls"])
 
     def test_retarget_during_interruption_blocks_resume(self) -> None:
         self.size_repo()
@@ -1762,7 +1783,7 @@ sys.exit(1)
 """))
         codex.chmod(0o755)
         args = dict(wt=str(wt2), base="main", pr=1, gate="true", done="x")
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
         env = {**base_env, "WT": str(wt2), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps(args), text=True,
@@ -2539,6 +2560,103 @@ exec {shutil.which("git")} "$@"
         self.assertIn('"id": "D1.1"', resumed["prompts"]["fixer r1"])
         self.assertLess(resumed["prompts"]["fixer r1"].index('"id": "C1.1"'), resumed["prompts"]["fixer r1"].index('"id": "D1.1"'))
 
+    def test_models_lock_native_run_uses_only_opus(self) -> None:
+        self.size_repo()
+        (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "claude").chmod(0o755)
+        (self.bin / "codex").unlink()
+        bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
+        out = self.run_workflow([[]], base="base", models=["opus"], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})",
+                                codex={"1": [bug, {**bug, "line": 2, "title": "false alarm"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t"), disp("C1.2", "rejected")]}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertLessEqual({"codex r1", "deep review r1", "fixer r1", "closure r1", "arbiter C1.2"}, set(out["calls"]))
+        self.assertEqual(set(out["models"].values()), {RISKY["claudeAlias"]})
+        self.assertTrue(self.reviews())
+        self.assertTrue(all("--models opus" in r and "--opus-first" not in r for r in self.reviews()), self.reviews())
+        self.assertIn(f"Model lock ({RISKY['label']}): the extra review is a second run of the same model", (self.fake / "body.md").read_text())
+
+        # Key + exact ID for the same model counts as one model; env-only Opus lock routes subsequent shell steps to Opus;
+        # unknown model stops at fetch base without running gate or deep review.
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("branch", "-f", "work", "HEAD")
+        alias_dup = self.run_workflow([[]], base="base", models=["opus", RISKY["id"]], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(alias_dup["result"]["ready"], alias_dup["result"])
+        self.assertIn(f"Model lock ({RISKY['label']})", (self.fake / "body.md").read_text())
+        env_only = self.run_workflow([[]], base="base", allowed="opus", deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(env_only["result"]["ready"], env_only["result"])
+        self.assertEqual({v for k, v in env_only["models"].items() if k != "fetch base"}, {RISKY["claudeAlias"]})
+        bad_pre = self.run_workflow([[]], base="base", models=["opus", "claude-bogus"], deepReview=True)
+        self.assertFalse(bad_pre["result"]["ready"])
+        self.assertEqual(bad_pre["calls"], ["fetch base"])
+        # Explicit models without sonnet (e.g. opus+astra) must run fetch base on Opus, never Sonnet.
+        opus_astra = self.run_workflow([[]], base="base", models=["opus", "astra"], deepReview=False, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(opus_astra["result"]["ready"], opus_astra["result"])
+        self.assertEqual(opus_astra["models"]["fetch base"], RISKY["claudeAlias"])
+        # Supported native opus+sonnet allowlist runs shell on Sonnet and allows deep review on Opus without hand-back.
+        opus_sonnet = self.run_workflow([[]], base="base", models=["opus", "sonnet"], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(opus_sonnet["result"]["ready"], opus_sonnet["result"])
+        self.assertEqual(opus_sonnet["models"]["fetch base"], "sonnet")
+        self.assertIn(f"Model lock ({RISKY['label']})", (self.fake / "body.md").read_text())
+
+    def test_models_lock_rejects_invalid_and_incompatible_settings(self) -> None:
+        for args, error in (
+            ({"models": 123}, "non-empty string or array"),
+            ({"models": ""}, "at least one model"),
+            ({"models": []}, "at least one model"),
+            ({"models": "opus,"}, "no blank entries"),
+            ({"models": ["opus", "  "]}, "no blank entries"),
+            ({"models": ["sol"]}, "native Claude Code requires Opus"),
+            ({"models": ["sonnet"]}, "native Claude Code requires Opus"),
+            ({"models": ["opus"], "opusFirst": True}, "opusFirst"),
+        ):
+            with self.subTest(args=args):
+                out = self.run_workflow([[]], **args)
+                self.assertIn(error, out["error"])
+                self.assertEqual(out["calls"], [])
+
+    def host_env(self) -> dict:
+        """A clean, pushed PR worktree for scripts/converge-pr.js outside T3 Code."""
+        subprocess.run(["git", "-C", self.wt, "checkout", "-q", "-B", "work"], check=True)
+        subprocess.run(["git", "-C", self.wt, "fetch", "-q", "origin"], check=True)
+        subprocess.run(["git", "-C", self.wt, "branch", "-q", "-u", "origin/work"], check=True, capture_output=True)
+        (self.fake / "head").write_text(self.head())
+        (self.fake / "threads.json").write_text(self.snapshot([], []))
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        return {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
+                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+    def test_codex_host_never_runs_codex_under_an_opus_lock(self) -> None:
+        env = self.host_env()
+        (self.bin / "codex").write_text('#!/bin/sh\ntouch "$FAKE/codex-ran"\nexit 1\n')
+        args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")
+        for extra, lock in (({"models": ["opus"]}, ""), ({}, "opus")):
+            with self.subTest(extra=extra, lock=lock):
+                run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps({**args, **extra}), text=True,
+                                     env={**env, "AGENT_WORKFLOWS_ALLOWED_MODELS": lock}, capture_output=True)
+                self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
+                self.assertIn("no runnable provider or CLI for allowed models", json.loads(run.stdout)["handBack"])
+                self.assertFalse((self.fake / "codex-ran").exists())
+
+    def test_codex_host_reroutes_deep_review_within_single_codex_model_lock(self) -> None:
+        env = self.host_env()
+        (self.bin / "codex").write_text(fill(r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+with Path(os.environ["FAKE"], "models").open("a") as log:
+    print(arg("-m"), file=log)
+head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "none", "evidence": ["checked"], "findings": []}))
+"""))
+        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], text=True, capture_output=True,
+                             input=json.dumps(dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", deep=True)),
+                             env={**env, "AGENT_WORKFLOWS_ALLOWED_MODELS": "sol"})
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.assertEqual((self.fake / "models").read_text().splitlines(), [PRIMARY["id"], PRIMARY["id"]])
+        self.assertIn("the extra review is a second run of the same model", (self.fake / "body.md").read_text())
+
     def test_byte_budget_pagination_and_host_direct_json_reads(self) -> None:
         self.size_repo()
         # 1) Native Claude mode: findings 0..2 each have a 2500-char file path (with a literal '{') so the 5-item
@@ -2581,7 +2699,7 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         (self.fake / "head").write_text(self.head())
         (self.fake / "body.md").write_text("")
         (self.fake / "threads.json").write_text(self.snapshot([], []))
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
         env = {**base_env, "WT": str(self.wt), "FAKE": str(self.fake), "PATH": f"{self.bin}:{os.environ['PATH']}",
                "HOME": str(self.home), "GIT_CONFIG_GLOBAL": "/dev/null"}
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"],

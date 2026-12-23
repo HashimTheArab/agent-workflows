@@ -82,6 +82,7 @@ Its `models.json` alone sets every model, effort and role; its `neon-lead` profi
   in `notes`. Use `protectedPaths` for an array of repository-relative files or directories to freeze.
   A path inside a submodule freezes its entire pinned commit.
 - Use `deep: true` for another opinion; unresolved prior P0/P1 findings also trigger it. For Opus with automatic quota fallback to Astra, start with `opusFirst: true` in the Codex launcher.
+  To restrict models, pass `models` (`--models <list>` for `codex-review`) or export `AGENT_WORKFLOWS_ALLOWED_MODELS=<list>` (intersected when both are set): steps reroute within the allowlist and refuse all other models.
   Record the actual reviewer, including usage-limit fallbacks. Use `simplify-diff` on request.
 - Verify the entire change since the draft, including assertions and fixtures. A revert must identify
   the verified fix and reopen its original finding.

@@ -76,6 +76,8 @@ async function runShell(label, cmd) {
 
 async function main() {
   const args = JSON.parse(fs.readFileSync(0, 'utf8'))
+  const allowed = t3.effectiveAllowedModels(args.models)
+  if (allowed.active && allowed.error) throw new Error(allowed.error)
   const source = fs.readFileSync(workflow, 'utf8').replace(/^export const meta =/, 'const meta =')
   const AsyncFunction = (async () => {}).constructor
   const run = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', 'codexHost', source)
@@ -94,11 +96,25 @@ async function main() {
     const claude = m.driver === 'claudeAgent'
     return t3.resolveTarget(t3Caps, { driverKinds: [m.driver], model: m.id, effort: m.effort, allowAnyDriver: claude })
   }
+  const reviewChain = t3.filterChain([t3.model('reviewPrimary'), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
+  const primaryId = reviewChain[0]?.id || ''
+  const roleChain = (role) => {
+    const policy = ROLE_POLICY[role]
+    if (!policy) throw new Error(`Unknown semantic role: ${role}`)
+    const filtered = t3.filterChain(policy.chain, allowed)
+    // When multiple models are allowed and deep review would otherwise duplicate the primary model, prefer a distinct allowed model first.
+    if (role === 'reviewRisky' && allowed.active && allowed.entries.length > 1 && primaryId && filtered[0]?.id === primaryId) {
+      const others = filtered.filter((m) => m.id !== primaryId)
+      const fallbackOthers = others.length ? others : allowed.entries.filter((m) => m.id !== primaryId)
+      return uniqueChain([...fallbackOthers, ...filtered])
+    }
+    return filtered
+  }
   const resolveRolePlan = (role) => {
     const policy = ROLE_POLICY[role]
     if (!policy) throw new Error(`Unknown semantic role: ${role}`)
     const entries = []
-    for (const m of policy.chain) {
+    for (const m of roleChain(role)) {
       const t3Target = resolveModelTarget(m)
       if (t3Target) {
         entries.push({ model: m, t3Target, kind: 't3' })
@@ -109,6 +125,7 @@ async function main() {
     return { policy, entries }
   }
   const canRunRoleInT3 = (role) => resolveRolePlan(role).entries.some((e) => e.kind === 't3')
+  const canRunRole = (role) => resolveRolePlan(role).entries.length > 0
   const roleConfig = Object.fromEntries(Object.keys(ROLE_POLICY).map((role) => {
     const { policy, entries } = resolveRolePlan(role)
     return [role, {
@@ -117,6 +134,7 @@ async function main() {
     }]
   }))
   const defaultDeepEntry = resolveRolePlan('reviewRisky').entries[0]
+  const riskyChain = roleChain('reviewRisky')
   const gitDir = (() => {
     if (!args.wt) return ''
     const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
@@ -133,11 +151,15 @@ async function main() {
   }
   const host = {
     scripts: __dirname,
-    primary: t3.model('reviewPrimary').id,
-    deep: defaultDeepEntry ? defaultDeepEntry.model.id : CODEX_JUDGE.id,
-    deepFallback: CODEX_JUDGE.id,
-    risky: t3.model('reviewRisky').label,
+    primary: reviewChain[0]?.id || '',
+    deep: defaultDeepEntry ? defaultDeepEntry.model.id : (riskyChain[0]?.id || ''),
+    deepFallback: riskyChain[1]?.id || '',
+    riskyId: RISKY_PRIMARY.id,
+    risky: (riskyChain[0] || t3.model('reviewRisky')).label,
+    allowedModels: allowed.active ? allowed.canonical : '',
+    singleModel: allowed.single ? { id: allowed.single.id, label: allowed.single.label, key: allowed.single.key } : null,
     canRunRoleInT3,
+    canRunRole,
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
     readJson,
@@ -205,6 +227,12 @@ async function main() {
     for (let idx = 0; idx < entries.length; idx++) {
       const entry = entries[idx]
       const { model: m, t3Target } = entry
+      const refusal = t3.modelRefusal(m.id, process.env, args.models)
+      if (refusal) {
+        // The workflow reports only that the step was interrupted.
+        console.error(`${label}: ${refusal}`)
+        throw new Error(`${label} returned no usable result\n${refusal}`)
+      }
       const isClaude = m.driver === 'claudeAgent'
       const hasFallback = idx + 1 < entries.length
       let fellBack = false
@@ -230,6 +258,7 @@ async function main() {
               cwd: args.wt,
               readOnly,
               mode,
+              allowedModels: args.models,
               timeoutMs: 3 * 3600000,
               onCancelRegister: (cancel) => {
                 const fn = (sig) => { signaled = true; return cancel(`interrupted by ${sig}`) }

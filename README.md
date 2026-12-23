@@ -67,6 +67,8 @@ jq -n --arg wt "$PWD" \
 
 When the extra review should use Opus if available, run the Codex launcher with `"opusFirst": true`. It adds an independent `reviewRisky` (Opus) review and automatically uses Astra if Claude reports an exhausted usage limit. The review record names the model that answered. Use the Codex launcher from the start for this fallback, since Claude Code's native workflow can pause outside the script when its usage runs out.
 
+To restrict a run to specific `models.json` keys or IDs, pass `"models": ["opus"]` (or `"sol,opus"`) or export `AGENT_WORKFLOWS_ALLOWED_MODELS=opus`. When both are set, their intersection applies so a workflow call can narrow a session lock but never widen it. Roles reroute within the allowlist, refuse every other model (in T3 Code, on standalone CLIs, and on reported `executedModel`), and never fall back outside it; when locked to one model, `deep: true` runs a second fresh context on that model. Non-Codex models in the Codex launcher require T3 Code; native Claude Code requires Opus and cannot read env before its first step, so pass `models` there.
+
 See [`delivery-loop/SKILL.md#review`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#review) for arguments, review selection, finding dispositions, and publication rules.
 
 ## Skills
@@ -152,7 +154,7 @@ Keep these logs private and remove them when no longer needed.
 - [`scripts/codex-review.js`](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
 - After a PR already has a `Clean head: <sha> from <base>` and a small CI, lint or bot fix or a merge of the default branch into a PR that targets it moves `HEAD`, run `node scripts/codex-review.js <base> --since <clean head> --pr <n> --done "<outcomes>"`. For a base merge it reviews and counts only what the conflict resolution changed from Git's automatic merge; a plain merge needs no review. Clean deltas (`<=200` cumulative non-test lines from the original clean head, no P0/P1 blockers) advance `Clean head:` in place without spending the 2-blocker repair budget, including terminal verification of a fix after two blocker follow-ups. Unchanged trees after a blocker, larger cumulative deltas, rebases, merges into stacked PRs or of anything not on the base, retargets or a 3rd blocker-bearing follow-up leave `Clean head:` unadvanced.
 - For a design or approach check, start with `node scripts/codex-review.js <base> --approach --done "<brief>"` on a clean checkout when the host permits standalone reviewers. Include a proposed design in the brief or commit the change locally. The `reviewRisky` model (Opus) runs first. Only a structured Opus error reporting a usage limit sends the same brief to Astra. Each reviewer has five minutes by default, configurable with `--approach-timeout <seconds>`. A timeout, generic HTTP 429, log output or an unknown error leaves the check incomplete. Name the returned `reviewer` and summarize the `approach` outside the PR's review section. Keep any example review markers quoted. The independent review is still required.
-- Both hosts run `reviewPrimary` (Sol) first; `--opus-first` remains available for explicit Opus-first CLI runs (with Astra fallback on usage limit).
+- Both hosts run `reviewPrimary` (Sol) first; `--opus-first` remains available for explicit Opus-first CLI runs (with Astra fallback on usage limit). `--models <list>` (and `AGENT_WORKFLOWS_ALLOWED_MODELS`) restricts and reroutes reviews to the listed models with no fallback outside them, alone or with `--approach`.
 - Exit `75` means the detached worker is still active. Repeat the same command to collect its output. The cache includes the outcomes.
 - Use `converge-pr` for delivery, including small PRs.
 
@@ -162,7 +164,7 @@ Keep these logs private and remove them when no longer needed.
 <summary>Idle worktree reuse and Linux I/O benchmark</summary>
 
 - Independent reviews keep one idle detached worktree per repository at `<git-common-dir>/codex-review-idle`. The next review moves it into its own directory and switches to the requested commit, leaving unchanged files in place. Concurrent reviews get separate checkouts; if reuse fails or the checkout contains extra or modified files, the reviewer gets a fresh checkout.
-- Codex runs with `--ephemeral`; the review script keeps its logs and structured results under `<git-common-dir>/codex-review/`, `opus-review/` or `approach-review/`.
+- Codex runs with `--ephemeral`; the review script keeps its logs and structured results under `<git-common-dir>/codex-review/`, `opus-review/` or `approach-review/` (suffixed with a short hash of the allowlist when `--models` or `AGENT_WORKFLOWS_ALLOWED_MODELS` is set).
 - Reclaim the space between reviews with:
 
   ```bash

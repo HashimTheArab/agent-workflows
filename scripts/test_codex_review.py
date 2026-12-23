@@ -67,7 +67,7 @@ class CodexReviewTest(unittest.TestCase):
         for name, text in (("codex", CODEX), ("claude", CLAUDE), ("gh", GH)):
             (bin_ / name).write_text(text)
             (bin_ / name).chmod(0o755)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith("T3_ACP_MCP_")}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
         self.env = {**base_env, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "FAKE": str(self.fake),
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
@@ -450,6 +450,70 @@ echo "$c"'''))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(LAST["id"], json.loads(r.stdout)["reviewer"])
         self.assertEqual((self.fake / "models").read_text().splitlines(), [LAST["id"]])
+
+    def test_models_lock_reroutes_and_never_falls_back_outside_allowlist(self) -> None:
+        limit = "You've hit your weekly Opus usage limit"
+        (self.fake / "claude-fails").write_text(limit)
+        # An Astra answer cached by --opus-first must not satisfy --models opus.
+        self.assertIn(LAST["id"], json.loads(self.review("--opus-first").stdout)["reviewer"])
+        for args in ((), ("--opus-first",), ("--approach", "--done", "goal")):
+            with self.subTest(args=args):
+                r = self.review("--models", "opus", *args)
+                self.assertEqual(r.returncode, 3, r.stdout)
+                self.assertIn("no allowed fallback remains", r.stderr)
+        self.assertEqual((self.fake / "models").read_text().splitlines(), [LAST["id"]])
+        (self.fake / "claude-fails").unlink()
+        r = self.review("--models", "opus")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["model"], RISKY["id"])
+        self.assertEqual(len(self.calls()), 1)
+        # Restricted runs use an allowlist-hashed directory, isolated from unrestricted codex-review/.
+        self.assertTrue(list((self.wt / ".git").glob("codex-review-*/*/out")))
+        # Generic single-model locks work for non-Opus models too (e.g. astra).
+        r_astra = self.review("--models", "astra")
+        self.assertEqual(r_astra.returncode, 0, r_astra.stderr)
+        self.assertEqual(json.loads(r_astra.stdout)["model"], LAST["id"])
+
+    def test_allowed_models_reroute_intersect_and_reject_invalid_lists(self) -> None:
+        # Exporting AGENT_WORKFLOWS_ALLOWED_MODELS=opus reroutes codex-review directly to Opus without --opus-first.
+        self.env["AGENT_WORKFLOWS_ALLOWED_MODELS"] = "opus"
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["model"], RISKY["id"])
+        self.assertEqual((len(self.calls()), len(self.claude_calls())), (0, 1))
+        # Narrowing or matching intersects cleanly; trying to widen the session lock fails closed.
+        self.assertEqual(self.review("--models", "sol,opus").returncode, 0)
+        widen = self.review("--models", "sol")
+        self.assertEqual(widen.returncode, 2)
+        self.assertIn("no allowed models remain", widen.stderr)
+        # Unknown or blank allowlists fail closed before launching any CLI.
+        for bad in ("opsu", "opus,opsu", ",", "   "):
+            with self.subTest(bad=bad):
+                self.env["AGENT_WORKFLOWS_ALLOWED_MODELS"] = bad
+                r_bad = self.review()
+                self.assertEqual(r_bad.returncode, 2)
+                self.assertIn("invalid model allowlist", r_bad.stderr)
+        self.env.pop("AGENT_WORKFLOWS_ALLOWED_MODELS", None)
+        self.assertEqual(self.review("--models", "").returncode, 2)
+        self.assertEqual(self.review("--models", "opsu").returncode, 2)
+        self.assertEqual((len(self.calls()), len(self.claude_calls())), (0, 1))
+
+    def test_allowed_models_stop_a_fallback_and_a_cached_fallback(self) -> None:
+        (self.fake / "claude-fails").write_text("usage limit")
+        self.assertIn(LAST["id"], json.loads(self.review("--opus-first").stdout)["reviewer"])
+        self.env["AGENT_WORKFLOWS_ALLOWED_MODELS"] = "opus"
+        r = self.review("--opus-first")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("no allowed fallback remains", r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        # A Claude fallback is prevented when locked to Sol.
+        self.env["AGENT_WORKFLOWS_ALLOWED_MODELS"] = "sol"
+        (self.fake / "limit").write_text("You've hit your usage limit.")
+        before = len(self.claude_calls())
+        r = self.review()
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("no allowed fallback remains", r.stderr)
+        self.assertEqual(len(self.claude_calls()), before)
 
     def test_review_uses_astra_after_both_usage_limits(self) -> None:
         (self.fake / "limit").write_text("You've hit your usage limit.")

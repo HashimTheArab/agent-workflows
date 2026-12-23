@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-// codex-review <base> [--done <outcomes>] [--approach | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
+// codex-review <base> [--done <outcomes>] [--approach | --opus-first] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]
 // Review the pushed, clean HEAD with models.json's reviewPrimary or, with --opus-first, reviewRisky. Only usage limits
-// trigger a fallback along reviewFallback. Prints {head, base, since, evidence, reviewer, risky, risk, counted, findings};
+// trigger a fallback along reviewFallback. --models <list> and AGENT_WORKFLOWS_ALLOWED_MODELS restrict and reroute the
+// review chain to the allowed models (intersected when both are set), with no fallback outside the allowlist.
+// Prints {head, base, since, evidence, reviewer, risky, risk, counted, findings};
 // --approach checks a clean local commit with reviewRisky (quota-only fallback to the last reviewFallback model) and
 // prints {head, base, reviewer, approach}. --since and --pr also include handoff and beforeReply;
 // reviewer names the one that ran, and counted leaves out only non-correctness P3s. --since reviews only what changed after that commit.
@@ -90,13 +92,13 @@ function acquire(file) {
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
-  if (['--since', '--pr', '--wait', '--now', '--done', '--approach-timeout', '--prior-blockers'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
+  if (['--since', '--pr', '--wait', '--now', '--done', '--approach-timeout', '--prior-blockers', '--models'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
   else if (a[i] === '--approach') o.approach = true
   else if (a[i] === '--opus-first') o.opusFirst = true
   else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
-if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
 const rawWait = '--wait' in o ? (String(o['--wait']).trim() ? Number(o['--wait']) : NaN) : 540
 if (!Number.isFinite(rawWait) || rawWait < 0) die(2, `invalid --wait: ${o['--wait']}`)
 if ('--pr' in o) prApiTarget(o['--pr'])
@@ -111,6 +113,14 @@ if (o.approach) {
   if (!done.length || '--pr' in o || '--since' in o || o.last) die(2, '--approach requires --done and cannot record or re-review a PR')
   o.opusFirst = true
 }
+const modelsSpec = '--models' in o ? o['--models'] : undefined
+const allowed = t3.effectiveAllowedModels(modelsSpec)
+if (allowed.active && allowed.error) die(2, allowed.error)
+const defaultChain = o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]
+const chain = t3.filterChain(defaultChain, allowed)
+if (!chain.length) die(2, 'no allowed review models available')
+const startupRefusal = t3.modelRefusal(chain[0].id, process.env, modelsSpec)
+if (startupRefusal) die(2, startupRefusal)
 if (o.last && o['--since']) die(2, '--last cannot be combined with --since')
 if ((o['--pr'] || '--done' in o) && !done.length) die(2, 'supply the current request with --done before recording a review')
 const root = git('rev-parse', '--show-toplevel')
@@ -215,7 +225,11 @@ const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 const request = (done.length || promptPriorBlockers.length)
   ? require('node:crypto').createHash('sha256').update(JSON.stringify([done, promptPriorBlockers])).digest('hex')
   : ''
-const dir = path.join(common, o.approach ? 'approach-review' : o.opusFirst ? 'opus-review' : 'codex-review', [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
+const allowHash = allowed.active
+  ? require('node:crypto').createHash('sha256').update(allowed.canonical).digest('hex').slice(0, 8)
+  : ''
+const dirBase = o.approach ? 'approach-review' : o.opusFirst ? 'opus-review' : 'codex-review'
+const dir = path.join(common, allowHash ? `${dirBase}-${allowHash}` : dirBase, [head, base, since, request].filter(Boolean).map((s) => s.slice(0, 12)).join('-'))
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
@@ -335,6 +349,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
         readOnly: true,
         // Safe only here because codex-review runs inside its own detached git worktree and checks treeClean() + parent status.
         allowSharedFallback: true,
+        allowedModels: modelsSpec,
         timeoutMs: processDeadline.timeout,
         validate: (v) => Boolean(usable(v)),
         onCancelRegister: (cancel) => {
@@ -365,16 +380,32 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (!treeClean() || parent.status !== 0 || !parent.stdout.startsWith(`# branch.oid ${head}\n`) || /^[^#]/m.test(parent.stdout)) {
       return { result: null, timedOut: res.timedOut, limited: false, unsettled: res.settled === false }
     }
+    if (res.status === 'refused') {
+      return { result: null, timedOut: false, limited: false, refused: res.error || 'model refused', unsettled: false }
+    }
     if (res.ok && res.result) {
+      const executed = res.raw?.executedModel || res.raw?.model || target.model
+      const execRefusal = t3.modelRefusal(executed, process.env, modelsSpec)
+      if (execRefusal) {
+        return { result: null, timedOut: false, limited: false, refused: execRefusal, unsettled: false }
+      }
       fs.writeFileSync(answer, JSON.stringify(res.result))
-      return { result: res.result, model: res.raw?.executedModel || res.raw?.model || target.model, timedOut: false, limited: false, unsettled: false }
+      return { result: res.result, model: executed, timedOut: false, limited: false, unsettled: false }
     }
     const limited = !res.timedOut && res.status !== 'completed' && res.settled !== false && (claude
       ? ['failed', 'error'].includes(res.status) && isClaudeUsageLimit(res.text || res.error)
       : limit.test(res.text || res.error || ''))
     return { result: null, timedOut: Boolean(res.timedOut), limited, unsettled: res.settled === false }
   }
+  // The first model was checked at startup; this stops a fallback to a disallowed one.
+  const refuse = (m, name) => {
+    const refused = t3.modelRefusal(m.id, process.env, modelsSpec)
+    if (refused) fs.writeFileSync(at(`${name}.log`), `${refused}\n`)
+    return refused && { result: null, timedOut: false, limited: false, refused }
+  }
   const codex = async (m, name) => {
+    const refused = refuse(m, name)
+    if (refused) return refused
     const viaT3 = await runViaT3(m, name)
     if (viaT3) return viaT3
     const answer = at(`${name}.json`)
@@ -387,6 +418,8 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     return { result, timedOut: timedOut(c), limited: !result && limit.test(read(at(`${name}.log`))) }
   }
   const opus = async (m) => {
+    const refused = refuse(m, 'claude')
+    if (refused) return refused
     const viaT3 = await runViaT3(m, 'claude')
     if (viaT3) return viaT3
     // In the same detached copy, it sees nothing of the other reviewer's work. --restricted drops the caller's settings,
@@ -402,37 +435,69 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     const limited = !c.error && !c.signal && response?.is_error === true && isClaudeUsageLimit(response.result)
     return { result, timedOut: timedOut(c), limited }
   }
-  const primary = o.opusFirst ? await opus(RISKY) : await codex(PRIMARY, 'codex')
-  let reviewer = o.opusFirst ? 'opus' : 'codex'
-  let review = primary
-  if (primary.limited && treeClean()) {
-    reviewer = o.opusFirst ? 'astra' : 'claude'
-    review = o.opusFirst ? await codex(LAST, reviewer) : await opus(CLAUDE)
-    if (reviewer === 'claude' && review.limited && treeClean()) {
-      reviewer = 'bothAstra'
-      review = await codex(LAST, 'astra')
-    }
+  const runModel = async (m, idx) => {
+    const name = m.driver === 'claudeAgent' ? 'claude' : m.id === PRIMARY.id ? 'codex' : m.id === LAST.id ? 'astra' : (m.key || `model${idx}`)
+    if (m.driver === 'codex') return codex(m, name)
+    if (m.driver === 'claudeAgent') return opus(m)
+    const refused = refuse(m, name)
+    if (refused) return refused
+    const viaT3 = await runViaT3(m, name)
+    if (viaT3) return viaT3
+    return { result: null, timedOut: false, limited: false, error: `${m.label} requires T3 Code` }
   }
+  const reviewerName = (m, limitedBefore) => {
+    if (!limitedBefore.length) {
+      if (m.id === PRIMARY.id) return NAMES.codex
+      if (m.id === RISKY.id) return NAMES.opus
+      return m.driver === 'codex' ? `Codex (${m.id}, ${m.effort})` : `${m.label} (${m.effort})`
+    }
+    if (!o.opusFirst && m.id === CLAUDE.id && limitedBefore.length === 1 && limitedBefore[0].id === PRIMARY.id) return NAMES.claude
+    if (o.opusFirst && m.id === LAST.id && limitedBefore.length === 1 && limitedBefore[0].id === RISKY.id) return NAMES.astra
+    if (!o.opusFirst && m.id === LAST.id && limitedBefore.length === 2 && limitedBefore[0].id === PRIMARY.id && limitedBefore[1].id === CLAUDE.id) return NAMES.bothAstra
+    const prior = limitedBefore.map((x) => (x.key ? nick(x.key) : x.label)).join(' and ')
+    const verb = limitedBefore.length > 1 ? 'were over their usage limits' : 'was over its usage limit'
+    return m.driver === 'codex' ? `Codex (${m.id}, ${m.effort}, ${prior} ${verb})` : `${m.label} (${m.effort}; ${prior} ${verb})`
+  }
+  let activeModel = chain[0], review = null, limitedModels = []
+  for (let idx = 0; idx < chain.length; idx++) {
+    activeModel = chain[idx]
+    review = await runModel(activeModel, idx)
+    if (review.result || !review.limited || !treeClean()) break
+    if (idx + 1 < chain.length) limitedModels.push(activeModel)
+  }
+  const executedEntry = review.model && review.model !== activeModel.id ? (t3.findModel(review.model) || { ...activeModel, id: review.model, label: review.model, key: '' }) : activeModel
+  const label = reviewerName(executedEntry, limitedModels)
   const r = review.result
   if (!review.unsettled && (!r || !treeClean() || !moveTree(tree, idle))) removeTree()
   if (review.timedOut && (o.approach || t3.isAvailable())) {
     // The caller can report failure while a late launcher still owes us a task id.
     process.exitCode = 3
-    console.error(o.approach ? `${NAMES[reviewer]} timed out after ${approachTimeout}s: ${dir}` : `no usable review: ${dir}`)
+    const priorLim = limitedModels.length ? `${limitedModels.map((m) => (m.key ? nick(m.key) : m.label)).join(' and ')} ${limitedModels.length > 1 ? 'were over their usage limits' : 'was over its usage limit'}, fallback timed out` : ''
+    console.error(o.approach ? `${label} timed out after ${approachTimeout}s: ${dir}` : `no usable review${priorLim ? ` (${priorLim})` : ''}: ${dir}`)
     if (t3.isAvailable()) fs.writeFileSync(at('timed_out'), '3')
     return
   }
-  if (!r) die(3, `no usable review${primary.limited ? ` (${nick(o.opusFirst ? reviewRisky : reviewPrimary)} was over its usage limit, ${reviewer === 'bothAstra' ? `${nick(CLAUDE_KEY)} and ${LAST_KEY}` : reviewer} also failed)` : ''}: ${dir}`)
+  if (!r && review.refused) die(3, `no usable review: ${limitedModels.length ? 'the previous reviewer was over its usage limit and ' : ''}${review.refused}: ${dir}`)
+  if (!r && review.limited && allowed.active) {
+    const names = [...limitedModels, activeModel].map((m) => (m.key ? nick(m.key) : m.label)).join(' and ')
+    die(3, `no usable review: ${names} hit usage limit and no allowed fallback remains: ${dir}`)
+  }
+  if (!r && review.error) die(3, `no usable review (${review.error}): ${dir}`)
+  if (!r) {
+    const firstLimited = limitedModels[0] || (review.limited ? activeModel : null)
+    const rest = limitedModels.length ? [...limitedModels.slice(1), activeModel].map((m) => m.key || m.label).join(' and ') : ''
+    die(3, `no usable review${firstLimited ? ` (${firstLimited.key ? nick(firstLimited.key) : firstLimited.label} was over its usage limit${rest ? `, ${rest} also failed` : ''})` : ''}: ${dir}`)
+  }
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
-    console.log(JSON.stringify({ head, base, reviewer: NAMES[reviewer], approach }))
-  } else console.log(JSON.stringify({ head, base, since, model: review.model || models.get(NAMES[reviewer]), evidence: r.evidence, reviewer: NAMES[reviewer], risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+    console.log(JSON.stringify({ head, base, reviewer: label, approach }))
+  } else console.log(JSON.stringify({ head, base, since, model: review.model || activeModel.id, evidence: r.evidence, reviewer: label, risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {
 ;(async () => {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
-const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify((o.opusFirst ? [RISKY, LAST] : [PRIMARY, CLAUDE, LAST]).map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}`
+const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify(chain.map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}${allowed.active ? ` allowed=${allowed.canonical}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
@@ -463,7 +528,7 @@ if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   if (running()) die(2, `another review is running in ${dir}`)
   for (const f of ['exit', 'exit.tmp', 'timed_out', 't3.active', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...('--models' in o ? ['--models', o['--models']] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
