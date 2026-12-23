@@ -4,7 +4,7 @@ const { execFileSync, spawnSync } = require('node:child_process')
 const { createHash, randomUUID } = require('node:crypto')
 const { join } = require('node:path')
 
-const [op, pr, head, target, base, editAt, changed, pageSize] = process.argv.slice(2)
+const [op, pr, head, target, , editAt, changed, pageSize] = process.argv.slice(2)
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim()
 const dir = git('rev-parse', '--absolute-git-dir')
 const file = join(dir, 'converge-bot-threads.json')
@@ -41,7 +41,7 @@ const fields = `nodes {
 }`
 const query = `query($id:ID!, $endCursor:String) {
   node(id:$id) { ... on PullRequest {
-    headRefOid baseRefName baseRefOid
+    headRefOid baseRefName
     commits(last:${op === 'bots' ? 20 : 1}) { nodes { commit { oid statusCheckRollup {
       contexts(first:100${op === 'bots' ? '' : ', after:$endCursor'}) {
         pageInfo { hasNextPage ${op === 'bots' ? '' : 'endCursor'} } ${fields}
@@ -69,7 +69,7 @@ function snapshot() {
   const pages = JSON.parse(run(['api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`, '-f', `id=${id}`]))
   if (!pages.length) throw new Error('empty PR response')
   const nodes = pages.map(p => p.data.node)
-  if (nodes.some(n => (n.baseRefName && n.baseRefName !== target) || (n.baseRefOid && n.baseRefOid !== base))) return null
+  if (nodes.some(n => n.baseRefName && n.baseRefName !== target)) return null
   if (nodes.some(n => n.headRefOid !== head)) {
     if (op === 'record') return null
     throw new Error('PR has not reached the reviewed head')

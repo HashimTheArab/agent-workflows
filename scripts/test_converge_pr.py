@@ -51,6 +51,7 @@ async function agent(prompt, { label, agentType, schema, model }) {
     setHead(git('rev-parse work'))
   }
   if (S.rebase === label) git('branch -f base base~1')
+  if (S.advance === label) git('branch -f base $(git -c user.name=t -c user.email=t@t commit-tree -p base -m ahead "base^{tree}")')
   if (S.retarget === label) fs.writeFileSync(path.join(S.fake, 'target'), 'other')
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
@@ -71,6 +72,7 @@ async function agent(prompt, { label, agentType, schema, model }) {
     }
     if (label.startsWith('publish ') && head === git('rev-parse work')) fs.writeFileSync(path.join(S.fake, 'real'), '')
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
+    r.output = r.output.trim() // as a relayed command output is
     if (label.startsWith('publish ')) {
       fs.rmSync(path.join(S.fake, 'real'), {force:true})
       const pushed = git('rev-parse work')
@@ -132,16 +134,16 @@ case "$1 $2" in
     *body*) n=$(( $(cat "$FAKE/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/views"
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
-  "repo view") case "$*" in
-    *defaultBranchRef*) jq -n --arg d "$(cat "$FAKE/default" 2>/dev/null || echo main)" '{id:"REPO_ID",defaultBranchRef:{name:$d}}' ;;
-    *) echo REPO_ID ;; esac ;;
+  "repo view") echo "GraphQL: API rate limit already exceeded" >&2; exit 4 ;;
   "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md"
              [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; } ;;
   "api -X") [ ! -f "$FAKE/edit.fail" ] || exit 1; jq -j .body > "$FAKE/body.md"
             [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; }
             date -u +%Y-%m-%dT%H:%M:%SZ ;;
   "api -i") if [ -f "$FAKE/etag.sh" ]; then sh "$FAKE/etag.sh" "$@"; fi ;;
-  "api repos/"*) target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
+  "api repos/"*/compare/*) range="${2##*/compare/}"; range="${range%%[?]*}"
+    git -C "$WT" merge-base "$(git -C "$(cat "$FAKE/fork" 2>/dev/null || echo "$WT")" rev-parse "${range%%...*}")" "${range##*...}" 2>/dev/null || echo unrelated ;;
+  "api repos/"*/pulls/*) target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
     if [ -f "$FAKE/real" ] && [ ! -f "$FAKE/lag" ]; then h=$(git -C "$WT" rev-parse work); else h=$(cat "$FAKE/head"); fi
     [ ! -f "$FAKE/prhead" ] || h=$(cat "$FAKE/prhead")
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
@@ -154,6 +156,7 @@ case "$1 $2" in
       '{html_url: $url, node_id: "PR_ID", body: $body, base: {ref: $t, sha: $b, repo: {full_name: "o/r"}},
         head: {ref: "work", sha: $h, repo: {full_name: $hr, node_id: "REPO_ID"}}}' |
       if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
+  "api repos/"*) jq -n --arg d "$(cat "$FAKE/default" 2>/dev/null || echo main)" '{node_id: "REPO_ID", default_branch: $d}' ;;
   "auth git-credential") cat > /dev/null; echo username=x-access-token; echo password=GHTOKEN ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
@@ -269,7 +272,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", advance: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         deep_opt = args.pop("deepReview", bool(deep))
@@ -281,7 +284,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "retarget": retarget, "rebase": rebase, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home),
+            "retarget": retarget, "rebase": rebase, "advance": advance, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -803,6 +806,32 @@ signal.pause()
         self.assertIn("same worktree, head, base", resumed["result"]["handBack"])
         self.assertNotIn("deep review r1", resumed["calls"])
 
+    def test_a_base_that_moves_ahead_keeps_the_review(self) -> None:
+        finding = {"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]}
+        fix = {"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}}
+        self.size_repo()
+        for step in ("publish 1", "read bots", "write PR body"):
+            with self.subTest(step=step):
+                out = self.run_workflow([[]], base="base", advance=step, deep=finding, fixers=fix)
+                self.assertTrue(out["result"]["ready"], out["result"])
+                self.assertEqual(self.head("work"), self.head())
+        out = self.run_workflow([[]], base="base", nulls=["closure r1"], deep=finding, fixers=fix)
+        self.assertTrue(out["result"]["resume"])
+        resumed = self.run_workflow([[]], base="base", advance="fetch base", deepReview=True, body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("codex r1", resumed["calls"])
+        self.assertEqual(self.head("work"), self.head())
+
+    def test_a_checkpoint_with_spaces_at_page_edges_resumes(self) -> None:
+        self.size_repo()
+        out = self.run_workflow([[]], base="base", nulls=["closure r1"],
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "a" + " " * 20000 + "b"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["resume"])
+        resumed = self.run_workflow([[]], base="base", deepReview=True, body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("fixer r1", resumed["calls"])
+
     def test_edited_bot_evidence_invalidates_saved_disposition(self) -> None:
         self.size_repo()
         prefix = "_Major_ **Repro**\n" + "x" * 300
@@ -1202,9 +1231,9 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(self.polls(), 2)
 
-    def test_moved_base_during_check_reads_leaves_the_prior_body_intact(self) -> None:
+    def test_retarget_during_check_reads_leaves_the_prior_body_intact(self) -> None:
         moved = json.loads(self.snapshot([], []))
-        moved["data"]["node"]["baseRefOid"] = "f" * 40
+        moved["data"]["node"]["baseRefName"] = "other"
         for page in (1, 2):
             (self.fake / "n").unlink(missing_ok=True)
             for n in range(page, page + 3):
@@ -1582,7 +1611,9 @@ exec {shutil.which("git")} "$@"
         (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
         out = self.run_workflow([[]], base="base")
         self.assertEqual(seen, [])
-        self.assertEqual(self.reviews()[-1].split()[0], git(clone, 'rev-parse', 'HEAD'))
+        tip = git(clone, "rev-parse", "HEAD")
+        git(self.wt, "cat-file", "-e", tip)  # fetched
+        self.assertEqual(self.reviews()[-1].split()[0], git(self.wt, "merge-base", tip, "HEAD"))
 
     def test_fetch_head_base_is_the_callers(self) -> None:
         self.size_repo()
@@ -2237,7 +2268,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 6)
+        self.assertEqual(ident[0], 7)
         ident[0] = 2
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))

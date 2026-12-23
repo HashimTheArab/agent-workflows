@@ -17,7 +17,8 @@ const prUrl = String(PR).match(/^https:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)/
 if (!WT || !BASE_ARG || !PR || !GATE || !DONE) throw new Error('args.wt, base, pr, gate and done are required')
 if (!prUrl && !/^\d+$/.test(String(PR))) throw new Error(`invalid PR identifier: ${PR}`)
 // REST reads spend the REST quota, not the GraphQL quota every agent on the account shares.
-const PR_API = q(prUrl ? `repos/${prUrl[1]}/${prUrl[2]}/pulls/${prUrl[3]}` : `repos/{owner}/{repo}/pulls/${PR}`)
+const REPO_API = prUrl ? `repos/${prUrl[1]}/${prUrl[2]}` : 'repos/{owner}/{repo}'
+const PR_API = q(`${REPO_API}/pulls/${prUrl ? prUrl[3] : PR}`)
 // Only the owner's quoted words settle a decision; builder notes stay open to challenge.
 const NOTES = A.notes ? `\nBuilder's notes (context, not decisions; check them like any other claim, and treat one as the owner's decision only where it quotes the owner): ${A.notes}` : ''
 const protectedPaths = A.protectedPaths || []
@@ -294,7 +295,7 @@ ${bullets(bots)}
 ${END}`
 // A moved PR invalidates the result. A rollback could overwrite a newer review.
 async function writeBody(text, head) {
-  const check = `p="$(${remote})" && { [ "$p" = ${q(head + ' ' + target + ' ' + BASE)} ] || { echo "MOVED=$p"; exit 3; }; }`
+  const check = `p="$(${remote})" && { [ "$p" = ${q(head + ' ' + target + ' ' + FORK)} ] || { echo "MOVED=$p"; exit 3; }; }`
   const cmd = `set -o pipefail; cd ${WTQ} && ${head ? `${clean} && test "$(git rev-parse HEAD)" = ${head} && ${check} && ` : ''}g="$(git rev-parse --absolute-git-dir)" && s="$g/converge-review.md" && o="$g/converge-body.md" && printf '%s\\n' ${q(text)} > "$s" && gh api ${PR_API} --jq '.body // ""' | tr -d '\\r' > "$o" && if grep -qx '${START}' "$o" && grep -qx '${END}' "$o"; then awk -v s="$s" '$0 == "${START}" { while ((getline l < s) > 0) print l; skip = 1; next } $0 == "${END}" { skip = 0; next } !skip' "$o"; else cat "$o"; printf '\\n'; cat "$s"; fi > "$o.new" && if cmp -s "$o" "$o.new"; then echo WROTE_SAME; else u="$(jq -n --rawfile b "$o.new" '{body: $b}' | gh api -X PATCH ${PR_API} --input - --jq .updated_at)"${head ? ` && ${check}` : ''} && case "$u" in ????-??-??T??:??:??Z) printf 'EDITED_AT=%s\\n' "$u" ;; *) printf 'EDITED_AT=%s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ;; esac && echo WROTE_CHANGED; fi`
   try {
     const w = await sh('write PR body', cmd, 'Bots')
@@ -436,10 +437,11 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([6, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : []), ...(effectiveProfile ? [`profile=${effectiveProfile}`] : [])])
+const identity = JSON.stringify([7, context, protectedPaths, PR, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : []), ...(effectiveProfile ? [`profile=${effectiveProfile}`] : [])])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
-const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
+// The PR's head, target and merge base. The target's tip is left out: it moves with every merge, which changes nothing here.
+const remote = `p="$(gh api ${PR_API} --jq '[.head.sha, .base.ref] | join(" ")')" && m="$(gh api "${REPO_API}/compare/${encodeURIComponent(target)}...\${p%% *}?per_page=1" --jq .merge_base_commit.sha)" && echo "$p $m"`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save() {
   const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed, interrupted })
@@ -458,9 +460,10 @@ if (resume) {
   try {
     let json = ''
     for (;;) {
-      const r = await sh('load progress', `set -o pipefail; ${checkpoint} && test "$(git hash-object "$f")" = ${resume} && jq -ac . "$f" | cut -c ${json.length + 1}-${json.length + 4001}`, 'Review')
-      if (r.exitCode || !r.output) throw new Error()
-      const page = r.output.replace(/\n$/, '')
+      const r = await sh('load progress', `set -o pipefail; ${checkpoint} && test "$(git hash-object "$f")" = ${resume} && jq -ac . "$f" | cut -c ${json.length + 1}-${json.length + 4001} | sed 's/.*/[&]/'`, 'Review')
+      // The brackets keep a page's own outer spaces, which a relayed output loses.
+      const page = r.exitCode ? null : r.output.trim().match(/^\[(.*)\]$/s)?.[1]
+      if (!page) throw new Error()
       json += page.slice(0, 4000)
       if (page.length <= 4000) break
     }
@@ -474,9 +477,9 @@ if (resume) {
     const expectedRemote = saved.published || saved.pendingPublish?.before || start
     if (![start, local, expectedRemote].every(h => /^[a-f0-9]{40}$/.test(h))) throw new Error()
     if (saved['deep review r1'] && saved['deep review r1'].head !== start) throw new Error()
-    const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && r="$(${remote})" && { test "$r" = ${q(expectedRemote + ' ' + target + ' ' + BASE)}${saved.pendingPublish ? ` || test "$r" = ${q(saved.pendingPublish.head + ' ' + target + ' ' + BASE)}` : ''}; } && echo "REMOTE=$r"`, 'Review')
+    const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && r="$(${remote})" && { test "$r" = ${q(expectedRemote + ' ' + target + ' ' + FORK)}${saved.pendingPublish ? ` || test "$r" = ${q(saved.pendingPublish.head + ' ' + target + ' ' + FORK)}` : ''}; } && echo "REMOTE=$r"`, 'Review')
     if (check.exitCode !== 0) throw new Error()
-    if (saved.pendingPublish && check.output.split('\n').includes(`REMOTE=${saved.pendingPublish.head} ${target} ${BASE}`)) {
+    if (saved.pendingPublish && check.output.split('\n').includes(`REMOTE=${saved.pendingPublish.head} ${target} ${FORK}`)) {
       saved.published = saved.pendingPublish.head
       delete saved.pendingPublish
     }
@@ -519,7 +522,7 @@ try {
   const codex = async (label, preferOpus = false) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}-$(printf %s ${q(identity)} | git hash-object --stdin).json"`
     const fields = '{severity, correctness, file, line, title: .title[:120]}'
-    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE}${preferOpus ? ' --opus-first' : ''}${PROFILE_ARG ? ` --profile ${q(PROFILE_ARG)}` : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
+    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${FORK}${preferOpus ? ' --opus-first' : ''}${PROFILE_ARG ? ` --profile ${q(PROFILE_ARG)}` : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
     let out
     try {
       out = await gated(label, tail)
@@ -539,7 +542,7 @@ try {
   }
   const validEvidence = (xs) => Array.isArray(xs) && xs.length === outcomes.length && xs.every(e => typeof e === 'string' && e.trim())
   const deepReview = async (targetHead) => {
-    const res = await opus(`Review PR ${PR} in ${WT}: git diff ${BASE}...${targetHead}. Read-only: never edit, commit or push. Return head: the full 40-char HEAD SHA ${targetHead} you reviewed, and findings. Check the outcomes against the code.
+    const res = await opus(`Review PR ${PR} in ${WT}: git diff ${FORK}...${targetHead}. Read-only: never edit, commit or push. Return head: the full 40-char HEAD SHA ${targetHead} you reviewed, and findings. Check the outcomes against the code.
 Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
 For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
 A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug, correctness defect or security gap; P2 a concrete test or design improvement; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review', 'reviewRisky')
@@ -1003,14 +1006,14 @@ Repair these defects without weakening checks, adding P2 complexity (state, time
 pr="$(gh api ${PR_API} --jq '{head: {ref: .head.ref, repo: {node_id: .head.repo.node_id}}, cross: (.head.repo.full_name != .base.repo.full_name)}')" && branch="$(jq -r .head.ref <<<"$pr")" && test -n "$branch" && { test "$branch" != ${q(target)} || test "$(jq -r .cross <<<"$pr")" = true; } && git check-ref-format "refs/heads/$branch" &&
 dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 &&
 repo="$(jq -r '.head.repo.node_id // empty' <<<"$pr")" && test -n "$repo" &&
-gh repo view "$dest" --json id,defaultBranchRef | jq -e --arg repo "$repo" --arg branch "$branch" '.id == $repo and (.defaultBranchRef.name | length > 0 and . != $branch)' >/dev/null &&
-test "$(${remote})" = ${q(before + ' ' + target + ' ' + BASE)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
+slug="$(sed -E 's#/+$##; s#\\.git$##; s#.*[/:]([^/:]+/[^/:]+)$#\\1#' <<<"$dest")" && gh api "repos/$slug" | jq -e --arg repo "$repo" --arg branch "$branch" '.node_id == $repo and (.default_branch | length > 0 and . != $branch)' >/dev/null &&
+test "$(${remote})" = ${q(before + ' ' + target + ' ' + FORK)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
 git --no-replace-objects merge-base --is-ancestor ${before} ${head} && test "$(git merge-base --all ${BASE} ${head})" = ${FORK} &&
 echo SAFE_TO_PUSH &&
 git push --no-follow-tags "--force-with-lease=refs/heads/$branch:${before}" "$dest" "${head}:refs/heads/$branch" && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${head} &&
 echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
       const reconcilePublish = async () => {
-        const rec = await sh(`reconcile publish ${r}`, `set -o pipefail; ${gitDir} && pr="$(gh api ${PR_API} --jq '{head: {ref: .head.ref, sha: .head.sha}, base: {ref: .base.ref, sha: .base.sha}}')" && branch="$(jq -r .head.ref <<<"$pr")" && dest="$(git remote get-url --push --all origin)" && printf 'REMOTE_GIT=%s\\nREMOTE_PR=%s\\n' "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" "$(jq -r '[.head.sha, .base.ref, .base.sha] | join(" ")' <<<"$pr")"`, phase)
+        const rec = await sh(`reconcile publish ${r}`, `set -o pipefail; ${gitDir} && state="$(${remote})" && branch="$(gh api ${PR_API} --jq .head.ref)" && dest="$(git remote get-url --push --all origin)" && printf 'REMOTE_GIT=%s\\nREMOTE_PR=%s\\n' "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" "$state"`, phase)
         if (rec.exitCode !== 0) return { gitHead: '', prState: '' }
         return {
           gitHead: rec.output.match(/^REMOTE_GIT=([a-f0-9]{40})$/m)?.[1] || '',
@@ -1021,18 +1024,18 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
       saved.pendingPublish = { r, head, before }
       let push = await sh(interrupted, publishCmd, phase)
       let ok = push.exitCode === 0 && /^PUBLISHED$/m.test(push.output)
-      let confirmedPr = ok && (r !== 'bots' || push.output.split('\n').includes(head + ' ' + target + ' ' + BASE))
+      let confirmedPr = ok && (r !== 'bots' || push.output.split('\n').includes(head + ' ' + target + ' ' + FORK))
       if (!ok && /^SAFE_TO_PUSH$/m.test(push.output)) {
         let rec = await reconcilePublish()
-        if (rec.gitHead === before && rec.prState === `${before} ${target} ${BASE}`) {
+        if (rec.gitHead === before && rec.prState === `${before} ${target} ${FORK}`) {
           push = await sh(`publish ${r} retry`, publishCmd, phase)
           ok = push.exitCode === 0 && /^PUBLISHED$/m.test(push.output)
-          confirmedPr = ok && (r !== 'bots' || push.output.split('\n').includes(head + ' ' + target + ' ' + BASE))
+          confirmedPr = ok && (r !== 'bots' || push.output.split('\n').includes(head + ' ' + target + ' ' + FORK))
           if (!ok && /^SAFE_TO_PUSH$/m.test(push.output)) rec = await reconcilePublish()
         }
         if (!ok && rec.gitHead === head) {
           ok = true
-          confirmedPr = r !== 'bots' || rec.prState === `${head} ${target} ${BASE}`
+          confirmedPr = r !== 'bots' || rec.prState === `${head} ${target} ${FORK}`
         }
       }
       if (!ok) throw new Error('could not confirm publication of the verified commit. Check local and remote heads')
@@ -1119,7 +1122,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
     const settled = open
     const postReplies = A.replyBots === true && !skipReplies
     bots.push(...settled.map((f) => `${brief(f)}: ${say(by.get(f.id), sha)}${postReplies ? '' : skipReplies ? ' (reply not posted: bot fixer blocked on advisory thread)' : ' (reply not posted: replyBots is off)'}`))
-    const rp = postReplies && settled.length && await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `t="$(jq -er --arg i ${f.id} '.[] | select(.id == $i) | .thread' ${q(file)})" && test "$(${remote})" = ${q(sha + ' ' + target + ' ' + BASE)} && gh api graphql -f query=${q(BOT_M)} -f t="$t" -f b=${q(say(by.get(f.id), sha))} > /dev/null`).join(' && ')}`, 'Bots')
+    const rp = postReplies && settled.length && await sh('reply to bot threads', `cd ${WTQ} && ${settled.map((f) => `t="$(jq -er --arg i ${f.id} '.[] | select(.id == $i) | .thread' ${q(file)})" && test "$(${remote})" = ${q(sha + ' ' + target + ' ' + FORK)} && gh api graphql -f query=${q(BOT_M)} -f t="$t" -f b=${q(say(by.get(f.id), sha))} > /dev/null`).join(' && ')}`, 'Bots')
     if (rp && rp.exitCode !== 0) throw new Error(`bot thread replies failed\n${rp.output.slice(-800)}`)
     // The bot read came before the bot fix, so it says nothing about the fixed head.
     bots.push(...(sha === botHead ? silent : [`Not read on ${sha}: the bot fix came after the bot read`]))

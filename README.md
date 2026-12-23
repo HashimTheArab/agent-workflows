@@ -145,7 +145,7 @@ Keep these logs private and remove them when no longer needed.
 
 - A `Resume:` marker in the PR body identifies a private checkpoint in the worktree's Git directory.
 - Restore access and rerun with the same arguments and checkout once GitHub shows the pushed head.
-- Changed inputs, base commits, or unexpected head changes require reconciliation. Without a matching checkpoint, spent rounds stay spent.
+- Changed inputs, a new merge base, or unexpected head changes require reconciliation. Without a matching checkpoint, spent rounds stay spent.
 
 </details>
 
