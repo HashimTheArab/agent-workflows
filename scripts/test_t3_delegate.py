@@ -342,7 +342,7 @@ const t3 = require({json.dumps(str(T3_MOD))})
                 self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [m["id"] for m, ok in ((PRIMARY, sol), (RISKY, opus)) if ok])
                 for v in (v for v in results if not v["ok"]):
                     self.assertEqual((v["rejected"], v["settled"]), (True, True))
-                    self.assertIn("AGENT_WORKFLOWS_ALLOWED_MODELS", v["error"])
+                    self.assertTrue("allowed models" in v["error"] or "allowlist" in v["error"], v["error"])
 
     def test_omitted_models_do_not_claim_an_unlisted_model(self) -> None:
         script = f"""
@@ -801,8 +801,8 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertIn(f"Extra review: Codex ({LAST['id']}, {LAST['effort']}, Opus was over its usage limit)", result["handoff"])
         self.assertIn(f"{LAST['id']}, {LAST['effort']}, Opus was over its usage limit", (self.fake / "body.md").read_text())
 
-    def test_opus_only_converge_runs_every_step_on_opus(self) -> None:
-        args = {**self.require_fix(), "opusOnly": True, "deep": True}
+    def test_models_lock_converge_runs_every_step_on_single_model(self) -> None:
+        args = {**self.require_fix(), "models": ["opus"], "deep": True}
         self.without_clis()
         self.env["AGENT_WORKFLOWS_ALLOWED_MODELS"] = "opus"
         answer = json.loads((self.fake / "answer.json").read_text())
@@ -824,10 +824,10 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         titles = {c["title"].removeprefix("converge-pr: ") for c in self.t3_calls()}
         self.assertLessEqual({"deep review r1", "fixer r1", "closure r1", "arbiter C1.2"}, titles)
         self.assertEqual({c["target"]["model"] for c in self.t3_calls()}, {RISKY["id"]})
-        self.assertIn("the extra review is a second Opus run", (self.fake / "body.md").read_text())
+        self.assertIn("the extra review is a second run of the same model", (self.fake / "body.md").read_text())
 
-    def test_opus_only_converge_stops_on_a_usage_limit(self) -> None:
-        args = {**self.prepare_workflow(), "opusOnly": True, "deep": False}
+    def test_models_lock_converge_stops_on_a_usage_limit(self) -> None:
+        args = {**self.prepare_workflow(), "models": ["opus"], "deep": False}
         (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
@@ -835,14 +835,14 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [RISKY["id"]])
         self.assertFalse((self.fake / "cli-called").exists())
 
-    def test_opus_only_converge_retries_other_failures_once(self) -> None:
-        args = {**self.prepare_workflow(), "opusOnly": True, "deep": False}
+    def test_models_lock_converge_retries_other_failures_once(self) -> None:
+        args = {**self.prepare_workflow(), "models": ["opus"], "deep": False}
         (self.fake / f"limit-{RISKY['id']}").write_text("internal server error")
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
         self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [RISKY["id"]] * 2)
 
-    def test_allowed_models_stop_the_converge_fallback_to_astra(self) -> None:
+    def test_allowed_models_stop_the_converge_fallback_to_astra_and_block_widening(self) -> None:
         args = self.prepare_workflow()
         self.env["AGENT_WORKFLOWS_ALLOWED_MODELS"] = "sol,opus"
         (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
@@ -850,6 +850,13 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
         self.assertEqual({c["target"]["model"] for c in self.t3_calls()}, {PRIMARY["id"], RISKY["id"]})
         self.assertFalse((self.fake / "cli-called").exists())
+        # Workflow models arg cannot widen a stricter AGENT_WORKFLOWS_ALLOWED_MODELS session lock.
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        self.env["AGENT_WORKFLOWS_ALLOWED_MODELS"] = "opus"
+        r_widen = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "models": ["sol"]}), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_widen.returncode, 2, r_widen.stderr + r_widen.stdout)
+        self.assertIn("no allowed models remain", r_widen.stderr)
+        self.assertEqual(self.t3_calls(), [])
 
     def test_opus_first_converge_hands_back_on_other_claude_failure(self) -> None:
         args = {**self.prepare_workflow(), "opusFirst": True}

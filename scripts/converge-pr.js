@@ -22,9 +22,6 @@ const ROLE_POLICY = {
   arbiter: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
   closure: { mode: 'isolated-worktree', t3Role: 'review', readOnly: false, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
 }
-// Under opusOnly every role has this one model and no fallback; arbiter and closure judge.
-const OPUS_ONLY = t3.PROFILES['opus-only']
-const opusOnlyChain = (role) => [t3.MODELS[OPUS_ONLY[role] || OPUS_ONLY.judge]]
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -79,7 +76,8 @@ async function runShell(label, cmd) {
 
 async function main() {
   const args = JSON.parse(fs.readFileSync(0, 'utf8'))
-  const opusOnly = args.opusOnly === true
+  const allowed = t3.effectiveAllowedModels(args.models)
+  if (allowed.active && allowed.error) throw new Error(allowed.error)
   const source = fs.readFileSync(workflow, 'utf8').replace(/^export const meta =/, 'const meta =')
   const AsyncFunction = (async () => {}).constructor
   const run = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', 'codexHost', source)
@@ -102,7 +100,7 @@ async function main() {
     const policy = ROLE_POLICY[role]
     if (!policy) throw new Error(`Unknown semantic role: ${role}`)
     const entries = []
-    for (const m of opusOnly ? opusOnlyChain(role) : policy.chain) {
+    for (const m of t3.filterChain(policy.chain, allowed)) {
       const t3Target = resolveModelTarget(m)
       if (t3Target) {
         entries.push({ model: m, t3Target, kind: 't3' })
@@ -113,6 +111,7 @@ async function main() {
     return { policy, entries }
   }
   const canRunRoleInT3 = (role) => resolveRolePlan(role).entries.some((e) => e.kind === 't3')
+  const canRunRole = (role) => resolveRolePlan(role).entries.length > 0
   const roleConfig = Object.fromEntries(Object.keys(ROLE_POLICY).map((role) => {
     const { policy, entries } = resolveRolePlan(role)
     return [role, {
@@ -121,6 +120,8 @@ async function main() {
     }]
   }))
   const defaultDeepEntry = resolveRolePlan('reviewRisky').entries[0]
+  const reviewChain = t3.filterChain([t3.model('reviewPrimary'), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
+  const riskyChain = t3.filterChain(ROLE_POLICY.reviewRisky.chain, allowed)
   const gitDir = (() => {
     if (!args.wt) return ''
     const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })
@@ -137,11 +138,14 @@ async function main() {
   }
   const host = {
     scripts: __dirname,
-    primary: opusOnly ? opusOnlyChain('reviewPrimary')[0].id : t3.model('reviewPrimary').id,
-    deep: defaultDeepEntry ? defaultDeepEntry.model.id : (opusOnly ? opusOnlyChain('reviewRisky')[0] : CODEX_JUDGE).id,
-    deepFallback: opusOnly ? '' : CODEX_JUDGE.id,
-    risky: t3.model('reviewRisky').label,
+    primary: reviewChain[0]?.id || '',
+    deep: defaultDeepEntry ? defaultDeepEntry.model.id : (riskyChain[0]?.id || ''),
+    deepFallback: riskyChain[1]?.id || '',
+    risky: (riskyChain[0] || t3.model('reviewRisky')).label,
+    allowedModels: allowed.active ? allowed.canonical : '',
+    singleModel: allowed.single ? { id: allowed.single.id, label: allowed.single.label, key: allowed.single.key } : null,
     canRunRoleInT3,
+    canRunRole,
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
     readJson,
@@ -209,7 +213,7 @@ async function main() {
     for (let idx = 0; idx < entries.length; idx++) {
       const entry = entries[idx]
       const { model: m, t3Target } = entry
-      const refusal = t3.modelRefusal(m.id)
+      const refusal = t3.modelRefusal(m.id, process.env, args.models)
       if (refusal) {
         // The workflow reports only that the step was interrupted.
         console.error(`${label}: ${refusal}`)
@@ -240,6 +244,7 @@ async function main() {
               cwd: args.wt,
               readOnly,
               mode,
+              allowedModels: args.models,
               timeoutMs: 3 * 3600000,
               onCancelRegister: (cancel) => {
                 const fn = (sig) => { signaled = true; return cancel(`interrupted by ${sig}`) }

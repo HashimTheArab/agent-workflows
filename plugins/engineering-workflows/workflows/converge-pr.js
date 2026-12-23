@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Review a PR against the current request, verify one batch of fixes locally and publish only checked commits',
-  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), opusFirst? (Codex-hosted extra review with Astra on Claude usage exhaustion), opusOnly? (every model step runs Opus with no fallback), replyBots?}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
+  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), opusFirst? (Codex-hosted extra review with Astra on Claude usage exhaustion), models? (allowlist of models.json keys or IDs; intersects AGENT_WORKFLOWS_ALLOWED_MODELS), replyBots?}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
   phases: [
     { title: 'Review', detail: 'one independent review, a second opinion on explicit request or prior P0/P1 findings, then up to two locally verified fix attempts' },
     { title: 'Bots', detail: 'read the review bots once on the final head; settle open threads (verifying fixes or arbitrating P0/P1 rejections); reply and resolve when replyBots is set' },
@@ -33,9 +33,24 @@ const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:revie
 const host = typeof codexHost === 'undefined' ? null : codexHost
 const opusFirst = A.opusFirst === true
 if (opusFirst && !host) throw new Error('opusFirst requires the Codex workflow launcher')
-if (A.opusOnly !== undefined && typeof A.opusOnly !== 'boolean') throw new Error('opusOnly must be a boolean')
-const opusOnly = A.opusOnly === true
-if (opusOnly && opusFirst) throw new Error('opusFirst falls back to Astra; use opusOnly with deep: true')
+let MODELS_ARG = ''
+if (A.models !== undefined) {
+  if (typeof A.models === 'string') {
+    MODELS_ARG = A.models.split(',').map((s) => s.trim()).filter(Boolean).join(',')
+  } else if (Array.isArray(A.models) && A.models.every((x) => typeof x === 'string')) {
+    MODELS_ARG = A.models.flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean).join(',')
+  } else {
+    throw new Error('models must be a non-empty string or array of model keys or IDs')
+  }
+  if (!MODELS_ARG) throw new Error('models must name at least one model key or ID')
+}
+const requestedModels = MODELS_ARG ? MODELS_ARG.split(',') : []
+if (!host && requestedModels.length && !requestedModels.some((m) => /^(?:opus|sonnet)$/i.test(m) || /claude/i.test(m))) {
+  throw new Error('native Claude Code can only run Claude models; use the Codex/T3 launcher for non-Claude models')
+}
+const nativeShellOpus = !host && requestedModels.length > 0 && requestedModels.every((m) => /opus/i.test(m))
+const singleModelLabel = host ? (host.singleModel?.label || '') : (requestedModels.length === 1 ? requestedModels[0] : '')
+if (opusFirst && singleModelLabel) throw new Error('opusFirst requires a fallback model; use deep: true with a single-model lock')
 const requestExtra = A.deep === true || opusFirst
 const DEEP = host ? host.deep : 'Opus'
 // Claude Code's native runtime cannot read files; test_models.py keeps these aliases and efforts in step with models.json.
@@ -107,7 +122,7 @@ async function sh(label, cmd, phase) {
 Run this command with the Bash tool and a 600000 ms timeout:
 ${cmd}
 Exit 75 means it is still running: run the same command again until it exits with another code. Never retry any other exit.
-Return its exit code and the last 6000 characters of its output.`, { label, ...SHELL, ...(opusOnly ? { model: JUDGE.model } : {}), schema: SH, phase }), label)
+Return its exit code and the last 6000 characters of its output.`, { label, ...SHELL, ...(nativeShellOpus ? { model: JUDGE.model } : {}), schema: SH, phase }), label)
 }
 // A shell step's output is cut to its last 6000 characters, so the initial step prints at most PAGE entries inline.
 // Host mode reads the JSON file directly from disk; native Claude mode pages remaining items under a 4500-byte budget
@@ -304,12 +319,28 @@ const result = async (extra) => {
 }
 
 
-// The host runs Claude only through T3 Code; natively only the detached reviewer needs the claude CLI or T3 Code.
-const OPUS_READY = `${host ? (host.canRunRoleInT3('execute') ? 'true' : 'false') : `command -v claude > /dev/null || node -e '
+// Verify at least one runnable provider/CLI exists for the active model policy before spending any round.
+const MODEL_PREFLIGHT = host
+  ? (host.canRunRole('execute')
+    ? (host.canRunRoleInT3('execute') ? 'true' : 'command -v codex > /dev/null || { echo "codex is not installed"; exit 1; }')
+    : `{ echo "no runnable provider or CLI for allowed models${host.allowedModels ? ` (${host.allowedModels})` : ''}"; exit 1; }`)
+  : `${nativeShellOpus ? 'command -v claude > /dev/null || ' : '( [ -z "${AGENT_WORKFLOWS_ALLOWED_MODELS:-}" ] && command -v codex > /dev/null ) || '}node -e '
+  const cp = require("node:child_process")
   const t3 = require("node:module").createRequire(process.argv[1])("./t3-delegate.js")
+  const spec = process.argv[2] || undefined
+  const allowed = t3.effectiveAllowedModels(spec)
+  if (allowed.active && allowed.error) { console.error(allowed.error); process.exit(1) }
+  const chain = t3.filterChain([t3.model("reviewPrimary"), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
+  const first = chain[0]
+  if (!first) { console.error("no allowed review model"); process.exit(1) }
+  const hasCli = (cmd) => cp.spawnSync("sh", ["-c", "command -v " + cmd + " >/dev/null"]).status === 0
+  if (first.driver === "codex" && hasCli("codex")) process.exit(0)
+  if (first.driver === "claudeAgent" && hasCli("claude")) process.exit(0)
   const caps = t3.isAvailable() && t3.callToolSync("orchestrator_capabilities", {}).data
-  if (!t3.resolveTarget(caps, { driverKinds: ["claudeAgent"], model: t3.model("reviewRisky").id, allowAnyDriver: true })) process.exit(1)
-' ${REVIEWER} 2>/dev/null`} || { echo "opusOnly: Opus is not available${host ? ' through T3 Code' : ''}"; exit 1; }`
+  if (t3.resolveTarget(caps, { driverKinds: [first.driver], model: first.id, allowAnyDriver: first.driver === "claudeAgent" })) process.exit(0)
+  console.error(first.driver === "codex" ? "codex is not installed" : first.label + " is not available")
+  process.exit(1)
+' ${REVIEWER} ${q(MODELS_ARG)}`
 
 // Preflight and fetch once so all reviewers compare against the same base: a branch name means the commit the PR's own
 // base repository (not origin, which may be a fork) advertises for exactly that branch now, passed as a SHA so no local branch or
@@ -322,11 +353,7 @@ const OPUS_READY = `${host ? (host.canRunRoleInT3('execute') ? 'true' : 'false')
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER} ] || { echo "reviewer script not found: ${REVIEWER}"; exit 1; }
 [ -f ${scripts}/converge-ops.js ] || { echo "missing converge-ops.js"; exit 1; }
-${opusOnly ? OPUS_READY : `command -v codex > /dev/null || ${host ? (host.canRunRoleInT3('execute') ? 'true' : 'false') : `node -e '
-  const t3 = require("node:module").createRequire(process.argv[1])("./t3-delegate.js")
-  const caps = t3.isAvailable() && t3.callToolSync("orchestrator_capabilities", {}).data
-  if (!t3.resolveTarget(caps, { driverKinds: ["codex"], model: t3.model("reviewPrimary").id })) process.exit(1)
-' ${REVIEWER} 2>/dev/null`} || { echo "codex is not installed"; exit 1; }`}
+${MODEL_PREFLIGHT}
 set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && pr="$(gh api ${PR_API})" && u="$(jq -r .html_url <<<"$pr")" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
@@ -352,6 +379,7 @@ let risks = parsePrior('PRIOR', 'P[01]')
 let priorAdvisory = parsePrior('PRIOR_ADV', 'P[23]')
 
 if (host && (requestExtra || risks.length) && !host.canRunRoleInT3('reviewRisky')) {
+  if (!host.canRunRole('reviewRisky')) return finish({ ready: false, roundsUsed: 0, handBack: `failed: no runnable provider or CLI for extra review (${DEEP})` })
   const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
   if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: 0, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
 }
@@ -364,7 +392,7 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([6, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(opusOnly ? ['opusOnly'] : [])])
+const identity = JSON.stringify([6, context, protectedPaths, PR, BASE, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : [])])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 const remote = `gh api ${PR_API} --jq '[.head.sha, .base.ref, .base.sha] | join(" ")'`
@@ -434,13 +462,13 @@ try {
   const codex = async (label, preferOpus = false) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
     const fields = '{severity, correctness, file, line, title: .title[:120]}'
-    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE}${opusOnly ? ' --opus-only' : preferOpus ? ' --opus-first' : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
+    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE}${preferOpus ? ' --opus-first' : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
     let out
     try {
       out = await gated(label, tail)
     } catch (e) {
-      // Retry once on a transient detached primary reviewer failure (exit 3), never on a gate failure, opus-first or an opusOnly usage limit.
-      if (preferOpus || e.failure || e.exitCode !== 3 || (opusOnly && e.message.includes('--opus-only allows no fallback'))) throw e
+      // Retry once on a transient detached primary reviewer failure (exit 3), never on a gate failure, opus-first, or a policy/usage-limit refusal.
+      if (preferOpus || e.failure || e.exitCode !== 3 || /no allowed fallback remains|is not in allowed models|refused:/i.test(e.message)) throw e
       out = await gated(label, tail)
     }
     const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))
@@ -475,8 +503,8 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     ]
   }
   const sameModelHandBack = (primary, extraModel, extraReviewer) => {
-    // The owner's lock leaves no second model, so a fresh Opus context is the extra review.
-    if (opusOnly) return ''
+    // A single-model lock leaves no second model, so a fresh context on that model is the extra review.
+    if (singleModelLabel) return ''
     const pModel = String(primary?.model || '').trim()
     const pRev = String(primary?.reviewer || '').trim()
     if (host) {
@@ -613,7 +641,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
     }
   }
   if (extra) deepReviewCount = dp.length
-  if (extra && opusOnly) history.push('opusOnly: the extra review is a second Opus run, not a different model')
+  if (extra && singleModelLabel) history.push(`Model lock (${singleModelLabel}): the extra review is a second run of the same model, not a different model`)
   const d1 = reports(1, dp).slice(c1.length)
   for (const f of d1) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.')
   const found = [...priorRisks, ...priorNotes, ...c1, ...d1]

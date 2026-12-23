@@ -9,18 +9,84 @@ const { spawn, spawnSync } = require('node:child_process')
 
 // models.json at the repo root is the only place model IDs, efforts and labels live.
 const { models: MODELS, roles: ROLES, profiles: PROFILES } = require(path.join(__dirname, '..', 'models.json'))
+const MODEL_ENTRIES = Object.entries(MODELS).map(([key, m]) => ({ ...m, key }))
 const model = (role) => MODELS[ROLES[role]]
 const EFFORT_OPTION_IDS = ['reasoningEffort', 'effort', 'reasoning_effort', 'thought_level']
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'interrupted', 'timed_out'])
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// Why AGENT_WORKFLOWS_ALLOWED_MODELS (comma-separated models.json keys or exact IDs) forbids this model ID, or '' if it
-// may run. An unknown or blank entry allows nothing, so a typo cannot open the lock.
-function modelRefusal(id, env = process.env) {
-  const list = env.AGENT_WORKFLOWS_ALLOWED_MODELS
-  if (!list) return ''
-  const allowed = list.split(',').map((s) => s.trim()).filter(Boolean).map((s) => (Object.hasOwn(MODELS, s) ? MODELS[s].id : s))
-  return allowed.includes(id) ? '' : `model ${id || 'unknown'} is not in AGENT_WORKFLOWS_ALLOWED_MODELS (${list})`
+function findModel(token) {
+  if (Object.hasOwn(MODELS, token)) return { ...MODELS[token], key: token }
+  return MODEL_ENTRIES.find((m) => m.id === token) || null
+}
+
+// Parse a comma-separated string or string array of models.json keys or exact model IDs.
+// Empty, blank or unknown entries fail closed (allow nothing) so a typo cannot open the lock.
+function parseModelList(spec) {
+  if (spec === undefined || spec === null) return { active: false, entries: null, ids: null, invalid: [], raw: '' }
+  let rawItems, rawText
+  if (Array.isArray(spec)) {
+    if (!spec.every((x) => typeof x === 'string')) return { active: true, entries: [], ids: new Set(), invalid: ['non-string entry'], raw: JSON.stringify(spec) }
+    rawItems = spec.flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean)
+    rawText = spec.join(',')
+  } else if (typeof spec === 'string') {
+    if (spec === '') return { active: false, entries: null, ids: null, invalid: [], raw: '' }
+    rawItems = spec.split(',').map((s) => s.trim()).filter(Boolean)
+    rawText = spec
+  } else {
+    return { active: true, entries: [], ids: new Set(), invalid: ['invalid model list'], raw: String(spec) }
+  }
+  const entries = [], seen = new Set(), invalid = []
+  for (const token of rawItems) {
+    const m = findModel(token)
+    if (!m) { invalid.push(token); continue }
+    if (!seen.has(m.id)) { seen.add(m.id); entries.push(m) }
+  }
+  if (!rawItems.length || invalid.length) return { active: true, entries: [], ids: new Set(), invalid: invalid.length ? invalid : ['empty'], raw: rawText }
+  return { active: true, entries, ids: seen, invalid: [], raw: rawText }
+}
+
+// Combine an optional explicit --models / args.models list with AGENT_WORKFLOWS_ALLOWED_MODELS from env.
+// When both are set, take their intersection so a workflow argument can narrow a session lock but never widen it.
+function effectiveAllowedModels(explicitSpec, env = process.env) {
+  const envRaw = env?.AGENT_WORKFLOWS_ALLOWED_MODELS
+  const hasExplicit = explicitSpec !== undefined && explicitSpec !== null
+  const envParsed = envRaw !== undefined && envRaw !== '' ? parseModelList(envRaw) : { active: false }
+  const expParsed = hasExplicit ? parseModelList(explicitSpec === '' ? ' ' : explicitSpec) : { active: false }
+  if (!envParsed.active && !expParsed.active) {
+    return { active: false, entries: null, ids: null, invalid: [], canonical: '', single: null, error: '' }
+  }
+  const invalid = [...(envParsed.invalid || []), ...(expParsed.invalid || [])]
+  let entries = []
+  if (envParsed.active && expParsed.active) {
+    entries = invalid.length ? [] : expParsed.entries.filter((m) => envParsed.ids.has(m.id))
+  } else {
+    entries = invalid.length ? [] : (expParsed.active ? expParsed.entries : envParsed.entries)
+  }
+  const ids = new Set(entries.map((m) => m.id))
+  const canonical = entries.length ? [...ids].sort().join(',') : 'EMPTY'
+  const single = entries.length === 1 ? entries[0] : null
+  const error = invalid.length
+    ? `invalid model allowlist (${invalid.join(', ')})`
+    : !entries.length
+      ? `no allowed models remain${envParsed.active && expParsed.active ? ' after intersecting models with AGENT_WORKFLOWS_ALLOWED_MODELS' : ''}`
+      : ''
+  return { active: true, entries, ids, invalid, canonical, single, error }
+}
+
+function filterChain(defaultChain, allowed) {
+  if (!allowed?.active) return defaultChain
+  if (!allowed.entries?.length) return []
+  const kept = defaultChain.filter((m) => m && allowed.ids.has(m.id))
+  return kept.length ? kept : allowed.entries
+}
+
+// Why the active model allowlist forbids this model ID, or '' if it may run.
+function modelRefusal(id, env = process.env, explicitSpec = undefined) {
+  const allowed = effectiveAllowedModels(explicitSpec, env)
+  if (!allowed.active || allowed.ids.has(id)) return ''
+  if (allowed.error) return `model ${id || 'unknown'} refused: ${allowed.error}`
+  return `model ${id || 'unknown'} is not in allowed models (${[...allowed.ids].join(', ')})`
 }
 
 function isAvailable(env = process.env) {
@@ -341,8 +407,8 @@ function evaluateCompletedTask(status, validate) {
   return { ok: true, result, timedOut: false, status: st, error: '', text, raw: status }
 }
 
-async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, mode, allowSharedFallback = false, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister, onLateCancel }) {
-  const refusal = modelRefusal(target?.model, env)
+async function runTaskAsync({ target, prompt, schema, role = 'review', title = 'Agent workflow task', cwd, readOnly = true, mode, allowSharedFallback = false, allowedModels, timeoutMs = 3 * 3600000, validate, env = process.env, pollMs, onCancelRegister, onLateCancel }) {
+  const refusal = modelRefusal(target?.model, env, allowedModels)
   if (refusal) return { ok: false, rejected: true, settled: true, timedOut: false, isolation: '', status: 'refused', error: refusal, text: '' }
   const check = (v) => matchesSchema(v, schema) && (!validate || validate(v))
   const deadline = Date.now() + timeoutMs
@@ -449,6 +515,9 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
 
 module.exports = {
   MODELS, ROLES, PROFILES, model,
+  parseModelList,
+  effectiveAllowedModels,
+  filterChain,
   modelRefusal,
   isAvailable,
   callToolSync,

@@ -233,6 +233,8 @@ class ConvergeBotsTest(unittest.TestCase):
         reviewer.parent.mkdir(parents=True)
         reviewer.write_text(REVIEWER)
         shutil.copy(ROOT / "scripts/converge-ops.js", reviewer.parent)
+        shutil.copy(ROOT / "scripts/t3-delegate.js", reviewer.parent)
+        shutil.copy(ROOT / "models.json", reviewer.parent.parent)
         self.wt = self.tmp / "wt"
         env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
@@ -758,6 +760,8 @@ signal.pause()
 
     def test_model_lock_refuses_an_unlocked_checkpoint(self) -> None:
         self.size_repo()
+        (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "claude").chmod(0o755)
         out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True)
         self.assertTrue(out["result"]["resume"])
         body = (self.fake / "body.md").read_text()
@@ -765,6 +769,9 @@ signal.pause()
         self.assertFalse(locked["result"]["ready"], locked["result"])
         self.assertIn("same worktree, head, base", locked["result"]["handBack"])
         self.assertNotIn("deep review r1", locked["calls"])
+        locked_arg = self.run_workflow([[]], base="base", body=body, deepReview=True, models=["opus"])
+        self.assertFalse(locked_arg["result"]["ready"], locked_arg["result"])
+        self.assertIn("same worktree, head, base", locked_arg["result"]["handBack"])
         unlocked = self.run_workflow([[]], base="base", body=body, deepReview=True)
         self.assertTrue(unlocked["result"]["ready"], unlocked["result"])
         self.assertNotIn("codex r1", unlocked["calls"])
@@ -2553,23 +2560,30 @@ exec {shutil.which("git")} "$@"
         self.assertIn('"id": "D1.1"', resumed["prompts"]["fixer r1"])
         self.assertLess(resumed["prompts"]["fixer r1"].index('"id": "C1.1"'), resumed["prompts"]["fixer r1"].index('"id": "D1.1"'))
 
-    def test_opus_only_native_run_uses_only_opus(self) -> None:
+    def test_models_lock_native_run_uses_only_opus(self) -> None:
         self.size_repo()
         (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
         (self.bin / "claude").chmod(0o755)
         (self.bin / "codex").unlink()
         bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
-        out = self.run_workflow([[]], base="base", opusOnly=True, deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})",
+        out = self.run_workflow([[]], base="base", models=["opus"], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})",
                                 codex={"1": [bug, {**bug, "line": 2, "title": "false alarm"}]},
                                 fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t"), disp("C1.2", "rejected")]}})
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertLessEqual({"codex r1", "deep review r1", "fixer r1", "closure r1", "arbiter C1.2"}, set(out["calls"]))
         self.assertEqual(set(out["models"].values()), {RISKY["claudeAlias"]})
         self.assertTrue(self.reviews())
-        self.assertTrue(all("--opus-only" in r and "--opus-first" not in r for r in self.reviews()), self.reviews())
+        self.assertTrue(all("--models opus" in r and "--opus-first" not in r for r in self.reviews()), self.reviews())
+        self.assertIn("Model lock (opus): the extra review is a second run of the same model", (self.fake / "body.md").read_text())
 
-    def test_opus_only_rejects_unlocked_settings(self) -> None:
-        for args, error in (({"opusOnly": "true"}, "must be a boolean"), ({"opusOnly": True, "opusFirst": True}, "opusFirst")):
+    def test_models_lock_rejects_invalid_and_incompatible_settings(self) -> None:
+        for args, error in (
+            ({"models": 123}, "non-empty string or array"),
+            ({"models": ""}, "at least one model"),
+            ({"models": []}, "at least one model"),
+            ({"models": ["sol"]}, "native Claude Code can only run Claude models"),
+            ({"models": ["opus"], "opusFirst": True}, "opusFirst"),
+        ):
             with self.subTest(args=args):
                 out = self.run_workflow([[]], **args)
                 self.assertIn(error, out["error"])
@@ -2590,16 +2604,15 @@ exec {shutil.which("git")} "$@"
         env = self.host_env()
         (self.bin / "codex").write_text('#!/bin/sh\ntouch "$FAKE/codex-ran"\nexit 1\n')
         args = dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")
-        for extra, lock, error in (({"opusOnly": True}, "", "opusOnly: Opus is not available through T3 Code"),
-                                   ({}, "opus", f"model {PRIMARY['id']} is not in AGENT_WORKFLOWS_ALLOWED_MODELS")):
+        for extra, lock in (({"models": ["opus"]}, ""), ({}, "opus")):
             with self.subTest(extra=extra, lock=lock):
                 run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], input=json.dumps({**args, **extra}), text=True,
                                      env={**env, "AGENT_WORKFLOWS_ALLOWED_MODELS": lock}, capture_output=True)
                 self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
-                self.assertIn(error, json.loads(run.stdout)["handBack"])
+                self.assertIn("no runnable provider or CLI for allowed models", json.loads(run.stdout)["handBack"])
                 self.assertFalse((self.fake / "codex-ran").exists())
 
-    def test_codex_host_refuses_a_disallowed_step_on_the_cli(self) -> None:
+    def test_codex_host_reroutes_deep_review_within_single_codex_model_lock(self) -> None:
         env = self.host_env()
         (self.bin / "codex").write_text(fill(r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -2614,9 +2627,9 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"], text=True, capture_output=True,
                              input=json.dumps(dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x", deep=True)),
                              env={**env, "AGENT_WORKFLOWS_ALLOWED_MODELS": "sol"})
-        self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
-        self.assertEqual((self.fake / "models").read_text().splitlines(), [PRIMARY["id"]])
-        self.assertIn(f"deep review r1: model {HOST_JUDGE['id']} is not in AGENT_WORKFLOWS_ALLOWED_MODELS", run.stderr)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.assertEqual((self.fake / "models").read_text().splitlines(), [PRIMARY["id"], PRIMARY["id"]])
+        self.assertIn("the extra review is a second run of the same model", (self.fake / "body.md").read_text())
 
     def test_byte_budget_pagination_and_host_direct_json_reads(self) -> None:
         self.size_repo()
