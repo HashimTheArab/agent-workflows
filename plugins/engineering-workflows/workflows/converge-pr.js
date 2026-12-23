@@ -304,13 +304,13 @@ async function writeBody(text, head) {
     return { ok: w.exitCode === 0 && /WROTE_(?:CHANGED|SAME)/.test(w.output), changed, editedAt, moved: w.output.match(/^MOVED=(.+)$/m)?.[1] }
   } catch { return { ok: false, changed: false, editedAt: '' } }
 }
-const result = async (extra) => {
+const result = async (extra, failedChecks = false) => {
   const r = { ready: false, roundsUsed, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
   // A failed first review before any findings are collected must leave the prior review section intact for the next run,
   // unless a resume checkpoint (which already saves priorAdvisory) needs its Resume marker written to the PR body.
   if (!roundsUsed && (risks.length || priorAdvisory.length) && !carried.length && !r.resume && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
-  const w = await writeBody(r.review, r.ready && r.reviewedHead)
+  const w = await writeBody(r.review, (r.ready || failedChecks) && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })
     r.review = section(r)
@@ -380,7 +380,7 @@ const MODEL_PREFLIGHT = host
 // Preflight and fetch once so all reviewers compare against the same base: a branch name means the commit the PR's own
 // base repository (not origin, which may be a fork) advertises for exactly that branch now, passed as a SHA so no local branch or
 // tag of the same name can shadow it. Only a branch that repository lacks falls back to a local revision, resolved to a SHA before
-// anything can move it (fetches leave FETCH_HEAD alone); a failed lookup hands back. Only when git's own credentials fail does gh's
+// anything can move it (fetches leave FETCH_HEAD alone) and used only while it gives the PR's own merge base; a failed lookup hands back. Only when git's own credentials fail does gh's
 // login get one try, alone and scoped to that repository, so no other helper stores its token.
 // Preflight verifies required tools, reviewer script, writable Git dir, clean checkout, origin push URL and PR head before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
@@ -391,7 +391,7 @@ const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do comma
 mp="$(${MODEL_PREFLIGHT})" || { [ -n "$mp" ] && printf '%s\\n' "$mp"; exit 1; }
 set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && pr="$(gh api ${PR_API})" && u="$(jq -r .html_url <<<"$pr")" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
-if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
+if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")" || { f="$(git merge-base --all "$x" HEAD)" && test "$f" = "$(gh api "${REPO_API}/compare/$(jq -r '.base.ref | @uri' <<<"$pr")...$(jq -r .head.sha <<<"$pr")?per_page=1" --jq .merge_base_commit.sha)"; }; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
 echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')} && { [ -z "$mp" ] || printf '%s\\n' "$mp"; }`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const DRAFT = fetched.output.match(/^DRAFT=([a-f0-9]{40})$/m)?.[1]
@@ -1001,12 +1001,15 @@ Repair these defects without weakening checks, adding P2 complexity (state, time
     if (claimed && !published) {
       candidate = { head, uncertain: true }
       for (const f of open) if (by.get(f.id).action === 'fixed') record(f, 'Open', `Verified locally; publication unconfirmed (${closureReasons.get(f.id) || 'verified'})`)
+      // The REST lookup names no host, so the push URL's host (an SSH alias resolved) must be the PR's own.
       // The lease pins the remote tip. The ancestry check permits only fast-forwards from that exact tip.
       const publishCmd = `set -o pipefail; ${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${head} &&
-pr="$(gh api ${PR_API} --jq '{head: {ref: .head.ref, repo: {node_id: .head.repo.node_id}}, cross: (.head.repo.full_name != .base.repo.full_name)}')" && branch="$(jq -r .head.ref <<<"$pr")" && test -n "$branch" && { test "$branch" != ${q(target)} || test "$(jq -r .cross <<<"$pr")" = true; } && git check-ref-format "refs/heads/$branch" &&
+pr="$(gh api ${PR_API} --jq '{head: {ref: .head.ref, repo: {node_id: .head.repo.node_id}}, cross: (.head.repo.full_name != .base.repo.full_name), host: (.html_url | split("/")[2] | ascii_downcase)}')" && branch="$(jq -r .head.ref <<<"$pr")" && test -n "$branch" && { test "$branch" != ${q(target)} || test "$(jq -r .cross <<<"$pr")" = true; } && git check-ref-format "refs/heads/$branch" &&
 dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 &&
 repo="$(jq -r '.head.repo.node_id // empty' <<<"$pr")" && test -n "$repo" &&
-slug="$(sed -E 's#/+$##; s#\\.git$##; s#.*[/:]([^/:]+/[^/:]+)$#\\1#' <<<"$dest")" && gh api "repos/$slug" | jq -e --arg repo "$repo" --arg branch "$branch" '.node_id == $repo and (.default_branch | length > 0 and . != $branch)' >/dev/null &&
+read -r via host slug <<<"$(sed -nE -e 's,/+$,,; s,\\.git$,,' -e 's,^https?://([^/@?#]*@)?(www\\.)?([[:alnum:].-]+(:[0-9]+)?)/([^/:]+/[^/:]+)$,web \\3 \\5,p' -e 's,^(ssh://([^/@?#]*@)?([[:alnum:]._-]+)(:[0-9]+)?/|([^/@:]+@)?([[:alnum:]._-]+):/?)([^/:]+/[^/:]+)$,ssh \\3\\6 \\7,p' <<<"$dest")" && test -n "$slug" &&
+{ [ "$via" = web ] || host="$(ssh -G -- "$host" | sed -n 's/^hostname //p')"; } && { [ "$host" != ssh.github.com ] || host=github.com; } && jq -e --arg host "$host" '.host == ($host | ascii_downcase)' <<<"$pr" >/dev/null &&
+gh api "repos/$slug" | jq -e --arg repo "$repo" --arg branch "$branch" '.node_id == $repo and (.default_branch | length > 0 and . != $branch)' >/dev/null &&
 test "$(${remote})" = ${q(before + ' ' + target + ' ' + FORK)} && test "$(git ls-remote "$dest" "refs/heads/$branch" | cut -f1)" = ${before} &&
 git --no-replace-objects merge-base --is-ancestor ${before} ${head} && test "$(git merge-base --all ${BASE} ${head})" = ${FORK} &&
 echo SAFE_TO_PUSH &&
@@ -1067,7 +1070,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
   // result on the head is listed, never waited for.
   phase('Bots')
   const checks = async (label, op, sha, editAt = '', changed = false) => {
-    const r = await sh(label, `cd ${WTQ} && ${ops} ${op} ${q(PR)} ${sha} ${q(target)} ${BASE} ${q(editAt)} ${changed ? 1 : 0} ${PAGE}`, 'Bots')
+    const r = await sh(label, `cd ${WTQ} && ${ops} ${op} ${q(PR)} ${sha} ${q(target)} ${BASE} ${q(editAt)} ${changed ? 1 : 0} ${PAGE} && now="$(${remote})" && { [ "\${now#* }" = ${q(target + ' ' + FORK)} ] || echo '{"status":"MOVED"}'; }`, 'Bots')
     checkFailure(r, op === 'bots' ? 'bot read' : label, false)
     const lines = r.output.trim().split('\n')
     const meta = JSON.parse(lines.pop())
@@ -1141,7 +1144,7 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
   if (ci.failedReq?.length) {
     interrupted = 'check CI'
     const token = await save().catch(() => null)
-    return finish(await result({ handBack: `required check(s) failed on ${sha.slice(0, 12)}: ${ci.failedReq.join(', ')}`, resume: token }), { sha, failedReq: ci.failedReq, pendingReq: ci.pendingReq })
+    return finish(await result({ handBack: `required check(s) failed on ${sha.slice(0, 12)}: ${ci.failedReq.join(', ')}`, resume: token }, true), { sha, failedReq: ci.failedReq, pendingReq: ci.pendingReq })
   }
   if (ci.pendingReq?.length) history.push(`Pending required checks on ${sha.slice(0, 12)}: ${ci.pendingReq.join(', ')}`)
   const out = await result({ ready: true })

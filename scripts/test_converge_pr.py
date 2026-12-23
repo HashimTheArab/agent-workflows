@@ -171,6 +171,15 @@ CODERABBIT = {"__typename": "StatusContext", "context": "CodeRabbit", "state": "
               "description": "Review completed", "creator": {"login": "coderabbitai"}}
 
 
+# Git over SSH: -G names an alias's real host; any other call serves the repository in $FAKE/origin, or the worktree.
+SSH = r"""#!/bin/bash
+last="${!#}"
+if [ "$1" = -G ]; then echo "hostname $(cat "$FAKE/ssh.$last" 2>/dev/null || echo "$last")"; exit; fi
+cmd="${last%% *}"
+exec git "${cmd#git-}" "$(cat "$FAKE/origin" 2>/dev/null || echo "$WT")"
+"""
+
+
 def thread(i: int, body: str, author: dict | None = None) -> dict:
     author = author or {"__typename": "Bot", "login": "coderabbitai"}
     return {"id": f"PRRT_{i}", "isResolved": False, "path": "a.go", "line": 10 + i,
@@ -229,6 +238,8 @@ class ConvergeBotsTest(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "gh").write_text(GH)
         (self.bin / "gh").chmod(0o755)
+        (self.bin / "ssh").write_text(SSH)
+        (self.bin / "ssh").chmod(0o755)
         (self.bin / "codex").write_text("#!/bin/sh\nexit 0\n")
         (self.bin / "codex").chmod(0o755)
         self.home = self.tmp / "home"
@@ -243,7 +254,9 @@ class ConvergeBotsTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
         for cmd in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"],
                     ["checkout", "-qb", "candidate"],
-                    ["remote", "add", "origin", str(self.wt)],
+                    ["remote", "add", "origin", "git@github.com:o/r.git"],
+                    ["config", "core.sshCommand", f"FAKE={self.fake} WT={self.wt} {self.bin}/ssh"],
+                    ["config", "ssh.variant", "ssh"],
                     ["config", f"url.{self.wt}.insteadOf", "https://github.com/o/r"]):  # the PR's base repository
             subprocess.run(["git", "-C", str(self.wt), *cmd], check=True, env=env)
 
@@ -822,6 +835,24 @@ signal.pause()
         self.assertNotIn("codex r1", resumed["calls"])
         self.assertEqual(self.head("work"), self.head())
 
+    def test_a_pinned_base_whose_target_moves_ahead_resumes(self) -> None:
+        self.size_repo()
+        (self.fake / "target").write_text("base")
+        other = self.head("base~1")
+        for base in ("FETCH_HEAD", self.head("base")):
+            with self.subTest(base=base):
+                self.git("fetch", "-q", str(self.wt), "base")
+                out = self.run_workflow([[]], base=base, nulls=["closure r1"],
+                                        deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+                self.assertTrue(out["result"]["resume"], out["result"])
+                body = (self.fake / "body.md").read_text()
+                resumed = self.run_workflow([[]], base=base, advance="fetch base", deepReview=True, body=body)
+                self.assertTrue(resumed["result"]["ready"], resumed["result"])
+                self.assertNotIn("codex r1", resumed["calls"])
+        wrong = self.run_workflow([[]], base=other)
+        self.assertIn("could not confirm base", wrong["result"]["handBack"])
+
     def test_a_checkpoint_with_spaces_at_page_edges_resumes(self) -> None:
         self.size_repo()
         out = self.run_workflow([[]], base="base", nulls=["closure r1"],
@@ -1052,6 +1083,35 @@ signal.pause()
         self.assertNotIn("Verified locally, not published", out["result"]["handoff"])
         self.assertIn("| B1 P2 Fix (a.go:11) | Open | Workflow evidence: Verified locally; publication unconfirmed", out["result"]["handoff"])
 
+    def test_push_url_must_be_on_the_pr_host(self) -> None:
+        self.size_repo()
+        (self.fake / "ssh.work").write_text("github.com")
+        (self.fake / "ssh.443").write_text("ssh.github.com")
+        (self.fake / "ssh.mirror").write_text("git.example")
+        real = shutil.which("git")
+        (self.bin / "git").write_text(f"""#!/bin/sh
+[ "$1 $2" != "remote get-url" ] || exec cat "$FAKE/pushurl"
+exec {real} "$@"
+""")
+        (self.bin / "git").chmod(0o755)
+        for url, allowed in (("https://github.com/o/r.git", True), ("https://me:tok@GitHub.com/o/r/", True),
+                             ("git@work:o/r.git", True), ("ssh://git@443:443/o/r", True),
+                             ("https://git.example/o/r.git", False), ("https://github.com@git.example/o/r", False),
+                             ("https://github.com:8443/o/r", False), ("git@mirror:o/r.git", False),
+                             ("ssh://git@git.example/o/r", False), (f"file://{self.tmp}/o/r", False), (f"{self.tmp}/o/r", False)):
+            with self.subTest(url=url):
+                self.git("config", f"url.{self.wt}.insteadOf", "https://github.com/o/r")
+                self.git("config", "--add", f"url.{self.wt}.insteadOf", url)  # every destination would take the push
+                (self.fake / "pushurl").write_text(url + "\n")
+                draft = self.head()
+                out = self.run_workflow([[]], base="base",
+                                        deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+                self.assertIn("publish 1", out["calls"])
+                self.assertEqual(out["result"]["ready"], allowed, out["result"])
+                self.assertEqual(self.head("work"), self.head() if allowed else draft)
+                self.git("config", "--unset-all", f"url.{self.wt}.insteadOf")
+
     def test_same_branch_name_on_a_fork_is_a_separate_destination(self) -> None:
         self.size_repo()
         parent = self.tmp / "parent"
@@ -1088,14 +1148,14 @@ exec {shutil.which("git")} "$@"
         self.git("branch", "work")
         dest = self.tmp / "remote.git"
         self.git("clone", "--bare", str(self.wt), str(dest))
-        self.git("remote", "set-url", "origin", str(dest))
+        (self.fake / "origin").write_text(str(dest))
         self.git("tag", "-a", "release", "-m", "local only")
         self.git("config", "push.followTags", "true")
         out = self.run_workflow([[thread(1, "**Fix**")]], base="base", protectedPaths=["tests2/"],
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertIn("publish bots", out["calls"])
-        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/work").split()[0], self.head())
-        self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
+        self.assertEqual(self.git("ls-remote", str(dest), "refs/heads/work").split()[0], self.head())
+        self.assertEqual(self.git("ls-remote", "--tags", str(dest)), "")
 
     def test_delayed_pr_head_does_not_lose_a_verified_push(self) -> None:
         (self.fake / "lag").touch()
@@ -1245,6 +1305,19 @@ exec {shutil.which("git")} "$@"
             self.assertEqual((self.fake / "body.md").read_text(), "original")
             self.assertFalse(result.get("resume"))
             self.assertIn("base moved", result["handBack"])
+
+    def test_rebased_target_during_check_reads_leaves_the_prior_body_intact(self) -> None:
+        failing = {"__typename": "CheckRun", "id": "C1", "name": "unit-tests", "status": "COMPLETED", "conclusion": "FAILURE",
+                   "isRequired": True, "startedAt": "2026-12-16T01:00:00Z", "completedAt": "2026-12-16T01:00:05Z"}
+        self.size_repo()
+        for step, more in (("read bots", False), ("check CI", True), ("write PR body", False)):
+            with self.subTest(step=step):
+                self.git("branch", "-f", "base", "HEAD~1")
+                out = self.run_workflow([[]], base="base", rebase=step, contexts=[CODERABBIT, failing], more_contexts=more, body="original")
+                self.assertIn(step, out["calls"])
+                self.assertFalse(out["result"]["ready"])
+                self.assertIn("base moved", out["result"]["handBack"])
+                self.assertEqual((self.fake / "body.md").read_text(), "original")
 
     def test_bot_without_a_result_on_head_is_listed_silent(self) -> None:
         out = self.run_workflow([[]], contexts=[], older=[CODERABBIT])
@@ -1502,6 +1575,7 @@ exec {shutil.which("git")} "$@"
         up = self.tmp / "up"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
         subprocess.run(["git", "-C", str(self.wt), "remote", "set-url", "origin", str(up)], check=True)
+        (self.fake / "fork").write_text(str(up))  # GitHub answers from its own branches, not the local ones
         subprocess.run(["git", "-C", str(self.wt), "config", "--rename-section", f"url.{self.wt}", f"url.{up}"], check=True)
         git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
         sha = git("rev-parse", "base")
