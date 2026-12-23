@@ -1692,11 +1692,13 @@ console.log(JSON.stringify({{
                 {"id": "C1.2", "action": "rejected", "correctness": False, "test": "", "reason": "not real", "causedBy": ""},
             ],
         }))
-        (self.fake / "answer-task-4.json").write_text(json.dumps({
-            "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
-            "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
-        }))
-        (self.fake / "answer-task-5.json").write_text(json.dumps({"verdict": "rejection-valid", "reason": "ok"}))
+        # Closure and arbiter start together in either order, so one combined answer serves both.
+        for task in (4, 5):
+            (self.fake / f"answer-task-{task}.json").write_text(json.dumps({
+                "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
+                "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+                "verdict": "rejection-valid", "reason": "ok",
+            }))
         r1 = subprocess.run(
             ["node", str(CONVERGE_PR)],
             input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus full"}),
@@ -1856,6 +1858,26 @@ console.log(JSON.stringify({{
         )
         self.assertEqual(r_override_int.returncode, 0, r_override_int.stderr + r_override_int.stdout)
         self.assertTrue(json.loads(r_override_int.stdout)["ready"])
+
+        # 9) Missing T3 Astra provider + missing codex CLI fails in preflight before spending a round even when T3 Opus is available.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        caps = json.loads((self.fake / "caps.json").read_text())
+        caps["providers"] = [p for p in caps["providers"] if p["providerInstanceId"] != "codexProxy"]
+        (self.fake / "caps.json").write_text(json.dumps(caps))
+        try:
+            r_no_astra = subprocess.run(
+                ["node", str(CONVERGE_PR)],
+                input=json.dumps({**args, "profile": "neon-opus", "done": "missing astra"}),
+                cwd=self.wt, env=self.env, capture_output=True, text=True,
+            )
+        finally:
+            (self.fake / "caps.json").write_text(json.dumps(DEFAULT_CAPS))
+        self.assertEqual(r_no_astra.returncode, 1, r_no_astra.stderr + r_no_astra.stdout)
+        res_no_astra = json.loads(r_no_astra.stdout)
+        self.assertEqual(res_no_astra["roundsUsed"], 0)
+        self.assertIn("codex is not installed", res_no_astra["handBack"])
+        self.assertEqual(self.t3_calls(), [])
 
 
 if __name__ == "__main__":

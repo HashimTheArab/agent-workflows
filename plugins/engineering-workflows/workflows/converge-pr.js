@@ -332,7 +332,10 @@ const result = async (extra) => {
 // In native Claude mode, also emit effective allowlist capabilities so env-only locks and key+ID aliases are enforced accurately.
 const MODEL_PREFLIGHT = host
   ? (host.canRunRole('execute')
-    ? (host.canRunRoleInT3('execute') ? 'true' : 'command -v codex > /dev/null || { echo "codex is not installed"; exit 1; }')
+    ? [
+      host.canRunRoleInT3('execute') ? '' : 'command -v codex > /dev/null || { echo "codex is not installed"; exit 1; }',
+      host.primaryNeedsClaudeCli ? 'command -v claude > /dev/null || { echo "claude is not installed"; exit 1; }' : '',
+    ].filter(Boolean).join(' && ') || 'true'
     : `{ echo "no runnable provider or CLI for allowed models${host.allowedModels ? ` (${host.allowedModels})` : ''}"; exit 1; }`)
   : `node -e '
   const cp = require("node:child_process")

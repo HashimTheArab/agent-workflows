@@ -137,7 +137,7 @@ async function main() {
     }
     return { policy, entries }
   }
-  const canRunRoleInT3 = (role) => resolveRolePlan(role).entries.some((e) => e.kind === 't3')
+  const canRunRoleInT3 = (role) => resolveRolePlan(role).entries[0]?.kind === 't3'
   const canRunRole = (role) => resolveRolePlan(role).entries.length > 0
   const roleConfig = Object.fromEntries(Object.keys(ROLE_POLICY).map((role) => {
     const { policy, entries } = resolveRolePlan(role)
@@ -175,6 +175,7 @@ async function main() {
     singleModel: allowed.single ? { id: allowed.single.id, label: allowed.single.label, key: allowed.single.key } : null,
     canRunRoleInT3,
     canRunRole,
+    primaryNeedsClaudeCli: Boolean(reviewChain[0]?.driver === 'claudeAgent' && !resolveModelTarget(reviewChain[0])),
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
     readJson,
