@@ -869,16 +869,27 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual(r_sub.returncode, 1, r_sub.stderr + r_sub.stdout)
         self.assertFalse(json.loads(r_sub.stdout)["ready"])
 
-        # With models=["opus","astra"] and deep=True, primary uses Opus and deep review rotates to distinct Astra.
-        (self.fake / "body.md").write_text("Intro\n")
-        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
-        (self.fake / "seq").unlink(missing_ok=True)
-        self.env.pop("AGENT_WORKFLOWS_ALLOWED_MODELS", None)
-        (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
-        r_dist = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "models": ["opus", "astra"], "deep": True, "done": "distinct pair"}), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r_dist.returncode, 0, r_dist.stderr + r_dist.stdout)
-        self.assertTrue(json.loads(r_dist.stdout)["ready"])
-        self.assertEqual({c["target"]["model"] for c in self.t3_calls()}, {RISKY["id"], LAST["id"]})
+        # With models=["opus","astra"] and deep=True OR opusFirst=True, primary uses Opus and extra review uses distinct Astra.
+        for extra_flag in ({"deep": True}, {"opusFirst": True}):
+            with self.subTest(extra_flag=extra_flag):
+                (self.fake / "body.md").write_text("Intro\n")
+                (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+                (self.fake / "seq").unlink(missing_ok=True)
+                self.env.pop("AGENT_WORKFLOWS_ALLOWED_MODELS", None)
+                (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
+                r_dist = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "models": ["opus", "astra"], **extra_flag, "done": f"distinct pair {extra_flag}"}), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r_dist.returncode, 0, r_dist.stderr + r_dist.stdout)
+                self.assertTrue(json.loads(r_dist.stdout)["ready"])
+                self.assertEqual({c["target"]["model"] for c in self.t3_calls()}, {RISKY["id"], LAST["id"]})
+
+        # Under sol,opus lock, an allowed executedModel substitution reports the executed model in reviewer too.
+        (self.fake / "executed-model-all").write_text(RISKY["id"])
+        r_attr = subprocess.run(["node", str(CODEX_REVIEW), "main", "--models", "sol,opus", "--done", "attr check"], cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=30)
+        (self.fake / "executed-model-all").unlink(missing_ok=True)
+        self.assertEqual(r_attr.returncode, 0, r_attr.stderr + r_attr.stdout)
+        attr_out = json.loads(r_attr.stdout)
+        self.assertEqual(attr_out["model"], RISKY["id"])
+        self.assertIn(RISKY["label"], attr_out["reviewer"])
 
         # With sol,opus allowed, if Sol hits usage limit and Opus fails with server error, converge must not retry Sol again.
         (self.fake / "body.md").write_text("Intro\n")

@@ -2589,6 +2589,15 @@ exec {shutil.which("git")} "$@"
         bad_pre = self.run_workflow([[]], base="base", models=["opus", "claude-bogus"], deepReview=True)
         self.assertFalse(bad_pre["result"]["ready"])
         self.assertEqual(bad_pre["calls"], ["fetch base"])
+        # Explicit models without sonnet (e.g. opus+astra) must run fetch base on Opus, never Sonnet.
+        opus_astra = self.run_workflow([[]], base="base", models=["opus", "astra"], deepReview=False, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(opus_astra["result"]["ready"], opus_astra["result"])
+        self.assertEqual(opus_astra["models"]["fetch base"], RISKY["claudeAlias"])
+        # Supported native opus+sonnet allowlist runs shell on Sonnet and allows deep review on Opus without hand-back.
+        opus_sonnet = self.run_workflow([[]], base="base", models=["opus", "sonnet"], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(opus_sonnet["result"]["ready"], opus_sonnet["result"])
+        self.assertEqual(opus_sonnet["models"]["fetch base"], "sonnet")
+        self.assertIn(f"Model lock ({RISKY['label']})", (self.fake / "body.md").read_text())
 
     def test_models_lock_rejects_invalid_and_incompatible_settings(self) -> None:
         for args, error in (

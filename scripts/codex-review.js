@@ -465,13 +465,15 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (review.result || !review.limited || !treeClean()) break
     if (idx + 1 < chain.length) limitedModels.push(activeModel)
   }
-  const label = reviewerName(activeModel, limitedModels)
+  const executedEntry = review.model && review.model !== activeModel.id ? (t3.findModel(review.model) || { ...activeModel, id: review.model, label: review.model, key: '' }) : activeModel
+  const label = reviewerName(executedEntry, limitedModels)
   const r = review.result
   if (!review.unsettled && (!r || !treeClean() || !moveTree(tree, idle))) removeTree()
   if (review.timedOut && (o.approach || t3.isAvailable())) {
     // The caller can report failure while a late launcher still owes us a task id.
     process.exitCode = 3
-    console.error(o.approach ? `${label} timed out after ${approachTimeout}s: ${dir}` : `no usable review: ${dir}`)
+    const priorLim = limitedModels.length ? `${limitedModels.map((m) => (m.key ? nick(m.key) : m.label)).join(' and ')} ${limitedModels.length > 1 ? 'were over their usage limits' : 'was over its usage limit'}, fallback timed out` : ''
+    console.error(o.approach ? `${label} timed out after ${approachTimeout}s: ${dir}` : `no usable review${priorLim ? ` (${priorLim})` : ''}: ${dir}`)
     if (t3.isAvailable()) fs.writeFileSync(at('timed_out'), '3')
     return
   }

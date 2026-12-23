@@ -524,6 +524,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
 
 module.exports = {
   MODELS, ROLES, PROFILES, model,
+  findModel,
   parseModelList,
   effectiveAllowedModels,
   filterChain,

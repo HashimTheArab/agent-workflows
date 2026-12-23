@@ -50,7 +50,7 @@ const requestedModels = MODELS_ARG ? MODELS_ARG.split(',') : []
 if (!host && requestedModels.length && !requestedModels.some((m) => /^opus$/i.test(m) || /opus/i.test(m))) {
   throw new Error('native Claude Code requires Opus for review and judge steps; use the Codex/T3 launcher for non-Opus model locks')
 }
-let nativeShellOpus = !host && requestedModels.length > 0 && requestedModels.every((m) => /opus/i.test(m))
+let nativeShellOpus = !host && requestedModels.length > 0 && !requestedModels.some((m) => /sonnet/i.test(m))
 let singleModelLabel = host ? (host.singleModel?.label || '') : ''
 if (opusFirst && singleModelLabel) throw new Error('opusFirst requires a fallback model; use deep: true with a single-model lock')
 const requestExtra = A.deep === true || opusFirst
@@ -337,7 +337,8 @@ const MODEL_PREFLIGHT = host
     const opusId = t3.model("judge").id, sonnetId = t3.model("shell").id
     if (!allowed.ids.has(opusId)) { console.error("native Claude Code requires Opus for review and judge steps; use the Codex/T3 launcher for non-Opus model locks"); process.exit(1) }
     console.log("ALLOW_SONNET=" + (allowed.ids.has(sonnetId) ? "1" : "0"))
-    if (allowed.single) console.log("SINGLE_MODEL=" + allowed.single.label)
+    const nonShell = allowed.entries.filter((m) => m.id !== sonnetId)
+    if (allowed.single || nonShell.length === 1) console.log("SINGLE_MODEL=" + (allowed.single || nonShell[0]).label)
   }
   const chain = t3.filterChain([t3.model("reviewPrimary"), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
   const first = chain[0]
@@ -527,7 +528,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       if (pModel === dModel) {
         return `extra review requires a distinct second model, but the primary review already fell back to ${extraReviewer || DEEP}`
       }
-      if (!parallelDeep && opusFirst && host.deepFallback && pModel === host.deepFallback) {
+      if (!parallelDeep && opusFirst && host.deep === host.riskyId && host.deepFallback && pModel === host.deepFallback) {
         return `extra review requires a distinct second model, but the primary review already fell back to ${host.deepFallback}`
       }
       return ''
@@ -627,7 +628,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
       return finish(await result({ handBack: distinctProblem }))
     }
     // Checkpoints written before the structured model field carry only the reviewer label.
-    if (opusFirst && (cx.model ? cx.model === host.primary : cx.reviewer.includes(host.primary))) {
+    if (opusFirst && (!host.riskyId || host.deep === host.riskyId) && (cx.model ? cx.model === host.primary : cx.reviewer.includes(host.primary))) {
       interrupted = 'Opus-first review'
       const second = saved.extra ||= await codex(interrupted, true)
       interrupted = ''

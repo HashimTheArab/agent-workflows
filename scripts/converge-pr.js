@@ -154,6 +154,7 @@ async function main() {
     primary: reviewChain[0]?.id || '',
     deep: defaultDeepEntry ? defaultDeepEntry.model.id : (riskyChain[0]?.id || ''),
     deepFallback: riskyChain[1]?.id || '',
+    riskyId: RISKY_PRIMARY.id,
     risky: (riskyChain[0] || t3.model('reviewRisky')).label,
     allowedModels: allowed.active ? allowed.canonical : '',
     singleModel: allowed.single ? { id: allowed.single.id, label: allowed.single.label, key: allowed.single.key } : null,
