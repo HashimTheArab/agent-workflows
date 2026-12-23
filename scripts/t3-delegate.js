@@ -20,6 +20,27 @@ function findModel(token) {
   return MODEL_ENTRIES.find((m) => m.id === token) || null
 }
 
+// Resolve an optional models.json profile (explicit --profile / args.profile overrides AGENT_WORKFLOWS_PROFILE).
+// Empty AGENT_WORKFLOWS_PROFILE clears the env var (matching AGENT_WORKFLOWS_ALLOWED_MODELS); whitespace-only env values,
+// explicit blank args, and unknown names fail closed so a typo never silently falls back to default routing.
+function resolveProfile(explicitName, env = process.env) {
+  const hasExplicit = explicitName !== undefined && explicitName !== null
+  const envRaw = env?.AGENT_WORKFLOWS_PROFILE
+  const raw = hasExplicit ? explicitName : (envRaw !== undefined && envRaw !== '' ? envRaw : '')
+  if (!hasExplicit && !raw) {
+    return { active: false, name: '', roles: { ...ROLES }, profile: null, error: '' }
+  }
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { active: true, name: '', roles: { ...ROLES }, profile: null, error: 'profile must be a non-empty models.json profile name' }
+  }
+  const name = raw.trim()
+  if (!Object.hasOwn(PROFILES, name)) {
+    return { active: true, name, roles: { ...ROLES }, profile: null, error: `unknown profile: ${name} (available: ${Object.keys(PROFILES).join(', ')})` }
+  }
+  const profile = PROFILES[name]
+  return { active: true, name, roles: { ...ROLES, ...profile }, profile, error: '' }
+}
+
 // Parse a comma-separated string or string array of models.json keys or exact model IDs.
 // Empty, blank, trailing-comma or unknown entries fail closed (allow nothing) so a typo cannot open the lock.
 function parseModelList(spec) {
@@ -525,6 +546,7 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
 module.exports = {
   MODELS, ROLES, PROFILES, model,
   findModel,
+  resolveProfile,
   parseModelList,
   effectiveAllowedModels,
   filterChain,

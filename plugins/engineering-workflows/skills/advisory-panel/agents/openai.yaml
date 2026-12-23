@@ -1,0 +1,3 @@
+interface:
+  display_name: "Advisory Panel"
+  short_description: "Consult a read-only cross-family panel before major coding decisions"

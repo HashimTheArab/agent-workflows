@@ -6,22 +6,12 @@ const { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
-// Semantic role routing backed by models.json:
-// - execute (fixers) uses models.json roles.execute (Codex Sol) to avoid burning judge quota on coding loops.
-// - reviewRisky / judge / arbiter / closure prefer models.json judge/reviewRisky (Claude Opus via T3 when available)
-//   and fall back to the first Codex model on reviewFallback (Astra) on strict Claude usage limits or outside T3.
-const EXECUTE = t3.model('execute')
-const JUDGE_PRIMARY = t3.model('judge')
-const RISKY_PRIMARY = t3.model('reviewRisky')
-const CODEX_JUDGE = [t3.ROLES.judge, ...t3.ROLES.reviewFallback].map((k) => t3.MODELS[k]).find((m) => m.driver === 'codex')
+// Semantic role routing backed by models.json (and optional profile overrides via args.profile or AGENT_WORKFLOWS_PROFILE):
+// - execute (fixers) uses the active profile's execute role (default: Codex Sol; e.g. Claude Opus under neon-opus,
+//   falling back to Astra on strict Claude usage limits or outside T3 when execute is non-Codex).
+// - reviewRisky / judge / arbiter / closure follow the active profile's reviewRisky/judge roles with fallback along
+//   reviewFallback / Codex judge on strict Claude usage limits or outside T3.
 const uniqueChain = (xs) => xs.filter((m, i) => m && xs.findIndex((o) => o?.id === m.id && o?.driver === m.driver) === i)
-const ROLE_POLICY = {
-  execute: { mode: 'worktree-write', t3Role: 'implementation', readOnly: false, verifyUntouched: false, chain: uniqueChain([EXECUTE]) },
-  reviewRisky: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([RISKY_PRIMARY, CODEX_JUDGE]) },
-  judge: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
-  arbiter: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
-  closure: { mode: 'isolated-worktree', t3Role: 'review', readOnly: false, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
-}
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
 
@@ -76,8 +66,24 @@ async function runShell(label, cmd) {
 
 async function main() {
   const args = JSON.parse(fs.readFileSync(0, 'utf8'))
+  const profile = t3.resolveProfile(args.profile)
+  if (profile.active && profile.error) throw new Error(profile.error)
   const allowed = t3.effectiveAllowedModels(args.models)
   if (allowed.active && allowed.error) throw new Error(allowed.error)
+  const EXECUTE = t3.findModel(profile.roles.execute)
+  const JUDGE_PRIMARY = t3.findModel(profile.roles.judge)
+  const RISKY_PRIMARY = t3.findModel(profile.roles.reviewRisky)
+  const FALLBACK_MODELS = (profile.roles.reviewFallback || []).map((k) => t3.findModel(k)).filter(Boolean)
+  const CODEX_JUDGE = [profile.roles.judge, ...(profile.roles.reviewFallback || [])]
+    .map((k) => t3.findModel(k))
+    .find((m) => m?.driver === 'codex')
+  const ROLE_POLICY = {
+    execute: { mode: 'worktree-write', t3Role: 'implementation', readOnly: false, verifyUntouched: false, chain: EXECUTE?.driver === 'codex' ? uniqueChain([EXECUTE]) : uniqueChain([EXECUTE, CODEX_JUDGE]) },
+    reviewRisky: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([RISKY_PRIMARY, ...FALLBACK_MODELS]) },
+    judge: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
+    arbiter: { mode: 'read-only', t3Role: 'review', readOnly: true, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
+    closure: { mode: 'isolated-worktree', t3Role: 'review', readOnly: false, verifyUntouched: true, chain: uniqueChain([JUDGE_PRIMARY, CODEX_JUDGE]) },
+  }
   const source = fs.readFileSync(workflow, 'utf8').replace(/^export const meta =/, 'const meta =')
   const AsyncFunction = (async () => {}).constructor
   const run = new AsyncFunction('args', 'agent', 'parallel', 'phase', 'log', 'codexHost', source)
@@ -96,8 +102,15 @@ async function main() {
     const claude = m.driver === 'claudeAgent'
     return t3.resolveTarget(t3Caps, { driverKinds: [m.driver], model: m.id, effort: m.effort, allowAnyDriver: claude })
   }
-  const reviewChain = t3.filterChain([t3.model('reviewPrimary'), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
+  const reviewChain = t3.filterChain(uniqueChain([t3.findModel(profile.roles.reviewPrimary), ...FALLBACK_MODELS]), allowed)
   const primaryId = reviewChain[0]?.id || ''
+  const profileDualReview = Boolean(
+    profile.active &&
+    profile.profile &&
+    Object.hasOwn(profile.profile, 'reviewPrimary') &&
+    Object.hasOwn(profile.profile, 'reviewRisky') &&
+    profile.roles.reviewPrimary !== profile.roles.reviewRisky
+  )
   const roleChain = (role) => {
     const policy = ROLE_POLICY[role]
     if (!policy) throw new Error(`Unknown semantic role: ${role}`)
@@ -124,7 +137,7 @@ async function main() {
     }
     return { policy, entries }
   }
-  const canRunRoleInT3 = (role) => resolveRolePlan(role).entries.some((e) => e.kind === 't3')
+  const canRunRoleInT3 = (role) => resolveRolePlan(role).entries[0]?.kind === 't3'
   const canRunRole = (role) => resolveRolePlan(role).entries.length > 0
   const roleConfig = Object.fromEntries(Object.keys(ROLE_POLICY).map((role) => {
     const { policy, entries } = resolveRolePlan(role)
@@ -149,17 +162,30 @@ async function main() {
     }
     return JSON.parse(fs.readFileSync(resolved, 'utf8'))
   }
+  const primaryModel = reviewChain[0] || null
+  const primaryPreflight = !primaryModel
+    ? '{ echo "no allowed review model"; exit 1; }'
+    : resolveModelTarget(primaryModel)
+      ? ''
+      : primaryModel.driver === 'codex'
+        ? 'command -v codex > /dev/null || { echo "codex is not installed"; exit 1; }'
+        : primaryModel.driver === 'claudeAgent'
+          ? 'command -v claude > /dev/null || { echo "claude is not installed"; exit 1; }'
+          : `{ echo ${JSON.stringify(`${primaryModel.label} requires T3 Code`)}; exit 1; }`
   const host = {
     scripts: __dirname,
+    profile: profile.active ? profile.name : '',
+    defaultDeep: profileDualReview,
     primary: reviewChain[0]?.id || '',
     deep: defaultDeepEntry ? defaultDeepEntry.model.id : (riskyChain[0]?.id || ''),
     deepFallback: riskyChain[1]?.id || '',
     riskyId: RISKY_PRIMARY.id,
-    risky: (riskyChain[0] || t3.model('reviewRisky')).label,
+    risky: (riskyChain[0] || RISKY_PRIMARY).label,
     allowedModels: allowed.active ? allowed.canonical : '',
     singleModel: allowed.single ? { id: allowed.single.id, label: allowed.single.label, key: allowed.single.key } : null,
     canRunRoleInT3,
     canRunRole,
+    primaryPreflight,
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
     readJson,

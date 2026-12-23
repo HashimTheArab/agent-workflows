@@ -255,7 +255,7 @@ class T3DelegateTest(unittest.TestCase):
             p.chmod(0o755)
         (self.fake / "caps.json").write_text(json.dumps(DEFAULT_CAPS))
         (self.fake / "body.md").write_text("Intro\n")
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_"))}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_ACP_MCP_", "AGENT_WORKFLOWS_ALLOWED_", "AGENT_WORKFLOWS_PROFILE"))}
         self.env = {
             **base_env,
             "AGENT_WORKFLOWS_NO_T3": "0",
@@ -1638,6 +1638,260 @@ const t3 = require({json.dumps(str(T3_MOD))})
         calls = self.t3_calls()
         self.assertEqual(len(calls), 1, f"cancelled launch must not trigger shared fallback: {calls}")
         self.assertEqual(calls[0].get("isolation"), "worktree")
+
+    def test_resolve_profile_unit(self) -> None:
+        script = f"""
+const t3 = require({json.dumps(str(T3_MOD))})
+console.log(JSON.stringify({{
+  none: t3.resolveProfile(undefined, {{}}),
+  emptyEnv: t3.resolveProfile(undefined, {{ AGENT_WORKFLOWS_PROFILE: '' }}),
+  neonOpus: t3.resolveProfile('neon-opus', {{}}),
+  fromEnv: t3.resolveProfile(undefined, {{ AGENT_WORKFLOWS_PROFILE: 'neon-opus' }}),
+  overrideEnv: t3.resolveProfile('neon-lead', {{ AGENT_WORKFLOWS_PROFILE: 'neon-opus' }}),
+  blankArg: t3.resolveProfile('', {{ AGENT_WORKFLOWS_PROFILE: 'neon-opus' }}),
+  blankEnv: t3.resolveProfile(undefined, {{ AGENT_WORKFLOWS_PROFILE: '   ' }}),
+  unknown: t3.resolveProfile('no-such-profile', {{}}),
+  nonString: t3.resolveProfile(42, {{}}),
+}}))
+"""
+        r = subprocess.run(["node", "-e", script], cwd=self.wt, env=self.env, capture_output=True, text=True, check=True)
+        out = json.loads(r.stdout)
+        self.assertFalse(out["none"]["active"])
+        self.assertFalse(out["emptyEnv"]["active"])
+        self.assertEqual(out["none"]["roles"]["execute"], "sol")
+        self.assertTrue(out["neonOpus"]["active"])
+        self.assertEqual(out["neonOpus"]["error"], "")
+        self.assertEqual(out["neonOpus"]["roles"]["execute"], "opus")
+        self.assertEqual(out["neonOpus"]["roles"]["reviewPrimary"], "opus")
+        self.assertEqual(out["neonOpus"]["roles"]["reviewRisky"], "astra")
+        self.assertEqual(out["neonOpus"]["roles"]["judge"], "opus")
+        self.assertEqual(out["fromEnv"]["name"], "neon-opus")
+        self.assertEqual(out["overrideEnv"]["name"], "neon-lead")
+        self.assertEqual(out["overrideEnv"]["roles"]["execute"], "sol")
+        for bad_key in ("blankArg", "blankEnv", "unknown", "nonString"):
+            self.assertTrue(out[bad_key]["active"], bad_key)
+            self.assertTrue(out[bad_key]["error"], bad_key)
+
+    def test_neon_opus_profile_routing_dual_review_and_allowlist_precedence(self) -> None:
+        args = self.require_fix()
+        args.pop("deep", None)
+        self.without_clis()
+        # 1) profile: "neon-opus" (deep omitted) runs parallel blind Opus + Astra reviews, Opus fixer, Opus closure, Opus arbiter.
+        answer = json.loads((self.fake / "answer.json").read_text())
+        answer["findings"] = [
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "real bug", "scenario": "s"},
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 2, "title": "false alarm", "scenario": "s"},
+        ]
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
+        (self.fake / "fix").touch()
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
+            "outcome": "done", "reason": "settled", "head": "HEAD_SHA",
+            "dispositions": [
+                {"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""},
+                {"id": "C1.2", "action": "rejected", "correctness": False, "test": "", "reason": "not real", "causedBy": ""},
+            ],
+        }))
+        # Closure and arbiter start together in either order, so one combined answer serves both.
+        for task in (4, 5):
+            (self.fake / f"answer-task-{task}.json").write_text(json.dumps({
+                "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
+                "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+                "verdict": "rejection-valid", "reason": "ok",
+            }))
+        r1 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus full"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+        calls1 = self.t3_calls()
+        by_title1 = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in calls1}
+        primary_calls = [c for c in calls1 if c["title"].startswith("Review ")]
+        self.assertEqual(len(primary_calls), 1, calls1)
+        self.assertEqual(primary_calls[0]["target"]["model"], RISKY["id"])
+        self.assertEqual(by_title1["converge-pr: deep review r1"], ("codexProxy", LAST["id"], "review"))
+        self.assertEqual(by_title1["converge-pr: fixer r1"], ("claudeProxy", RISKY["id"], "implementation"))
+        self.assertEqual(by_title1["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
+        self.assertEqual(by_title1["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))
+
+        # 2) Explicit deep: false under neon-opus runs only primary Opus review (no deep review).
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        for p in self.fake.glob("answer-task-*.json"):
+            p.unlink()
+        (self.fake / "fix").unlink(missing_ok=True)
+        answer["findings"] = []
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        r2 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "deep": False, "done": "neon opus single"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+        calls2 = self.t3_calls()
+        self.assertEqual(len(calls2), 1, calls2)
+        self.assertEqual(calls2[0]["target"]["model"], RISKY["id"])
+
+        # 3) AGENT_WORKFLOWS_PROFILE=neon-opus enables dual review; explicit args.profile="neon-lead" overrides it.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        r3 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "done": "neon opus env"}),
+            cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_PROFILE": "neon-opus"}, capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
+        models3 = {c["target"]["model"] for c in self.t3_calls()}
+        self.assertEqual(models3, {RISKY["id"], LAST["id"]})
+
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        r4 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-lead", "done": "override env profile"}),
+            cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_PROFILE": "neon-opus"}, capture_output=True, text=True,
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr + r4.stdout)
+        calls4 = self.t3_calls()
+        self.assertEqual(len(calls4), 1, calls4)
+        self.assertEqual(calls4[0]["target"]["model"], PRIMARY["id"])
+
+        # 4) Allowlist precedence: AGENT_WORKFLOWS_ALLOWED_MODELS=sol,astra overrides neon-opus and never launches Opus.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        r5 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "done": "allowlist beats profile"}),
+            cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_ALLOWED_MODELS": "sol,astra"}, capture_output=True, text=True,
+        )
+        self.assertEqual(r5.returncode, 0, r5.stderr + r5.stdout)
+        models5 = [c["target"]["model"] for c in self.t3_calls()]
+        self.assertEqual(set(models5), {PRIMARY["id"], LAST["id"]})
+        self.assertNotIn(RISKY["id"], models5)
+
+        # 5) neon-opus + opusFirst: true runs Opus primary and Astra second review without false collision.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        r6 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "opusFirst": True, "done": "neon opus first"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r6.returncode, 0, r6.stderr + r6.stdout)
+        models6 = [c["target"]["model"] for c in self.t3_calls()]
+        self.assertEqual(models6, [RISKY["id"], LAST["id"]])
+
+        # 6) Unknown profile fails closed before any T3 call.
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        r7 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "unknown-profile", "done": "bad profile"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r7.returncode, 2, r7.stderr + r7.stdout)
+        self.assertIn("unknown profile", r7.stderr)
+        self.assertEqual(self.t3_calls(), [])
+
+        # 7) Strict Claude usage limit on Opus execute (fixer) under neon-opus falls back cleanly to Astra.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        answer["findings"] = [{"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"}]
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        (self.fake / "fix").touch()
+        (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
+        # Because limit-RISKY is active, primary falls back to Astra (task-2), fixer falls back to Astra (task-4), closure falls back to Astra (task-6).
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
+            "outcome": "done", "reason": "fixed", "head": "HEAD_SHA",
+            "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""}],
+        }))
+        (self.fake / "answer-task-6.json").write_text(json.dumps({
+            "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
+            "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+        }))
+        r8 = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "deep": False, "done": "neon opus fixer fallback"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
+        self.assertEqual(r8.returncode, 0, r8.stderr + r8.stdout)
+        fixer_models = [c["target"]["model"] for c in self.t3_calls() if c["title"] == "converge-pr: fixer r1"]
+        self.assertEqual(fixer_models, [RISKY["id"], LAST["id"]])
+
+        # 8) Checkpoint identity includes profile: resuming an interrupted neon-opus run without neon-opus fails closed.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        for p in self.fake.glob("answer-task-*.json"):
+            p.unlink()
+        (self.fake / "fix").unlink(missing_ok=True)
+        answer["findings"] = []
+        (self.fake / "answer.json").write_text(json.dumps(answer))
+        (self.fake / f"limit-{LAST['id']}").write_text("internal server error")
+        r_int = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus checkpoint"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        (self.fake / f"limit-{LAST['id']}").unlink(missing_ok=True)
+        self.assertEqual(r_int.returncode, 1, r_int.stderr + r_int.stdout)
+        self.assertTrue(json.loads(r_int.stdout).get("resume"))
+        r_mismatch = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-lead", "done": "neon opus checkpoint"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_mismatch.returncode, 1, r_mismatch.stderr + r_mismatch.stdout)
+        self.assertIn("same worktree, head, base", json.loads(r_mismatch.stdout)["handBack"])
+        # Resuming with explicit profile="neon-opus" succeeds even if an overridden AGENT_WORKFLOWS_PROFILE differs across shells.
+        r_override_int = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus checkpoint"}),
+            cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_PROFILE": "neon-lead"}, capture_output=True, text=True,
+        )
+        self.assertEqual(r_override_int.returncode, 0, r_override_int.stderr + r_override_int.stdout)
+        self.assertTrue(json.loads(r_override_int.stdout)["ready"])
+
+        # 9) Missing T3 Astra provider + missing codex CLI fails in preflight before spending a round even when T3 Opus is available.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        caps = json.loads((self.fake / "caps.json").read_text())
+        caps["providers"] = [p for p in caps["providers"] if p["providerInstanceId"] != "codexProxy"]
+        (self.fake / "caps.json").write_text(json.dumps(caps))
+        try:
+            r_no_astra = subprocess.run(
+                ["node", str(CONVERGE_PR)],
+                input=json.dumps({**args, "profile": "neon-opus", "done": "missing astra"}),
+                cwd=self.wt, env=self.env, capture_output=True, text=True,
+            )
+        finally:
+            (self.fake / "caps.json").write_text(json.dumps(DEFAULT_CAPS))
+        self.assertEqual(r_no_astra.returncode, 1, r_no_astra.stderr + r_no_astra.stdout)
+        res_no_astra = json.loads(r_no_astra.stdout)
+        self.assertEqual(res_no_astra["roundsUsed"], 0)
+        self.assertIn("codex is not installed", res_no_astra["handBack"])
+        self.assertEqual(self.t3_calls(), [])
+
+        # 10) Unavailable T3-only primary reviewer (e.g. neon with Sol-only T3) fails in preflight before launching any review.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        r_no_neon = subprocess.run(
+            ["node", str(CONVERGE_PR)],
+            input=json.dumps({**args, "profile": "neon-opus", "models": ["neon", "sol"], "done": "missing neon"}),
+            cwd=self.wt, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_no_neon.returncode, 1, r_no_neon.stderr + r_no_neon.stdout)
+        res_no_neon = json.loads(r_no_neon.stdout)
+        self.assertEqual(res_no_neon["roundsUsed"], 0)
+        self.assertIn("requires T3 Code", res_no_neon["handBack"])
+        self.assertEqual(self.t3_calls(), [])
 
 
 if __name__ == "__main__":
