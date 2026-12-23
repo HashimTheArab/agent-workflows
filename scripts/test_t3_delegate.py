@@ -552,8 +552,7 @@ t3.runTaskAsync({{ target: {{}}, prompt: 'check', schema: {{}}, timeoutMs: 1000 
         (self.bin / "ssh").write_text(SSH)
         (self.bin / "ssh").chmod(0o755)
         self.git("remote", "set-url", "origin", "git@github.com:o/r.git")
-        self.git("config", "core.sshCommand", f"FAKE={self.fake} {self.bin}/ssh")
-        self.git("config", "ssh.variant", "ssh")
+        self.env["GIT_SSH_COMMAND"] = "ssh"
         self.git("config", f"url.{self.tmp}/up.git.insteadOf", "https://github.com/o/r")
         # Fake gh matching converge-pr's pr view / repo view / graphql calls.
         (self.fake / "threads.json").write_text(json.dumps({
