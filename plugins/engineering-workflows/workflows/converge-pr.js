@@ -318,6 +318,7 @@ const OPUS_READY = `${host ? (host.canRunRoleInT3('execute') ? 'true' : 'false')
 // login get one try, alone and scoped to that repository, so no other helper stores its token.
 // Preflight verifies required tools, reviewer script, writable Git dir, clean checkout, origin push URL and PR head before any round is used.
 // It also reads the rounds an earlier run recorded in the PR body; the highest count anywhere wins, so a stray or legacy line cannot lower it.
+// CONTEXT covers a set model allowlist, so a locked rerun cannot resume a review from a model it refuses.
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER} ] || { echo "reviewer script not found: ${REVIEWER}"; exit 1; }
 [ -f ${scripts}/converge-ops.js ] || { echo "missing converge-ops.js"; exit 1; }
@@ -330,7 +331,7 @@ set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
-echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk '$0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { inside = 0; rem = 0; next } !inside { next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')}`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const DRAFT = fetched.output.match(/^DRAFT=([a-f0-9]{40})$/m)?.[1]
 const FORK = fetched.output.match(/^FORK=([a-f0-9]{40})$/m)?.[1]
 const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
@@ -438,8 +439,8 @@ try {
     try {
       out = await gated(label, tail)
     } catch (e) {
-      // Retry once on a transient detached primary reviewer failure (exit 3), never on a gate failure or opus-first.
-      if (preferOpus || e.failure || e.exitCode !== 3) throw e
+      // Retry once on a transient detached primary reviewer failure (exit 3), never on a gate failure, opus-first or an opusOnly usage limit.
+      if (preferOpus || e.failure || e.exitCode !== 3 || (opusOnly && e.message.includes('--opus-only allows no fallback'))) throw e
       out = await gated(label, tail)
     }
     const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))

@@ -267,7 +267,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         scen = {
@@ -285,7 +285,7 @@ class ConvergeBotsTest(unittest.TestCase):
         out = subprocess.run(["node", str(self.tmp / "harness.cjs"), str(WORKFLOW), str(self.tmp / "scen.json")],
                              check=True, capture_output=True, text=True,
                              env={**base_env, "FAKE": str(self.fake), "GIT_CONFIG_GLOBAL": "/dev/null",
-                                  "GIT_TERMINAL_PROMPT": "0"})
+                                  "GIT_TERMINAL_PROMPT": "0", **({"AGENT_WORKFLOWS_ALLOWED_MODELS": allowed} if allowed else {})})
         return json.loads(out.stdout)
 
     def test_codex_host_runs_the_workflow_with_sol_and_astra(self) -> None:
@@ -755,6 +755,19 @@ signal.pause()
         self.assertNotIn("fixer r1", resumed["calls"])
         self.assertNotIn("codex r1", resumed["calls"])
         self.assertNotIn("Resume: ", (self.fake / "body.md").read_text())
+
+    def test_model_lock_refuses_an_unlocked_checkpoint(self) -> None:
+        self.size_repo()
+        out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True)
+        self.assertTrue(out["result"]["resume"])
+        body = (self.fake / "body.md").read_text()
+        locked = self.run_workflow([[]], base="base", body=body, deepReview=True, allowed="opus")
+        self.assertFalse(locked["result"]["ready"], locked["result"])
+        self.assertIn("same worktree, head, base", locked["result"]["handBack"])
+        self.assertNotIn("deep review r1", locked["calls"])
+        unlocked = self.run_workflow([[]], base="base", body=body, deepReview=True)
+        self.assertTrue(unlocked["result"]["ready"], unlocked["result"])
+        self.assertNotIn("codex r1", unlocked["calls"])
 
     def test_retarget_during_interruption_blocks_resume(self) -> None:
         self.size_repo()

@@ -15,9 +15,9 @@ const TERMINAL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // Why AGENT_WORKFLOWS_ALLOWED_MODELS (comma-separated models.json keys or exact IDs) forbids this model ID, or '' if it
-// may run. An unknown entry allows nothing, so a typo cannot open the lock.
+// may run. An unknown or blank entry allows nothing, so a typo cannot open the lock.
 function modelRefusal(id, env = process.env) {
-  const list = (env.AGENT_WORKFLOWS_ALLOWED_MODELS || '').trim()
+  const list = env.AGENT_WORKFLOWS_ALLOWED_MODELS
   if (!list) return ''
   const allowed = list.split(',').map((s) => s.trim()).filter(Boolean).map((s) => (Object.hasOwn(MODELS, s) ? MODELS[s].id : s))
   return allowed.includes(id) ? '' : `model ${id || 'unknown'} is not in AGENT_WORKFLOWS_ALLOWED_MODELS (${list})`

@@ -332,8 +332,8 @@ const t3 = require({json.dumps(str(T3_MOD))})
   console.log(JSON.stringify(out))
 }})()
 """
-        # (allowlist, Sol runs, Opus runs): keys, exact IDs, no lock, and a typo that must not open the lock.
-        for allowed, sol, opus in (("opus", False, True), (RISKY["id"], False, True), (" sol , opus ", True, True), ("", True, True), ("opsu", False, False), (",", False, False)):
+        # (allowlist, Sol runs, Opus runs): keys, exact IDs, no lock, and a typo or blank that must not open the lock.
+        for allowed, sol, opus in (("opus", False, True), (RISKY["id"], False, True), (" sol , opus ", True, True), ("", True, True), ("opsu", False, False), (",", False, False), ("   ", False, False)):
             with self.subTest(allowed=allowed):
                 (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
                 r = subprocess.run(["node", "-e", script], cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_ALLOWED_MODELS": allowed}, capture_output=True, text=True, check=True)
@@ -827,13 +827,20 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertIn("the extra review is a second Opus run", (self.fake / "body.md").read_text())
 
     def test_opus_only_converge_stops_on_a_usage_limit(self) -> None:
-        args = {**self.prepare_workflow(), "opusOnly": True}
+        args = {**self.prepare_workflow(), "opusOnly": True, "deep": False}
         (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
         self.assertFalse(json.loads(r.stdout)["ready"])
-        self.assertEqual({c["target"]["model"] for c in self.t3_calls()}, {RISKY["id"]})
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [RISKY["id"]])
         self.assertFalse((self.fake / "cli-called").exists())
+
+    def test_opus_only_converge_retries_other_failures_once(self) -> None:
+        args = {**self.prepare_workflow(), "opusOnly": True, "deep": False}
+        (self.fake / f"limit-{RISKY['id']}").write_text("internal server error")
+        r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [RISKY["id"]] * 2)
 
     def test_allowed_models_stop_the_converge_fallback_to_astra(self) -> None:
         args = self.prepare_workflow()
