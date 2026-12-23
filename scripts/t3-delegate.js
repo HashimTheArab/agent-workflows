@@ -21,23 +21,24 @@ function findModel(token) {
 }
 
 // Parse a comma-separated string or string array of models.json keys or exact model IDs.
-// Empty, blank or unknown entries fail closed (allow nothing) so a typo cannot open the lock.
+// Empty, blank, trailing-comma or unknown entries fail closed (allow nothing) so a typo cannot open the lock.
 function parseModelList(spec) {
   if (spec === undefined || spec === null) return { active: false, entries: null, ids: null, invalid: [], raw: '' }
   let rawItems, rawText
   if (Array.isArray(spec)) {
     if (!spec.every((x) => typeof x === 'string')) return { active: true, entries: [], ids: new Set(), invalid: ['non-string entry'], raw: JSON.stringify(spec) }
-    rawItems = spec.flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean)
+    rawItems = spec.flatMap((s) => s.split(',')).map((s) => s.trim())
     rawText = spec.join(',')
   } else if (typeof spec === 'string') {
     if (spec === '') return { active: false, entries: null, ids: null, invalid: [], raw: '' }
-    rawItems = spec.split(',').map((s) => s.trim()).filter(Boolean)
+    rawItems = spec.split(',').map((s) => s.trim())
     rawText = spec
   } else {
     return { active: true, entries: [], ids: new Set(), invalid: ['invalid model list'], raw: String(spec) }
   }
   const entries = [], seen = new Set(), invalid = []
   for (const token of rawItems) {
+    if (!token) { invalid.push('empty'); continue }
     const m = findModel(token)
     if (!m) { invalid.push(token); continue }
     if (!seen.has(m.id)) { seen.add(m.id); entries.push(m) }
@@ -489,7 +490,15 @@ async function runTaskAsync({ target, prompt, schema, role = 'review', title = '
         const settled = await cancel('timed out')
         return { ok: false, timedOut: true, settled, isolation: isolation(), status: 'timed_out', error: `timed out after ${Math.round(timeoutMs / 1000)}s`, text: '', taskId }
       }
-      if (isTaskDone(cur)) return { ...evaluateCompletedTask(cur, check), settled: true, isolation: isolation(), taskId }
+      if (isTaskDone(cur)) {
+        const evaluated = evaluateCompletedTask(cur, check)
+        const reported = cur.executedModel || cur.model || ''
+        const execRefusal = evaluated.ok && reported ? modelRefusal(reported, env, allowedModels) : ''
+        if (execRefusal) {
+          return { ok: false, rejected: true, settled: true, timedOut: false, isolation: isolation(), taskId, status: 'refused', error: execRefusal, text: '', raw: cur }
+        }
+        return { ...evaluated, settled: true, isolation: isolation(), taskId }
+      }
       const envPoll = Number(env.T3_DELEGATE_POLL_MS)
       const step = pollMs ?? (envPoll > 0 ? envPoll : (polls < 5 ? 2000 : 5000))
       const bounded = (pollMs != null || envPoll > 0) ? step : Math.max(250, Math.min(step, Math.floor(timeoutMs / 4)))

@@ -380,9 +380,17 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (!treeClean() || parent.status !== 0 || !parent.stdout.startsWith(`# branch.oid ${head}\n`) || /^[^#]/m.test(parent.stdout)) {
       return { result: null, timedOut: res.timedOut, limited: false, unsettled: res.settled === false }
     }
+    if (res.status === 'refused') {
+      return { result: null, timedOut: false, limited: false, refused: res.error || 'model refused', unsettled: false }
+    }
     if (res.ok && res.result) {
+      const executed = res.raw?.executedModel || res.raw?.model || target.model
+      const execRefusal = t3.modelRefusal(executed, process.env, modelsSpec)
+      if (execRefusal) {
+        return { result: null, timedOut: false, limited: false, refused: execRefusal, unsettled: false }
+      }
       fs.writeFileSync(answer, JSON.stringify(res.result))
-      return { result: res.result, model: res.raw?.executedModel || res.raw?.model || target.model, timedOut: false, limited: false, unsettled: false }
+      return { result: res.result, model: executed, timedOut: false, limited: false, unsettled: false }
     }
     const limited = !res.timedOut && res.status !== 'completed' && res.settled !== false && (claude
       ? ['failed', 'error'].includes(res.status) && isClaudeUsageLimit(res.text || res.error)
@@ -467,7 +475,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
     if (t3.isAvailable()) fs.writeFileSync(at('timed_out'), '3')
     return
   }
-  if (!r && review.refused) die(3, `no usable review: the previous reviewer was over its usage limit and ${review.refused}: ${dir}`)
+  if (!r && review.refused) die(3, `no usable review: ${limitedModels.length ? 'the previous reviewer was over its usage limit and ' : ''}${review.refused}: ${dir}`)
   if (!r && review.limited && allowed.active) {
     const names = [...limitedModels, activeModel].map((m) => (m.key ? nick(m.key) : m.label)).join(' and ')
     die(3, `no usable review: ${names} hit usage limit and no allowed fallback remains: ${dir}`)

@@ -96,11 +96,25 @@ async function main() {
     const claude = m.driver === 'claudeAgent'
     return t3.resolveTarget(t3Caps, { driverKinds: [m.driver], model: m.id, effort: m.effort, allowAnyDriver: claude })
   }
+  const reviewChain = t3.filterChain([t3.model('reviewPrimary'), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
+  const primaryId = reviewChain[0]?.id || ''
+  const roleChain = (role) => {
+    const policy = ROLE_POLICY[role]
+    if (!policy) throw new Error(`Unknown semantic role: ${role}`)
+    const filtered = t3.filterChain(policy.chain, allowed)
+    // When multiple models are allowed and deep review would otherwise duplicate the primary model, prefer a distinct allowed model first.
+    if (role === 'reviewRisky' && allowed.active && allowed.entries.length > 1 && primaryId && filtered[0]?.id === primaryId) {
+      const others = filtered.filter((m) => m.id !== primaryId)
+      const fallbackOthers = others.length ? others : allowed.entries.filter((m) => m.id !== primaryId)
+      return uniqueChain([...fallbackOthers, ...filtered])
+    }
+    return filtered
+  }
   const resolveRolePlan = (role) => {
     const policy = ROLE_POLICY[role]
     if (!policy) throw new Error(`Unknown semantic role: ${role}`)
     const entries = []
-    for (const m of t3.filterChain(policy.chain, allowed)) {
+    for (const m of roleChain(role)) {
       const t3Target = resolveModelTarget(m)
       if (t3Target) {
         entries.push({ model: m, t3Target, kind: 't3' })
@@ -120,8 +134,7 @@ async function main() {
     }]
   }))
   const defaultDeepEntry = resolveRolePlan('reviewRisky').entries[0]
-  const reviewChain = t3.filterChain([t3.model('reviewPrimary'), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
-  const riskyChain = t3.filterChain(ROLE_POLICY.reviewRisky.chain, allowed)
+  const riskyChain = roleChain('reviewRisky')
   const gitDir = (() => {
     if (!args.wt) return ''
     const g = spawnSync('git', ['-C', args.wt, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' })

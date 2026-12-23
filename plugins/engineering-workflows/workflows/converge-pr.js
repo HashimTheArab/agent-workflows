@@ -35,21 +35,23 @@ const opusFirst = A.opusFirst === true
 if (opusFirst && !host) throw new Error('opusFirst requires the Codex workflow launcher')
 let MODELS_ARG = ''
 if (A.models !== undefined) {
+  let rawTokens
   if (typeof A.models === 'string') {
-    MODELS_ARG = A.models.split(',').map((s) => s.trim()).filter(Boolean).join(',')
+    rawTokens = A.models.split(',').map((s) => s.trim())
   } else if (Array.isArray(A.models) && A.models.every((x) => typeof x === 'string')) {
-    MODELS_ARG = A.models.flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean).join(',')
+    rawTokens = A.models.flatMap((s) => s.split(',')).map((s) => s.trim())
   } else {
     throw new Error('models must be a non-empty string or array of model keys or IDs')
   }
-  if (!MODELS_ARG) throw new Error('models must name at least one model key or ID')
+  if (!rawTokens.length || rawTokens.some((t) => !t)) throw new Error('models must name at least one model key or ID with no blank entries')
+  MODELS_ARG = rawTokens.join(',')
 }
 const requestedModels = MODELS_ARG ? MODELS_ARG.split(',') : []
-if (!host && requestedModels.length && !requestedModels.some((m) => /^(?:opus|sonnet)$/i.test(m) || /claude/i.test(m))) {
-  throw new Error('native Claude Code can only run Claude models; use the Codex/T3 launcher for non-Claude models')
+if (!host && requestedModels.length && !requestedModels.some((m) => /^opus$/i.test(m) || /opus/i.test(m))) {
+  throw new Error('native Claude Code requires Opus for review and judge steps; use the Codex/T3 launcher for non-Opus model locks')
 }
-const nativeShellOpus = !host && requestedModels.length > 0 && requestedModels.every((m) => /opus/i.test(m))
-const singleModelLabel = host ? (host.singleModel?.label || '') : (requestedModels.length === 1 ? requestedModels[0] : '')
+let nativeShellOpus = !host && requestedModels.length > 0 && requestedModels.every((m) => /opus/i.test(m))
+let singleModelLabel = host ? (host.singleModel?.label || '') : ''
 if (opusFirst && singleModelLabel) throw new Error('opusFirst requires a fallback model; use deep: true with a single-model lock')
 const requestExtra = A.deep === true || opusFirst
 const DEEP = host ? host.deep : 'Opus'
@@ -320,16 +322,23 @@ const result = async (extra) => {
 
 
 // Verify at least one runnable provider/CLI exists for the active model policy before spending any round.
+// In native Claude mode, also emit effective allowlist capabilities so env-only locks and key+ID aliases are enforced accurately.
 const MODEL_PREFLIGHT = host
   ? (host.canRunRole('execute')
     ? (host.canRunRoleInT3('execute') ? 'true' : 'command -v codex > /dev/null || { echo "codex is not installed"; exit 1; }')
     : `{ echo "no runnable provider or CLI for allowed models${host.allowedModels ? ` (${host.allowedModels})` : ''}"; exit 1; }`)
-  : `${nativeShellOpus ? 'command -v claude > /dev/null || ' : '( [ -z "${AGENT_WORKFLOWS_ALLOWED_MODELS:-}" ] && command -v codex > /dev/null ) || '}node -e '
+  : `node -e '
   const cp = require("node:child_process")
   const t3 = require("node:module").createRequire(process.argv[1])("./t3-delegate.js")
   const spec = process.argv[2] || undefined
   const allowed = t3.effectiveAllowedModels(spec)
   if (allowed.active && allowed.error) { console.error(allowed.error); process.exit(1) }
+  if (allowed.active) {
+    const opusId = t3.model("judge").id, sonnetId = t3.model("shell").id
+    if (!allowed.ids.has(opusId)) { console.error("native Claude Code requires Opus for review and judge steps; use the Codex/T3 launcher for non-Opus model locks"); process.exit(1) }
+    console.log("ALLOW_SONNET=" + (allowed.ids.has(sonnetId) ? "1" : "0"))
+    if (allowed.single) console.log("SINGLE_MODEL=" + allowed.single.label)
+  }
   const chain = t3.filterChain([t3.model("reviewPrimary"), ...t3.ROLES.reviewFallback.map((k) => t3.MODELS[k])], allowed)
   const first = chain[0]
   if (!first) { console.error("no allowed review model"); process.exit(1) }
@@ -353,7 +362,7 @@ const MODEL_PREFLIGHT = host
 // A failure here returns before the body is written, so it cannot overwrite a saved count. The same step counts the lines.
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER} ] || { echo "reviewer script not found: ${REVIEWER}"; exit 1; }
 [ -f ${scripts}/converge-ops.js ] || { echo "missing converge-ops.js"; exit 1; }
-${MODEL_PREFLIGHT}
+(${MODEL_PREFLIGHT}) || exit 1
 set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && pr="$(gh api ${PR_API})" && u="$(jq -r .html_url <<<"$pr")" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")"; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
@@ -365,6 +374,11 @@ const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
 const BASE = fetched.output.match(/^BASE=([0-9a-f]{40})\s*$/m)?.[1]
 let first = fetched.exitCode === 0 && FORK && target && BASE && /^COUNT=/m.test(fetched.output) ? counted(fetched.output, 'fetch base') : null
 if (!first) return finish({ ready: false, roundsUsed: 0, handBack: `failed: fetch base failed\n${fetched.output.slice(-800)}` })
+if (!host) {
+  if (/^ALLOW_SONNET=0$/m.test(fetched.output)) nativeShellOpus = true
+  const singleFromPreflight = fetched.output.match(/^SINGLE_MODEL=(.+)$/m)?.[1]?.trim()
+  if (singleFromPreflight) singleModelLabel = singleFromPreflight
+}
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
 if (USED > prior || (prior && !resume)) return finish(usedUp(Math.max(USED, prior)))
@@ -460,7 +474,7 @@ try {
   // A finding's full text stays in the step's file; the step prints a short form of the first PAGE, then the header, which the
   // tail kept by the step's output limit always holds.
   const codex = async (label, preferOpus = false) => {
-    const f = `"$g/converge-${label.replace(/\W+/g, '-')}.json"`
+    const f = `"$g/converge-${label.replace(/\W+/g, '-')}-$(printf %s ${q(identity)} | git hash-object --stdin).json"`
     const fields = '{severity, correctness, file, line, title: .title[:120]}'
     const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${BASE}${preferOpus ? ' --opus-first' : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
     let out
@@ -468,7 +482,7 @@ try {
       out = await gated(label, tail)
     } catch (e) {
       // Retry once on a transient detached primary reviewer failure (exit 3), never on a gate failure, opus-first, or a policy/usage-limit refusal.
-      if (preferOpus || e.failure || e.exitCode !== 3 || /no allowed fallback remains|is not in allowed models|refused:/i.test(e.message)) throw e
+      if (preferOpus || e.failure || e.exitCode !== 3 || /no allowed fallback remains|is not in allowed models|refused:|was over its usage limit|were over their usage limits/i.test(e.message)) throw e
       out = await gated(label, tail)
     }
     const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))

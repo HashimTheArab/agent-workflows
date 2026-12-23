@@ -2574,14 +2574,31 @@ exec {shutil.which("git")} "$@"
         self.assertEqual(set(out["models"].values()), {RISKY["claudeAlias"]})
         self.assertTrue(self.reviews())
         self.assertTrue(all("--models opus" in r and "--opus-first" not in r for r in self.reviews()), self.reviews())
-        self.assertIn("Model lock (opus): the extra review is a second run of the same model", (self.fake / "body.md").read_text())
+        self.assertIn(f"Model lock ({RISKY['label']}): the extra review is a second run of the same model", (self.fake / "body.md").read_text())
+
+        # Key + exact ID for the same model counts as one model; env-only Opus lock routes subsequent shell steps to Opus;
+        # unknown model stops at fetch base without running gate or deep review.
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("branch", "-f", "work", "HEAD")
+        alias_dup = self.run_workflow([[]], base="base", models=["opus", RISKY["id"]], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(alias_dup["result"]["ready"], alias_dup["result"])
+        self.assertIn(f"Model lock ({RISKY['label']})", (self.fake / "body.md").read_text())
+        env_only = self.run_workflow([[]], base="base", allowed="opus", deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(env_only["result"]["ready"], env_only["result"])
+        self.assertEqual({v for k, v in env_only["models"].items() if k != "fetch base"}, {RISKY["claudeAlias"]})
+        bad_pre = self.run_workflow([[]], base="base", models=["opus", "claude-bogus"], deepReview=True)
+        self.assertFalse(bad_pre["result"]["ready"])
+        self.assertEqual(bad_pre["calls"], ["fetch base"])
 
     def test_models_lock_rejects_invalid_and_incompatible_settings(self) -> None:
         for args, error in (
             ({"models": 123}, "non-empty string or array"),
             ({"models": ""}, "at least one model"),
             ({"models": []}, "at least one model"),
-            ({"models": ["sol"]}, "native Claude Code can only run Claude models"),
+            ({"models": "opus,"}, "no blank entries"),
+            ({"models": ["opus", "  "]}, "no blank entries"),
+            ({"models": ["sol"]}, "native Claude Code requires Opus"),
+            ({"models": ["sonnet"]}, "native Claude Code requires Opus"),
             ({"models": ["opus"], "opusFirst": True}, "opusFirst"),
         ):
             with self.subTest(args=args):

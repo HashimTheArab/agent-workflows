@@ -332,8 +332,8 @@ const t3 = require({json.dumps(str(T3_MOD))})
   console.log(JSON.stringify(out))
 }})()
 """
-        # (allowlist, Sol runs, Opus runs): keys, exact IDs, no lock, and a typo or blank that must not open the lock.
-        for allowed, sol, opus in (("opus", False, True), (RISKY["id"], False, True), (" sol , opus ", True, True), ("", True, True), ("opsu", False, False), (",", False, False), ("   ", False, False)):
+        # (allowlist, Sol runs, Opus runs): keys, exact IDs, no lock, and typos/blanks/trailing commas that must not open the lock.
+        for allowed, sol, opus in (("opus", False, True), (RISKY["id"], False, True), (" sol , opus ", True, True), ("", True, True), ("opsu", False, False), ("opus,", False, False), (",opus", False, False), (",", False, False), ("   ", False, False)):
             with self.subTest(allowed=allowed):
                 (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
                 r = subprocess.run(["node", "-e", script], cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_ALLOWED_MODELS": allowed}, capture_output=True, text=True, check=True)
@@ -857,6 +857,40 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         self.assertEqual(r_widen.returncode, 2, r_widen.stderr + r_widen.stdout)
         self.assertIn("no allowed models remain", r_widen.stderr)
         self.assertEqual(self.t3_calls(), [])
+
+        # Disallowed executedModel reported at completion must be rejected and never accepted as ready.
+        (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / "executed-model-all").write_text(PRIMARY["id"])
+        r_sub = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "models": ["opus"], "deep": False, "done": "exec guard"}), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
+        (self.fake / "executed-model-all").unlink(missing_ok=True)
+        self.assertEqual(r_sub.returncode, 1, r_sub.stderr + r_sub.stdout)
+        self.assertFalse(json.loads(r_sub.stdout)["ready"])
+
+        # With models=["opus","astra"] and deep=True, primary uses Opus and deep review rotates to distinct Astra.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        self.env.pop("AGENT_WORKFLOWS_ALLOWED_MODELS", None)
+        (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
+        r_dist = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "models": ["opus", "astra"], "deep": True, "done": "distinct pair"}), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_dist.returncode, 0, r_dist.stderr + r_dist.stdout)
+        self.assertTrue(json.loads(r_dist.stdout)["ready"])
+        self.assertEqual({c["target"]["model"] for c in self.t3_calls()}, {RISKY["id"], LAST["id"]})
+
+        # With sol,opus allowed, if Sol hits usage limit and Opus fails with server error, converge must not retry Sol again.
+        (self.fake / "body.md").write_text("Intro\n")
+        (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
+        (self.fake / "seq").unlink(missing_ok=True)
+        (self.fake / f"limit-{PRIMARY['id']}").write_text("You've hit your usage limit.")
+        (self.fake / f"limit-{RISKY['id']}").write_text("internal server error")
+        r_no_retry = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "models": ["sol", "opus"], "deep": False, "done": "no retry after limit"}), cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=60)
+        (self.fake / f"limit-{PRIMARY['id']}").unlink(missing_ok=True)
+        (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
+        self.assertEqual(r_no_retry.returncode, 1, r_no_retry.stderr + r_no_retry.stdout)
+        self.assertEqual([c["target"]["model"] for c in self.t3_calls()], [PRIMARY["id"], RISKY["id"]])
 
     def test_opus_first_converge_hands_back_on_other_claude_failure(self) -> None:
         args = {**self.prepare_workflow(), "opusFirst": True}
