@@ -608,6 +608,9 @@ if (o['--pr']) {
   const pr = readPrRest(o['--pr'])
   if (pr.headRefOid !== head) die(2, `PR ${o['--pr']} is at ${pr.headRefOid}, not the reviewed ${head}`)
   requirePrBase(pr)
+  if (!since && earlierBlockers(pr.body).some((b) => !promptPriorBlockers.includes(b))) {
+    die(2, 'the PR has an earlier blocker that this review was not told about; run the same command again to review with it')
+  }
   const body = (pr.body || '').replace(/\r/g, '').split('\n')
   const s = body.indexOf(START), end = body.indexOf(END)
   const old = s >= 0 && end > s ? body.slice(s, end + 1).join('\n') : ''

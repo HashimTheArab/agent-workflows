@@ -766,6 +766,30 @@ exec {real} "$@"
         self.review("--pr", "1", "--last")
         self.assertEqual(len(self.calls()), calls)
 
+    def test_a_blocker_recorded_after_the_last_read_is_not_skipped(self) -> None:
+        self.answer([{**P2, "severity": "P1", "title": "drops the last row"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.push_empty_commit()
+        self.answer([])
+        gh, body = self.tmp / "bin" / "gh", self.fake / "body.md"
+        gh.write_text(GH.replace("jq -j .body >", "exit 1 >"))
+        before = body.read_text()
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
+        added = before.replace("- [P1] drops", "- [P1] loses the first row (a.go:1)\n- [P1] drops")
+        self.assertNotEqual(added, before)
+        body.write_text(added)
+        # The first read fails, so the finished review is found with the blockers read before.
+        gh.write_text(GH.replace('case "$*" in', '[ -f "$FAKE/failed" ] || { touch "$FAKE/failed"; exit 1; }\ncase "$*" in', 1))
+        late = self.review("--pr", "1", "--last")
+        self.assertEqual(late.returncode, 2, late.stdout)
+        self.assertIn("was not told about", late.stderr)
+        self.assertIn("handoff", json.loads(late.stdout))
+        self.assertEqual(body.read_text(), added)
+        calls = len(self.calls())
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        self.assertEqual(len(self.calls()), calls + 1)
+        self.assertIn("Clean head: " + self.git("rev-parse", "HEAD"), body.read_text())
+
     def test_changing_reviewers_cannot_clear_a_finding_on_the_same_head(self) -> None:
         previous = self.git("rev-parse", "HEAD")
         self.answer([{**P2, "severity": "P1"}])
