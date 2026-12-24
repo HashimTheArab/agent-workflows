@@ -38,15 +38,13 @@ function gate(command) {
 const PROOF = 'converge-proof-', PROOF_LIMIT = 90 * 60000, PROOF_TREE = join(dir, 'converge-prooftree')
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
 const workerPid = (home) => readJson(join(home, 'pid'))
-// The process groups of a proof: the worker's, and one per test run. All carry the proof's folder name, since a saved number alone may
-// by now belong to another program. Another program may name the folder too, such as one reading the log, so outside the worker's group only run.sh counts.
-const groupsOf = (home) => {
-  const pid = workerPid(home), id = basename(home), found = new Set()
-  for (const line of spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,args='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')) {
-    const group = Number(line.trim().split(' ')[0])
-    if (group > 1 && (line.trimEnd().endsWith(`.converge-proof/run.sh ${id}`) || (group === pid && line.includes(id)))) found.add(group)
-  }
-  return [...found]
+// Everything a proof starts inherits a variable named after it, even a process that detaches or outlives its parent. A saved process number
+// alone may by now belong to another program. macOS hides the environment of its own bash, so run.sh is also known by its arguments.
+const markOf = (home) => basename(home).replace(/-/g, '_').toUpperCase()
+const groupsOf = (home, ...only) => {
+  const show = process.platform === 'darwin' ? '-Eww' : 'eww', marks = [` ${markOf(home)}=1`, `.converge-proof/run.sh ${basename(home)}`]
+  const lines = spawnSync('ps', [show, '-o', 'pgid=,args=', ...(only.length ? ['-p', ...only.map(String)] : ['-A'])], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')
+  return [...new Set(lines.filter((line) => marks.some((m) => line.includes(m))).map((line) => Number(line.trim().split(' ')[0])).filter((group) => group > 1))]
 }
 const signalGroup = (group, signal) => { try { return process.kill(-group, signal) } catch { return false } }
 const working = (home) => {
@@ -54,7 +52,7 @@ const working = (home) => {
   if (!pid) return Date.now() - fs.statSync(home).mtimeMs < 10000
   // The worker limits the job itself; this ends one stuck before or after it, such as in a Git hook.
   if (Date.now() - fs.statSync(join(home, 'pid')).mtimeMs > PROOF_LIMIT + 5 * 60000) return false
-  try { return process.kill(pid, 0) && groupsOf(home).includes(pid) } catch { return false }
+  try { return process.kill(pid, 0) && groupsOf(home, pid).includes(pid) } catch { return false }
 }
 const dropTree = () => {
   spawnSync('git', ['worktree', 'remove', '--force', '--force', PROOF_TREE], { stdio: 'ignore' })
@@ -74,7 +72,7 @@ async function stopWorker(home) {
 }
 
 async function prove(spec) {
-  const home = join(dir, PROOF + createHash('sha256').update(spec).digest('hex').slice(0, 16)), done = join(home, 'result.json')
+  const home = join(dir, PROOF + createHash('sha256').update(dir + spec).digest('hex').slice(0, 16)), done = join(home, 'result.json')
   let mine = true
   try { fs.mkdirSync(home, { mode: 0o700 }) } catch (e) { if (e.code !== 'EEXIST') throw e; mine = false }
   if (mine) {
@@ -83,7 +81,7 @@ async function prove(spec) {
       if (!fs.existsSync(join(old, 'result.json'))) await stopWorker(old)
       fs.rmSync(old, { recursive: true, force: true })
     }
-    const worker = spawn(process.execPath, [__filename, 'prove-worker', spec, home], { detached: true, stdio: 'ignore' })
+    const worker = spawn(process.execPath, [__filename, 'prove-worker', spec, home], { detached: true, stdio: 'ignore', env: { ...process.env, [markOf(home)]: '1' } })
     fs.writeFileSync(join(home, 'pid'), String(worker.pid))
     worker.unref()
   }
@@ -104,7 +102,7 @@ async function prove(spec) {
 
 async function proveWorker(spec, home) {
   const { before, head, command, paths, runner } = JSON.parse(spec)
-  const at = (name) => join(home, name), tree = PROOF_TREE, log = at('log'), mark = `proof-${randomUUID()}`
+  const at = (name) => join(home, name), tree = PROOF_TREE, log = at('log'), mark = `proof-${randomUUID()}`, runMark = mark.replace(/-/g, '_').toUpperCase()
   let result
   try {
     const raw = execFileSync('git', ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', '--ignore-submodules=none', before, head], { encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0')
@@ -128,21 +126,26 @@ async function proveWorker(spec, home) {
     fs.mkdirSync(files)
     git('diff', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', `--output=${join(files, 'prior.patch')}`, head, prior)
     fs.writeFileSync(join(files, 'command.sh'), command)
+    fs.writeFileSync(join(files, 'mark'), ` ${runMark}=1`)
     // Both runs use one folder, since build caches key on its path, and each starts without ignored files such as a test database.
-    fs.writeFileSync(join(files, 'run.sh'), `run() {
+    fs.writeFileSync(join(files, 'run.sh'), `stop() {
+  kill -KILL -- -$tests 2> /dev/null
+  { ps -A -Eww -o pid=,args= 2> /dev/null || ps -A eww -o pid=,args=; } | grep -F -f .converge-proof/mark | while read -r pid _; do kill -KILL $pid 2> /dev/null; done
+}
+run() {
   git -c core.hooksPath=/dev/null checkout -q --force --detach ${head} && git clean -ffdxq -e /.converge-proof || exit 1
   if [ "$1" = prior ]; then git apply --whitespace=nowarn .converge-proof/prior.patch || exit 1; fi
   printf '\\n%s %s start\\n' ${mark} "$1"
-  { bash -eo pipefail .converge-proof/command.sh; exit $?; } < /dev/null &
+  { env ${runMark}=1 bash -eo pipefail .converge-proof/command.sh; exit $?; } < /dev/null &
   tests=$!
   wait $tests
   code=$?
-  kill -KILL -- -$tests 2> /dev/null
+  stop
   printf '\\n%s %s exit %s\\n' ${mark} "$1" "$code"
 }
-# Each run's tests get their own process group, so a server the first run started can't answer the second.
+# Each run's tests are stopped with all they started, so a server from the first run can't answer the second. The mark also finds detached ones.
 set -m
-trap 'kill -KILL -- -$tests 2> /dev/null; exit 143' TERM
+trap 'stop; exit 143' TERM
 run candidate
 run prior
 `)
