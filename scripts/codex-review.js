@@ -673,7 +673,7 @@ if (o['--pr']) {
         const countDiffs = (diffs) => diffs.reduce((n, d) => n + countLines(d.from, d.to), 0)
         const deltaN = countDiffs(followUp.diffs)
         if (deltaN > FOLLOWUP_MAX_LINES) {
-          die(2, `follow-up delta is ${deltaN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); the owner decides what runs next`)
+          die(2, `follow-up delta is ${deltaN} non-test lines (limit ${FOLLOWUP_MAX_LINES}); a larger change needs converge-pr`)
         }
         const originClean = priorFollowUpBlocks
           .map((b) => b.match(/^> Follow-up review — .* reviewed [0-9a-f]{40} since ([0-9a-f]{40}) /)?.[1])
@@ -718,22 +718,22 @@ if (o['--pr']) {
   const prev = old.match(/^(?!> ).* reviewed ([0-9a-f]{40})(?: since [0-9a-f]{40})? against [0-9a-f]{40}: \d+ findings/m)?.[1]
   checkUnresolvedFollowUps()
   if (!used && /^- (?:\[P[0-3]\] \[correctness\] |\S+ P[0-3] .+: \[correctness\] )/m.test(old)) die(2, 'an earlier correctness finding needs converge-pr on this PR')
-  if (used && !prev) die(2, 'this PR already has a workflow review; the owner decides what runs next')
+  if (used && !prev) die(2, 'this PR already has a workflow review; run converge-pr for another round')
   const again = !o.last && used === 1 && prev === head
   const prior = old.match(/^Clean head: (none yet|[0-9a-f]{40})(?: from ([0-9a-f]{40}))?$/m)
   const cleanBefore = prior?.[1] === head
   const changedDiff = prev === head && !since && prior?.[2] && prior[2] !== mergeBase
   const revoke = used >= 2 && prev === head && (cleanBefore || changedDiff)
-  if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; the owner decides what runs next' : '--last re-reviews a fixed head once, after this script\'s first review')
+  if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; run converge-pr for another round' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = countLines(`${base}...${head}`)
   const needsClosure = v.findings.some((f) => f.correctness)
   const small = n <= SMALL_LINES && !v.risky && !needsClosure
   // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
   const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
-  if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; the owner decides what runs next')
-  // A PR that leaves the small path keeps its count, so converge-pr hands it back instead of starting over.
+  if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; run converge-pr for another round')
+  // A PR that leaves the small path keeps its count, so converge-pr continues from it instead of starting over.
   const why = v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
-  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): ${used ? 'the owner decides what runs next' : 'it needs converge-pr'}.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 2.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)
+  const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): it needs converge-pr.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 2.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)
   const approved = !blocks && !since && small
   const active = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`]
   const section = [...active, END].join('\n')
