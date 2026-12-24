@@ -134,6 +134,23 @@ class ProveTest(unittest.TestCase):
             os.kill(int((self.tmp / "test.pid").read_text()), 0)
 
 
+    def test_a_worker_stuck_before_the_job_is_stopped_at_the_limit(self) -> None:
+        head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
+        hook = self.wt / ".git" / "hooks" / "post-checkout"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\necho $$ > {self.tmp}/hook.pid\nsleep 60\nsleep 60\n")
+        hook.chmod(0o755)
+        waiting = self.start(head, ["tests/five.sh"])
+        while not (self.tmp / "hook.pid").exists() or not (self.tmp / "hook.pid").read_text().strip():
+            self.assertIsNone(waiting.poll())
+            time.sleep(0.05)
+        hours_ago = time.time() - 3 * 3600
+        os.utime(next((self.wt / ".git").glob("converge-proof-*/pid")), (hours_ago, hours_ago))
+        self.assertIn("worker stopped", json.loads(waiting.communicate(timeout=30)[0])["skipped"])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.tmp / "hook.pid").read_text()), 0)
+        self.assertEqual(self.jobs(), 0)
+
     def test_a_saved_number_that_now_belongs_to_another_program_is_left_alone(self) -> None:
         head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
         other = subprocess.Popen(["sleep", "60"], start_new_session=True)

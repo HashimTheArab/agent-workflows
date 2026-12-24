@@ -44,6 +44,8 @@ const ownsGroup = (pid, home) => spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,args
 const working = (home) => {
   const pid = workerPid(home)
   if (!pid) return Date.now() - fs.statSync(home).mtimeMs < 10000
+  // The worker limits the job itself; this ends one stuck before or after it, such as in a Git hook.
+  if (Date.now() - fs.statSync(join(home, 'pid')).mtimeMs > PROOF_LIMIT + 5 * 60000) return false
   try { return process.kill(pid, 0) && ownsGroup(pid, home) } catch { return false }
 }
 const dropTree = () => {
