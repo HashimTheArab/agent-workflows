@@ -143,7 +143,8 @@ case "$1 $2" in
   "api -i") if [ -f "$FAKE/etag.sh" ]; then sh "$FAKE/etag.sh" "$@"; fi ;;
   "api repos/"*/compare/*) range="${2##*/compare/}"; range="${range%%[?]*}"
     git -C "$WT" merge-base "$(git -C "$(cat "$FAKE/fork" 2>/dev/null || echo "$WT")" rev-parse "${range%%...*}")" "${range##*...}" 2>/dev/null || echo unrelated ;;
-  "api repos/"*/pulls/*) target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
+  "api repos/"*/pulls/*) [ ! -f "$FAKE/gh.hint" ] || cat "$FAKE/gh.hint" >&2
+    target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
     if [ -f "$FAKE/real" ] && [ ! -f "$FAKE/lag" ]; then h=$(git -C "$WT" rev-parse work); else h=$(cat "$FAKE/head"); fi
     [ ! -f "$FAKE/prhead" ] || h=$(cat "$FAKE/prhead")
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
@@ -3025,6 +3026,67 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         self.assertTrue(res["ready"])
         self.assertEqual(len(res["followUps"]), 12)
         self.assertNotIn("read codex r1 findings", run.stderr)
+
+    def test_gh_stderr_hints_do_not_break_json_parsing(self) -> None:
+        self.size_repo()
+        (self.fake / "gh.hint").write_text(
+            "Working...\n"
+            "hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:\n"
+            "    gh event listen --resource https://github.com/o/r/pull/1 --event com.github.pull_request.review.submitted.v1\n"
+            "  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n"
+            "  - See `gh event listen --help` for other event types.\n"
+        )
+        rr1 = {"__typename": "CheckRun", "id": "RR1", "name": "Review record", "status": "COMPLETED",
+               "conclusion": "FAILURE", "startedAt": "2020-01-01T00:00:00Z", "isRequired": True, "checkSuite": {"app": {"slug": "github-actions"}}}
+        rr2 = {**rr1, "id": "RR2", "conclusion": "SUCCESS", "startedAt": "2099-01-01T00:00:00Z"}
+        (self.fake / "q3.json").write_text(self.snapshot([], [CODERABBIT, rr1, rr2]))
+        # 1) Native Claude mode: read bots, bot thread parsing, check CI, write PR body, and check review record all succeed.
+        out = self.run_workflow(
+            [[thread(1, "**Nitpick** minor nit")]], base="base",
+            contexts=[CODERABBIT, rr1],
+            fixers={"bot fixer": {"dispositions": [disp("B1", "follow-up")]}},
+        )
+        (self.fake / "q3.json").unlink(missing_ok=True)
+        self.assertTrue(out["result"]["ready"], out["result"])
+        self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+        self.assertTrue(any("B1" in b for b in out["result"]["bots"]), out["result"]["bots"])
+
+        # 2) MOVED detected by both converge-ops.js and the trailing remote check even when gh emits stderr hints.
+        (self.fake / "n").unlink(missing_ok=True)
+        (self.fake / "q1.json").write_text(json.dumps({
+            "data": {"node": {"headRefOid": self.head(), "baseRefName": "other",
+                              "commits": {"nodes": [{"commit": {"oid": self.head(), "statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+                              "reviewThreads": {"nodes": []}}}
+        }))
+        moved = self.run_workflow([[]], base="base")
+        (self.fake / "q1.json").unlink()
+        self.assertFalse(moved["result"]["ready"])
+        self.assertIn("PR base moved during review", moved["result"]["handBack"])
+
+        # 3) checkFailure still extracts structured gate failure diagnostics when trailing stderr follows the JSON line.
+        gate_fail = self.run_workflow([[]], base="base", gate="echo boom >&2; exit 1")
+        self.assertFalse(gate_fail["result"]["ready"])
+        self.assertTrue(gate_fail["result"].get("failure", {}).get("logPath"))
+
+        # 4) Node host mode (scripts/converge-pr.js) also handles gh stderr hints cleanly.
+        env = self.host_env()
+        (self.bin / "codex").write_text(fill(r"""#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
+Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "none", "evidence": ["checked"], "findings": []}))
+"""))
+        (self.bin / "codex").chmod(0o755)
+        (self.fake / "body.md").write_text("")
+        run = subprocess.run(["node", ROOT / "scripts/converge-pr.js"],
+                             input=json.dumps(dict(wt=str(self.wt), base="main", pr=1, gate="true", done="x")),
+                             text=True, env=env, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        res = json.loads(run.stdout)
+        self.assertTrue(res["ready"], res)
+        self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
 
 
 if __name__ == "__main__":
