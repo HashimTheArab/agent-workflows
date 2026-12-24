@@ -2,7 +2,7 @@
 const fs = require('node:fs')
 const { execFileSync, spawn, spawnSync } = require('node:child_process')
 const { createHash, randomUUID } = require('node:crypto')
-const { join } = require('node:path')
+const { basename, join } = require('node:path')
 
 const [op, pr, head, target, , editAt, changed, pageSize] = process.argv.slice(2)
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim()
@@ -37,21 +37,23 @@ function gate(command) {
 // It records what happened and judges nothing. A queue can outlast the caller's shell limit, so a detached worker does it.
 const PROOF = 'converge-proof-', PROOF_LIMIT = 90 * 60000, PROOF_TREE = join(dir, 'converge-prooftree')
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
+const workerPid = (home) => readJson(join(home, 'pid'))
+// The worker, its runner and run.sh all carry the proof's folder name. A saved number alone may since belong to another program.
+const ownsGroup = (pid, home) => spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,args='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout
+  .split('\n').some((line) => Number(line.trim().split(' ')[0]) === pid && line.includes(basename(home)))
 const working = (home) => {
-  const pid = readJson(join(home, 'pid'))
-  if (Date.now() - fs.statSync(home).mtimeMs > (pid ? PROOF_LIMIT + 5 * 60000 : 10000)) return false
-  if (!pid) return true
-  try { return process.kill(pid, 0) } catch (e) { return e.code === 'EPERM' }
+  const pid = workerPid(home)
+  if (!pid) return Date.now() - fs.statSync(home).mtimeMs < 10000
+  try { return process.kill(pid, 0) && ownsGroup(pid, home) } catch { return false }
 }
-
 const dropTree = () => {
   spawnSync('git', ['worktree', 'remove', '--force', '--force', PROOF_TREE], { stdio: 'ignore' })
   fs.rmSync(PROOF_TREE, { recursive: true, force: true })
 }
 // The worker leads its own process group, which outlives it while a test it started still runs.
 async function stopWorker(home) {
-  const pid = readJson(join(home, 'pid'))
-  for (const signal of pid ? ['SIGTERM', 'SIGKILL'] : []) {
+  const pid = workerPid(home)
+  for (const signal of pid && ownsGroup(pid, home) ? ['SIGTERM', 'SIGKILL'] : []) {
     try {
       process.kill(-pid, signal)
       for (let i = 0; i < 20; i++) {
@@ -130,7 +132,7 @@ run candidate
 run prior
 `)
     const fd = fs.openSync(log, 'wx', 0o600)
-    const job = spawn('bash', ['-c', `${runner} bash .converge-proof/run.sh`], { cwd: tree, stdio: ['ignore', fd, fd] })
+    const job = spawn('bash', ['-c', `${runner} bash .converge-proof/run.sh ${basename(home)}`], { cwd: tree, stdio: ['ignore', fd, fd] })
     fs.closeSync(fd)
     const timers = [['SIGTERM', 0], ['SIGKILL', 10000]].map(([signal, extra]) => setTimeout(() => job.kill(signal), PROOF_LIMIT + extra))
     const status = await new Promise((resolve, reject) => job.once('error', reject).once('exit', (code, signal) => resolve(signal || `exit ${code}`)))

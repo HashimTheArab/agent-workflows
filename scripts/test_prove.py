@@ -134,5 +134,18 @@ class ProveTest(unittest.TestCase):
             os.kill(int((self.tmp / "test.pid").read_text()), 0)
 
 
+    def test_a_saved_number_that_now_belongs_to_another_program_is_left_alone(self) -> None:
+        head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
+        other = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        old = self.wt / ".git" / "converge-proof-0123456789abcdef"
+        old.mkdir()
+        (old / "pid").write_text(str(other.pid))
+        self.assertEqual(self.prove(head, ["tests/five.sh"])["prior"], 1)
+        self.assertIsNone(other.poll())
+        self.assertFalse(old.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

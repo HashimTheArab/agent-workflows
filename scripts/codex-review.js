@@ -223,9 +223,9 @@ const earlierBlockers = (bodyText) => {
   const found = new Set()
   let counts = false
   for (const line of s >= 0 ? [...readReviewSection(bodyText).split('\n'), ...(lines[lines.indexOf(END) + 1] === HISTORY ? lines.slice(lines.indexOf(HISTORY), e) : [])] : []) {
-    const reviewed = line.match(/^(?:> Prior review — )?(?:Codex|Claude|Gemini).* reviewed ([0-9a-f]{40}) /)?.[1]
+    const reviewed = line.match(/^(?:> (?:Prior|Follow-up) review — )?(?:Codex|Claude|Gemini).* reviewed ([0-9a-f]{40}) /)?.[1]
     if (reviewed) counts = reviewed !== head
-    const f = counts && line.match(/^(?:- \[(P[01])\]|> - (P[01])) (.+)$/)
+    const f = counts && line.match(/^(?:> )?- (?:\[(P[01])\]|(P[01])) (.+)$/)
     if (f) found.add(`[${f[1] || f[2]}] ${f[3]}`)
   }
   return [...found].sort()

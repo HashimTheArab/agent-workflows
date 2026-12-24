@@ -1579,6 +1579,12 @@ exec {real} "$@"
         (self.wt / "a.go").write_text("repaired fix3\n")
         head3 = self.commit("repaired fix3")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        prompts = list((self.wt / ".git" / "codex-review").glob(f"{head3[:12]}-*/prompt.md"))
+        self.assertRegex(prompts[0].read_text(), r'reported these blocking findings: \["\[P1\] ')
+        # The record now keeps those follow-ups in its history, and asking again still finds the same review.
+        calls = len(self.calls())
+        self.review("--pr", "1", "--last")
+        self.assertEqual((len(self.calls()), len(prompts)), (calls, 1))
         body_after_whole = (self.fake / "body.md").read_text()
         self.assertIn("Follow-ups used: 2 of 2.", body_after_whole)
         self.assertIn(f"Clean head: {head3} from {self.base}", body_after_whole)
