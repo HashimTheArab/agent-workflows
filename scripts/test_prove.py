@@ -16,6 +16,9 @@ OPS = ROOT / "scripts" / "converge-ops.js"
 # Prints every test's name and result and keeps going, as the fixer is told to.
 CHECK = "s=0; for t in tests/*.sh; do if bash $t; then echo \"ok $t\"; else echo \"FAIL $t\"; s=1; fi; done; exit $s"
 
+# Only Linux can tell which proof a detached process belongs to.
+FINDS_DETACHED = Path("/proc/self/environ").exists()
+
 
 @unittest.skipUnless(shutil.which("node") and shutil.which("git"), "needs node and git")
 class ProveTest(unittest.TestCase):
@@ -143,7 +146,7 @@ class ProveTest(unittest.TestCase):
     def test_tests_are_stopped_when_the_script_that_runs_them_cannot(self) -> None:
         head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
         stay = "echo $$ > {pid}; sleep 60; sleep 60"
-        for signal, then in (("STOP", stay), ("KILL", stay), ("STOP", "sleep 60 & echo $! > {pid}")):
+        for signal, then in (("STOP", stay), ("KILL", stay), *([("STOP", "sleep 60 & echo $! > {pid}")] if FINDS_DETACHED else [])):
             with self.subTest(signal=signal, then=then):
                 pid = self.tmp / f"{signal}{len(then)}.pid"
                 command = f"trap '' TERM; kill -{signal} $(pgrep -o -f \"run.sh $(basename ../converge-proof-*)\"); {then.format(pid=pid)}"
@@ -181,8 +184,9 @@ class ProveTest(unittest.TestCase):
         head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
         self.git("branch", "other", self.before)
         # It leaves a process and a detached one running, commits, and checks out a branch.
+        detach = f"python3 -c 'import os, time; os.setsid(); time.sleep(60)' & echo $! >> {self.tmp}/server.pid; " if FINDS_DETACHED else ""
         leave = (f'for pid in $(cat {self.tmp}/server.pid 2> /dev/null); do if kill -0 $pid 2> /dev/null; then echo reached; fi; done; '
-                 f"sleep 60 & echo $! > {self.tmp}/server.pid; python3 -c 'import os, time; os.setsid(); time.sleep(60)' & echo $! >> {self.tmp}/server.pid; sleep 1; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x; git rev-parse HEAD~1; bash tests/five.sh; git checkout -q other")
+                 f"sleep 60 & echo $! > {self.tmp}/server.pid; {detach}sleep 1; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x; git rev-parse HEAD~1; bash tests/five.sh; git checkout -q other")
         got = self.prove(head, ["tests/five.sh"], command=leave)
         self.assertEqual((got["candidate"], got["prior"]), (0, 1))
         log = Path(got["log"]).read_text()

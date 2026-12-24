@@ -38,21 +38,25 @@ function gate(command) {
 const PROOF = 'converge-proof-', PROOF_LIMIT = 90 * 60000, PROOF_TREE = join(dir, 'converge-prooftree')
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
 const workerPid = (home) => readJson(join(home, 'pid'))
-// Everything a proof starts inherits a variable named after it, even a process that detaches or outlives its parent. A saved process number
-// alone may by now belong to another program. Without /proc, ps shows the environment, except that of macOS's own bash: run.sh is known by its exact command.
+// The process groups of a proof. A saved process number alone may by now belong to another program. Everything a proof starts inherits a variable
+// named after it, even a process that detaches or outlives its parent. macOS can't show that apart from arguments, so there only the exact commands count.
 const markOf = (home) => basename(home).replace(/-/g, '_').toUpperCase()
-const processes = () => {
-  if (!fs.existsSync('/proc/self/environ')) {
-    return spawnSync('ps', ['-A', '-Eww', '-o', 'pgid=,args='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')
-      .map((line) => line.trim().match(/^(\d+) +(.*)$/)).filter(Boolean).map(([, group, text]) => ({ group: Number(group), text, env: text.split(' ') }))
+const groupsOf = (home) => {
+  const found = new Set()
+  if (fs.existsSync('/proc/self/environ')) {
+    for (const pid of fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name))) {
+      const read = (name) => fs.readFileSync(`/proc/${pid}/${name}`, 'latin1')
+      try { if (read('environ').split('\0').includes(`${markOf(home)}=1`)) found.add(Number(read('stat').replace(/.*\) /s, '').split(' ')[2])) } catch {}
+    }
+  } else {
+    for (const line of spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,args='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')) {
+      const [, group, text] = line.trim().match(/^(\d+) +(.*)$/) ?? []
+      const worker = text?.startsWith(`${process.execPath} ${__filename} prove-worker `) && text.endsWith(` ${home}`)
+      if (worker || text === `bash .converge-proof/run.sh ${basename(home)}`) found.add(Number(group))
+    }
   }
-  return fs.readdirSync('/proc').filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
-    const read = (name) => fs.readFileSync(`/proc/${pid}/${name}`, 'latin1')
-    try { return { group: Number(read('stat').replace(/.*\) /s, '').split(' ')[2]), env: read('environ').split('\0') } } catch { return [] }
-  })
+  return [...found].filter((group) => group > 1)
 }
-const groupsOf = (home) => [...new Set(processes()
-  .filter(({ group, text, env }) => group > 1 && (env.includes(`${markOf(home)}=1`) || text === `bash .converge-proof/run.sh ${basename(home)}`)).map(({ group }) => group))]
 const signalGroup = (group, signal) => { try { return process.kill(-group, signal) } catch { return false } }
 const working = (home) => {
   const pid = workerPid(home)
@@ -137,8 +141,7 @@ async function proveWorker(spec, home) {
     // Both runs use one folder, since build caches key on its path, and each starts without ignored files such as a test database.
     fs.writeFileSync(join(files, 'run.sh'), `stop() {
   kill -KILL -- -$tests 2> /dev/null
-  if [ -e /proc/self/environ ]; then grep -lszxF -f .converge-proof/mark /proc/[0-9]*/environ | cut -d / -f 3
-  else ps -A -Eww -o pid=,args= | grep -F -f .converge-proof/mark; fi | while read -r pid _; do kill -KILL $pid 2> /dev/null; done
+  grep -lszxF -f .converge-proof/mark /proc/[0-9]*/environ 2> /dev/null | cut -d / -f 3 | while read -r pid; do kill -KILL $pid 2> /dev/null; done
 }
 run() {
   git -c core.hooksPath=/dev/null checkout -q --force --detach ${head} && git clean -ffdxq -e /.converge-proof || exit 1
@@ -151,7 +154,7 @@ run() {
   stop
   printf '\\n%s %s exit %s\\n' ${mark} "$1" "$code"
 }
-# Each run's tests are stopped with all they started, so a server from the first run can't answer the second. The mark also finds detached ones.
+# Each run's tests are stopped with all they started, so a server from the first run can't answer the second. On Linux the mark also finds detached ones.
 set -m
 trap 'stop; exit 143' TERM
 run candidate
