@@ -103,6 +103,17 @@ async function opus(prompt, label, schema, phase, role = 'judge') {
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim()
 const bullets = (xs, none = 'None.') => xs.map((x) => `- ${x}`).join('\n') || none
 const must = (v, what) => { if (v == null) throw new Error(`${what} returned nothing`); return v }
+const lastJsonObject = (lines, match) => {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim()
+    if (!line.startsWith('{')) continue
+    try {
+      const obj = JSON.parse(line)
+      if (obj && typeof obj === 'object' && !Array.isArray(obj) && match(obj)) return { obj, index: i }
+    } catch {}
+  }
+  return null
+}
 // Runs thunks together without short-circuiting so completed branches can be checkpointed symmetrically.
 const allSettled = async (...fns) => {
   const rs = await parallel(fns.map((f) => () => f().then(
@@ -150,9 +161,11 @@ async function readAll(label, file, list, firstLines, n, fields, phase) {
     if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
     return xs
   }
+  const validItem = (x) => Boolean(x && typeof x === 'object' && !Array.isArray(x) && (list === '.findings' ? typeof x.severity === 'string' && typeof x.title === 'string' : typeof x.id === 'string' && typeof x.thread === 'string'))
   let initial = []
   try {
-    initial = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+    const parsed = firstLines.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+    initial = parsed.every(validItem) ? parsed : []
   } catch {
     initial = []
   }
@@ -165,7 +178,7 @@ const clip = (s, k) => Array.from(String(s || '')).slice(0, k).join('')
 let used = 0, i = start
 for (; i < list.length; i++) {
   const x = list[i]
-  const out = JSON.stringify(isF ? { severity: x.severity, correctness: x.correctness, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 120) } : { id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 80) })
+  const out = JSON.stringify(isF ? { idx: i, severity: x.severity, correctness: x.correctness, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 120) } : { idx: i, id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 80) })
   const bytes = Buffer.byteLength(out, 'utf8') + 1
   if (i > start && used + bytes > budget) break
   console.log(out)
@@ -174,9 +187,19 @@ for (; i < list.length; i++) {
   for (let batch = 2; xs.length < n; batch++) {
     const b = await sh(`${label} ${batch}`, `node -e ${q(slicer)} ${q(file)} ${q(list)} ${xs.length} ${BATCH_BYTES}`, phase)
     if (b.exitCode !== 0) throw new Error(`${label}: batch ${batch} failed`)
-    const rows = b.output.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+    const rows = b.output.replace(/\r/g, '\n').split('\n').flatMap((l) => {
+      const t = l.trim()
+      if (!t.startsWith('{')) return []
+      try {
+        const x = JSON.parse(t)
+        return validItem(x) && Number.isInteger(x.idx) ? [x] : []
+      } catch {
+        return []
+      }
+    })
     if (!rows.length) break
-    xs.push(...rows)
+    if (!rows.every((x, k) => x.idx === xs.length + k)) throw new Error(`${label}: batch ${batch} out of sequence`)
+    xs.push(...rows.map(({ idx: _, ...rest }) => rest))
   }
   if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
   return xs
@@ -509,8 +532,7 @@ try {
 
   const checkFailure = (r, label, gate = true) => {
     if (r.exitCode === 0) return
-    let failure
-    try { failure = JSON.parse(r.output.trim().split('\n').pop()) } catch {}
+    const failure = lastJsonObject(r.output.replace(/\r/g, '\n').trim().split('\n'), (o) => typeof o.logPath === 'string' && typeof o.exitCode === 'number')?.obj
     if (!failure?.logPath) throw Object.assign(new Error(`${label} failed (exit ${r.exitCode})\n${r.output.slice(-1500)}`), { exitCode: r.exitCode })
     const error = new Error(`${label} failed (exit ${failure.exitCode})${gate ? ': gate failed' : ''}\n${failure.diagnostic}\nLog: ${failure.logPath}`)
     throw Object.assign(error, { failure, exitCode: failure.exitCode })
@@ -536,12 +558,13 @@ try {
       if (preferOpus || e.failure || e.exitCode !== 3 || /no allowed fallback remains|is not in allowed models|refused:|was over its usage limit|were over their usage limits/i.test(e.message)) throw e
       out = await gated(label, tail)
     }
-    const lines = out.split('\n'), i = lines.findLastIndex((l) => l.startsWith('{"head"'))
-    const v = i >= 0 && JSON.parse(lines[i])
+    const lines = out.replace(/\r/g, '\n').split('\n')
+    const found = lastJsonObject(lines, (o) => typeof o.head === 'string' && typeof o.n === 'number')
+    const v = found?.obj
     if (!v || !/^[0-9a-f]{40}$/.test(v.head) || !(v.n >= 0)) throw new Error(`${label} printed no review\n${out.slice(-800)}`)
     const g = out.match(/^GATED=([0-9a-f]{40})\s*$/m)?.[1]
     if (g !== v.head) throw new Error(`${label} reviewed ${v.head}, but the gate passed on ${g}`)
-    const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, i), v.n, fields, 'Review')
+    const findings = await readAll(`read ${label} findings`, v.out, '.findings', lines.slice(0, found.index), v.n, fields, 'Review')
     if (!validEvidence(v.evidence)) throw new Error('incomplete outcome evidence')
     return { ...v, findings }
   }
@@ -1077,11 +1100,13 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
   const checks = async (label, op, sha, editAt = '', changed = false) => {
     const r = await sh(label, `cd ${WTQ} && ${ops} ${op} ${q(PR)} ${sha} ${q(target)} ${BASE} ${q(editAt)} ${changed ? 1 : 0} ${PAGE} && now="$(${remote})" && { [ "\${now#* }" = ${q(target + ' ' + FORK)} ] || echo '{"status":"MOVED"}'; }`, 'Bots')
     checkFailure(r, op === 'bots' ? 'bot read' : label, false)
-    const lines = r.output.trim().split('\n')
-    const meta = JSON.parse(lines.pop())
+    const lines = r.output.replace(/\r/g, '\n').trim().split('\n')
+    const found = lastJsonObject(lines, (o) => o.status === 'MOVED' || typeof o.head === 'string')
+    if (!found) throw new Error(`${op === 'bots' ? 'bot read' : label}: missing status JSON\n${r.output.slice(-800)}`)
+    const meta = found.obj
     if (meta.status === 'MOVED' && op !== 'record') throw Object.assign(new Error('the PR base moved during review'), { moved: true })
     if (meta.head !== sha && meta.status !== 'MOVED') throw new Error('unexpected PR head')
-    return { ...meta, lines }
+    return { ...meta, lines: lines.slice(0, found.index) }
   }
   const BOT_M = 'mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}} resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
   const say = (d, sha) => `${{ fixed: `Fixed in ${sha}`, reverted: `Reverted in ${sha}`, 'follow-up': 'Follow-up, not in this PR' }[d.action] || 'Not changed'}: ${d.reason}`.replace(/\s+/g, ' ')
