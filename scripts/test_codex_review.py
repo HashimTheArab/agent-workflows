@@ -751,6 +751,21 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 2)
         self.assertEqual(self.review("--pr", "1").returncode, 2)
 
+    def test_the_re_review_must_verify_the_blockers_found_before_it(self) -> None:
+        self.answer([{**P2, "severity": "P1", "title": "drops the last row"}, P2])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        self.push_empty_commit()
+        head = self.git("rev-parse", "HEAD")
+        self.answer([])
+        self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
+        prompts = list((self.wt / ".git" / "codex-review").glob(f"{head[:12]}-*/prompt.md"))
+        self.assertEqual(len(prompts), 1)
+        self.assertIn('reported these blocking findings: ["[P1] drops the last row (a.go:3)"]', prompts[0].read_text())
+        # Recording the re-review moves the first one to the history; asking again still finds the same review.
+        calls = len(self.calls())
+        self.review("--pr", "1", "--last")
+        self.assertEqual(len(self.calls()), calls)
+
     def test_changing_reviewers_cannot_clear_a_finding_on_the_same_head(self) -> None:
         previous = self.git("rev-parse", "HEAD")
         self.answer([{**P2, "severity": "P1"}])

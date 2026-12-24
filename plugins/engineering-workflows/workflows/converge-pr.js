@@ -762,14 +762,23 @@ Return one proof for all findings marked fixed. command: one shell command from 
     return missed.length ? { handBack: `${label} skipped ${missed.map((f) => f.id).join(', ')}` } : { by, head: fx.head, proof: fx.proof }
   }
 
-  // Null leaves the proof to the independent check, which then reruns the tests itself.
+  // Null leaves the proof to the independent check, which then runs the tests itself. A step cut off before the command
+  // answered may have left its job running: asking again finds that job, and a resumed review does too.
   async function prove(before, proof, label, phase) {
     if (!proof?.command?.trim() || !proof.paths?.length) return null
-    try {
-      const r = await sh(label, `cd ${WTQ} && ${ops} prove ${q(JSON.stringify({ before, head: gatedHead, command: proof.command, paths: proof.paths, runner: RUNNER }))}`, phase)
-      const p = JSON.parse(r.output.trim().split('\n').pop())
-      return r.exitCode === 0 && Number.isInteger(p.candidate) && Number.isInteger(p.prior) && p.log ? p : null
-    } catch { return null }
+    const cmd = `cd ${WTQ} && ${ops} prove ${q(JSON.stringify({ before, head: gatedHead, command: proof.command, paths: proof.paths, runner: RUNNER }))}`
+    for (let ask = 1; ask <= 2; ask++) {
+      try {
+        const r = await sh(label, cmd, phase)
+        if (r.exitCode === 0) {
+          const p = JSON.parse(r.output.trim().split('\n').pop())
+          if (p.skipped) return null
+          if (Number.isInteger(p.candidate) && Number.isInteger(p.prior) && p.log) return p
+        } else if (ask === 2 && r.exitCode > 0 && r.exitCode < 75) return null
+      } catch {}
+    }
+    interrupted = label
+    throw new Error(`${label} interrupted`)
   }
 
   // Verify fixes and reverts against the full cumulative diff from the batch baseline, and arbitrate rejected mandatory findings.

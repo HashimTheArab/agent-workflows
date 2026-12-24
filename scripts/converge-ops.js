@@ -35,7 +35,7 @@ function gate(command) {
 
 // Runs the fixer's test command once on the candidate and once on the prior code with only the candidate's checks added.
 // It records what happened and judges nothing. A queue can outlast the caller's shell limit, so a detached worker does it.
-const PROOF = 'converge-proof-', PROOF_LIMIT = 45 * 60000
+const PROOF = 'converge-proof-', PROOF_LIMIT = 90 * 60000, PROOF_TREE = join(dir, 'converge-prooftree')
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
 const working = (home) => {
   const pid = readJson(join(home, 'pid'))
@@ -44,16 +44,33 @@ const working = (home) => {
   try { return process.kill(pid, 0) } catch (e) { return e.code === 'EPERM' }
 }
 
+const dropTree = () => {
+  spawnSync('git', ['worktree', 'remove', '--force', '--force', PROOF_TREE], { stdio: 'ignore' })
+  fs.rmSync(PROOF_TREE, { recursive: true, force: true })
+}
+// The worker leads its own process group, which outlives it while a test it started still runs.
+async function stopWorker(home) {
+  const pid = readJson(join(home, 'pid'))
+  for (const signal of pid ? ['SIGTERM', 'SIGKILL'] : []) {
+    try {
+      process.kill(-pid, signal)
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 100))
+        process.kill(-pid, 0)
+      }
+    } catch { break }
+  }
+  dropTree()
+}
+
 async function prove(spec) {
   const home = join(dir, PROOF + createHash('sha256').update(spec).digest('hex').slice(0, 16)), done = join(home, 'result.json')
   let mine = true
   try { fs.mkdirSync(home, { mode: 0o700 }) } catch (e) { if (e.code !== 'EEXIST') throw e; mine = false }
   if (mine) {
     for (const old of fs.readdirSync(dir).filter((n) => n.startsWith(PROOF)).map((n) => join(dir, n)).filter((d) => d !== home)) {
-      if (!fs.existsSync(join(old, 'result.json')) && working(old)) {
-        fs.rmSync(home, { recursive: true })
-        return print({ skipped: 'another proof is still running in this worktree' })
-      }
+      // One review runs per worktree, so an unfinished proof of other commits or tests is left over from a stopped run.
+      if (!fs.existsSync(join(old, 'result.json'))) await stopWorker(old)
       fs.rmSync(old, { recursive: true, force: true })
     }
     const worker = spawn(process.execPath, [__filename, 'prove-worker', spec, home], { detached: true, stdio: 'ignore' })
@@ -62,20 +79,22 @@ async function prove(spec) {
   }
   // Waiting on a timer lets Node reap a worker that died, which would otherwise still look alive.
   for (const end = Date.now() + 540000; Date.now() < end; await new Promise((r) => setTimeout(r, 500))) {
-    const alive = working(home), result = readJson(done)
+    const alive = working(home)
+    let result = readJson(done)
     if (result) return print(result)
-    if (!alive) return print({ skipped: 'the proof worker stopped before it finished' })
+    if (!alive) {
+      await stopWorker(home)
+      result = { skipped: 'the proof worker stopped before it finished' }
+      fs.writeFileSync(done, JSON.stringify(result))
+      return print(result)
+    }
   }
   process.exitCode = 75
 }
 
-function proveWorker(spec, home) {
+async function proveWorker(spec, home) {
   const { before, head, command, paths, runner } = JSON.parse(spec)
-  const at = (name) => join(home, name), tree = join(dir, 'converge-prooftree'), log = at('log'), mark = `proof-${randomUUID()}`
-  const dropTree = () => {
-    spawnSync('git', ['worktree', 'remove', '--force', '--force', tree])
-    fs.rmSync(tree, { recursive: true, force: true })
-  }
+  const at = (name) => join(home, name), tree = PROOF_TREE, log = at('log'), mark = `proof-${randomUUID()}`
   let result
   try {
     const raw = execFileSync('git', ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', '--ignore-submodules=none', before, head], { encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0')
@@ -99,22 +118,26 @@ function proveWorker(spec, home) {
     fs.mkdirSync(files)
     git('diff', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', `--output=${join(files, 'prior.patch')}`, head, prior)
     fs.writeFileSync(join(files, 'command.sh'), command)
-    // One folder keeps the build cache valid for both runs; what the first run left is removed before the second.
+    // Both runs use one folder, since build caches key on its path, and each starts without ignored files such as a test database.
     fs.writeFileSync(join(files, 'run.sh'), `run() {
+  git reset -q --hard && git clean -ffdxq -e /.converge-proof || exit 1
+  if [ "$1" = prior ]; then git apply --whitespace=nowarn .converge-proof/prior.patch || exit 1; fi
   printf '\\n%s %s start\\n' ${mark} "$1"
   bash -eo pipefail .converge-proof/command.sh < /dev/null
   printf '\\n%s %s exit %s\\n' ${mark} "$1" "$?"
 }
 run candidate
-git reset -q --hard && git clean -ffdq -e /.converge-proof && git apply --whitespace=nowarn .converge-proof/prior.patch || exit 1
 run prior
 `)
     const fd = fs.openSync(log, 'wx', 0o600)
-    const job = spawnSync('bash', ['-c', `${runner} bash .converge-proof/run.sh`], { cwd: tree, stdio: ['ignore', fd, fd], timeout: PROOF_LIMIT })
+    const job = spawn('bash', ['-c', `${runner} bash .converge-proof/run.sh`], { cwd: tree, stdio: ['ignore', fd, fd] })
     fs.closeSync(fd)
+    const timers = [['SIGTERM', 0], ['SIGKILL', 10000]].map(([signal, extra]) => setTimeout(() => job.kill(signal), PROOF_LIMIT + extra))
+    const status = await new Promise((resolve, reject) => job.once('error', reject).once('exit', (code, signal) => resolve(signal || `exit ${code}`)))
+    timers.forEach(clearTimeout)
     const out = fs.readFileSync(log, 'latin1')
     const exit = (name) => out.match(new RegExp(`^${mark} ${name} exit (\\d+)\\s*$`, 'm'))?.[1]
-    if (!exit('candidate') || !exit('prior')) throw new Error(`the job did not finish both runs (${job.error?.code || `exit ${job.status}`})`)
+    if (!exit('candidate') || !exit('prior')) throw new Error(`the job did not finish both runs (${status})`)
     result = { candidate: Number(exit('candidate')), prior: Number(exit('prior')), mark, log }
   } catch (e) {
     result = { skipped: short(e.message, 200), ...(fs.existsSync(log) ? { log } : {}) }
@@ -122,8 +145,8 @@ run prior
   dropTree()
   fs.writeFileSync(at('result.tmp'), JSON.stringify(result))
   fs.renameSync(at('result.tmp'), at('result.json'))
-  // A job past its limit may have left processes in this worker's own group.
-  try { process.kill(-process.pid, 'SIGTERM') } catch {}
+  // Ends whatever the tests left running in this worker's group, and the worker with it.
+  process.kill(-process.pid, 'SIGKILL')
 }
 
 const bots = new Set(['coderabbitai', 'cursor'])

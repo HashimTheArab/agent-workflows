@@ -823,6 +823,20 @@ signal.pause()
         self.assertEqual(log.read_text().count("checking"), 2)
         self.assertEqual((self.fake / "jobs").read_text(), "job\n")
 
+    def test_a_proof_cut_off_while_waiting_is_resumed_not_rerun(self) -> None:
+        self.size_repo()
+        deep = {"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]}
+        fixers = {"fixer r1": {"commit": True, "file": "a.go fix_test.txt", "dispositions": [disp("D1.1", "fixed", test="fix_test")],
+                               "proof": {"command": "git diff --quiet HEAD -- a.go", "paths": ["fix_test.txt"]}}}
+        out = self.run_workflow([[]], base="base", deep=deep, fixers=fixers, nulls=["prove r1"])
+        self.assertFalse(out["result"]["ready"])
+        self.assertEqual(out["calls"].count("prove r1"), 2)
+        self.assertNotIn("closure r1", out["calls"])
+        resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("fixer r1", resumed["calls"])
+        self.assertIn("(exit 1). Read the full log", resumed["prompts"]["closure r1"])
+
     def test_a_remote_tracking_base_names_the_target_branch(self) -> None:
         self.size_repo()
         (self.fake / "target").write_text("base")

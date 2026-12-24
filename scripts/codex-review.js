@@ -217,6 +217,19 @@ const readReviewSection = (bodyText) => {
   const s = lines.indexOf(START), e = lines.indexOf(END)
   return s >= 0 && e > s ? lines.slice(s, e + 1).join('\n') : ''
 }
+// P0 and P1 findings that this script recorded on earlier heads of the PR. Sorted, since recording a review moves the one before it to the history.
+const earlierBlockers = (bodyText) => {
+  const lines = (bodyText || '').replace(/\r/g, '').split('\n'), s = lines.indexOf(START), e = lines.indexOf(HISTORY_END)
+  const found = new Set()
+  let counts = false
+  for (const line of s >= 0 ? [...readReviewSection(bodyText).split('\n'), ...(lines[lines.indexOf(END) + 1] === HISTORY ? lines.slice(lines.indexOf(HISTORY), e) : [])] : []) {
+    const reviewed = line.match(/^(?:> Prior review — )?(?:Codex|Claude|Gemini).* reviewed ([0-9a-f]{40}) /)?.[1]
+    if (reviewed) counts = reviewed !== head
+    const f = counts && line.match(/^(?:- \[(P[01])\]|> - (P[01])) (.+)$/)
+    if (f) found.add(`[${f[1] || f[2]}] ${f[3]}`)
+  }
+  return [...found].sort()
+}
 let promptPriorBlockers = []
 if (o['--now']) {
   try {
@@ -230,7 +243,7 @@ if (o['--now']) {
     if (followUp.merged) requirePrBase(pre)
     promptPriorBlockers = extractUnresolvedFollowUps(readReviewSection(pre.body || ''), since).findings
   }
-}
+} else if (o['--pr']) promptPriorBlockers = earlierBlockers(readPrRest(o['--pr']).body)
 const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 const request = (done.length || promptPriorBlockers.length)
   ? require('node:crypto').createHash('sha256').update(JSON.stringify([done, promptPriorBlockers])).digest('hex')
@@ -308,7 +321,7 @@ Problem and requested outcomes: ${JSON.stringify(done)}
 Is this the best way to solve the problem? Consider a simpler alternative. Return the full head SHA and a short recommendation in approach, with concrete reasons and trade-offs.` : `Review the change at ${head}, checked out in this directory. Only inspect and report: never edit, commit, push, post or start another review.
 ${since ? `${followUp.merged && followUp.diffs.length ? `This verifies follow-ups to the reviewed commit ${since}. The branch has merged its base since; commits that came from the base are not under review. Read these diffs, oldest first, with git diff ${base}...HEAD for context, and report only what they broke or left wrong:
 ${followUp.diffs.map((d) => `git diff ${d.from} ${d.to}${d.merge ? `  # conflict resolution in merge ${d.to.slice(0, 12)}: from Git's automatic merge, conflict markers included, to what was committed; conflicted files: ${d.conflicted.join(', ') || 'none listed'}` : '  # commits on the branch'}`).join('\n')}
-For each resolution, check that the changes from both sides survive and still work together. A conflicted file missing from its diff was committed as Git left it, such as a file one side deleted; compare it with both parents of the merge.` : `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.`}${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.`}
+For each resolution, check that the changes from both sides survive and still work together. A conflicted file missing from its diff was committed as Git left it, such as a file one side deleted; compare it with both parents of the merge.` : `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.`}${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.${promptPriorBlockers.length ? `\nEarlier reviews of this PR reported these blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}, whatever the PR or its commits say about it. Report any that remains or that you cannot confirm as fixed, with its original severity.` : ''}`}
 ${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
 Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as correctness findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.

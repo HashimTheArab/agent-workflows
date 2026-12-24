@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -80,12 +81,12 @@ class ProveTest(unittest.TestCase):
         self.assertIn("ok tests/weak.sh", prior)
 
     def test_the_prior_run_sees_the_old_files_and_nothing_the_first_run_left(self) -> None:
-        self.before = self.commit({"gone.txt": "old\n", "moved.txt": "same\n" * 9, "blob.bin": b"\0old\xff", "tool.sh": "x\n", "odd é \"n.txt": "old\n"})
+        self.before = self.commit({"gone.txt": "old\n", "moved.txt": "same\n" * 9, "blob.bin": b"\0old\xff", "tool.sh": "x\n", ".gitignore": "*.db\n", "odd é \"n.txt": "old\n"})
         (self.wt / "tool.sh").chmod(0o755)
         self.commit({"gone.txt": None, "moved.txt": None, "new/moved.txt": "same\n" * 9, "blob.bin": b"\0new\xfe", "added.txt": "a\n", "odd é \"n.txt": "new\n"})
         head = self.commit({"tests/new.sh": "true\n"})
-        # The first run edits a tracked file and leaves another behind.
-        show = "git ls-files -co --exclude=.converge-proof | LC_ALL=C sort | while read -r f; do [ ! -f \"$f\" ] || echo \"$([ -x \"$f\" ] && echo x) $(git hash-object \"$f\") $f\"; done; echo junk > left.txt; echo junk > calc.sh"
+        # The first run edits a tracked file and leaves an untracked and an ignored one behind.
+        show = "git ls-files -co | grep -v '^.converge-proof/' | LC_ALL=C sort | while read -r f; do [ ! -f \"$f\" ] || echo \"$([ -x \"$f\" ] && echo x) $(git hash-object \"$f\") $f\"; done; echo junk > left.txt; echo junk > state.db; echo junk > calc.sh"
         got = self.prove(head, ["tests/new.sh"], command=f"git config core.quotePath false; {show}")
         prior = Path(got["log"]).read_text().split(f"{got['mark']} prior start\n")[1].split(f"\n{got['mark']}")[0].splitlines()
         self.git("checkout", "-q", self.before)
@@ -110,13 +111,27 @@ class ProveTest(unittest.TestCase):
 
     def test_a_dead_worker_is_reported_and_never_started_twice(self) -> None:
         head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
-        kill = "kill -9 $(cat ../converge-proof-*/pid); sleep 1"
+        kill = f"kill -9 $(cat ../converge-proof-*/pid); trap '' TERM; echo $$ > {self.tmp}/test.pid; sleep 60; sleep 60"
         for _ in range(2):
             got = json.loads(self.start(head, ["tests/five.sh"], command=kill).communicate(timeout=30)[0])
             self.assertIn("worker stopped", got["skipped"])
+            self.assertEqual(self.git("worktree", "list").count("\n"), 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((self.tmp / "test.pid").read_text()), 0)
         self.assertEqual(self.jobs(), 1)
-        # The next proof clears what the dead worker left.
-        self.assertEqual(self.prove(head, ["tests/five.sh"])["prior"], 1)
+
+    def test_a_proof_of_other_tests_replaces_one_left_running(self) -> None:
+        head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
+        left = self.start(head, ["tests/five.sh"], command=f"echo $$ > {self.tmp}/test.pid; sleep 60; sleep 60")
+        while not (self.tmp / "test.pid").exists() or not (self.tmp / "test.pid").read_text().strip():
+            self.assertIsNone(left.poll())
+            time.sleep(0.05)
+        left.kill()
+        left.communicate()
+        got = self.prove(head, ["tests/five.sh"])
+        self.assertEqual((got["candidate"], got["prior"]), (0, 1))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.tmp / "test.pid").read_text()), 0)
 
 
 if __name__ == "__main__":
