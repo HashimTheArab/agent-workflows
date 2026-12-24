@@ -51,6 +51,7 @@ async function agent(prompt, { label, agentType, schema, model }) {
     setHead(git('rev-parse work'))
   }
   if (S.rebase === label) git('branch -f base base~1')
+  if (S.advance === label) git('branch -f base $(git -c user.name=t -c user.email=t@t commit-tree -p base -m ahead "base^{tree}")')
   if (S.retarget === label) fs.writeFileSync(path.join(S.fake, 'target'), 'other')
   if ((S.nulls || []).includes(label)) return null // an agent that died
   const fx = (S.fixers || {})[label]
@@ -71,6 +72,7 @@ async function agent(prompt, { label, agentType, schema, model }) {
     }
     if (label.startsWith('publish ') && head === git('rev-parse work')) fs.writeFileSync(path.join(S.fake, 'real'), '')
     const r = shell(prompt.split('\n').slice(2, -2).join('\n'))
+    r.output = r.output.trim() // as a relayed command output is
     if (label.startsWith('publish ')) {
       fs.rmSync(path.join(S.fake, 'real'), {force:true})
       const pushed = git('rev-parse work')
@@ -132,16 +134,16 @@ case "$1 $2" in
     *body*) n=$(( $(cat "$FAKE/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/views"
             [ "$n" != "$(cat "$FAKE/view.fail" 2>/dev/null)" ] || exit 1; cat "$FAKE/body.md" 2>/dev/null || : ;;
     *) echo PR_ID ;; esac ;;
-  "repo view") case "$*" in
-    *defaultBranchRef*) jq -n --arg d "$(cat "$FAKE/default" 2>/dev/null || echo main)" '{id:"REPO_ID",defaultBranchRef:{name:$d}}' ;;
-    *) echo REPO_ID ;; esac ;;
+  "repo view") echo "GraphQL: API rate limit already exceeded" >&2; exit 4 ;;
   "pr edit") [ ! -f "$FAKE/edit.fail" ] || exit 1; cp "$5" "$FAKE/body.md"
              [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; } ;;
   "api -X") [ ! -f "$FAKE/edit.fail" ] || exit 1; jq -j .body > "$FAKE/body.md"
             [ ! -f "$FAKE/edit.moves" ] || { rm "$FAKE/edit.moves"; echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee > "$FAKE/head"; cp "$FAKE/newer" "$FAKE/body.md"; }
             date -u +%Y-%m-%dT%H:%M:%SZ ;;
   "api -i") if [ -f "$FAKE/etag.sh" ]; then sh "$FAKE/etag.sh" "$@"; fi ;;
-  "api repos/"*) target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
+  "api repos/"*/compare/*) range="${2##*/compare/}"; range="${range%%[?]*}"
+    git -C "$WT" merge-base "$(git -C "$(cat "$FAKE/fork" 2>/dev/null || echo "$WT")" rev-parse "${range%%...*}")" "${range##*...}" 2>/dev/null || echo unrelated ;;
+  "api repos/"*/pulls/*) target=$(cat "$FAKE/target" 2>/dev/null || echo "${PR_BASE:-main}")
     if [ -f "$FAKE/real" ] && [ ! -f "$FAKE/lag" ]; then h=$(git -C "$WT" rev-parse work); else h=$(cat "$FAKE/head"); fi
     [ ! -f "$FAKE/prhead" ] || h=$(cat "$FAKE/prhead")
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
@@ -154,6 +156,7 @@ case "$1 $2" in
       '{html_url: $url, node_id: "PR_ID", body: $body, base: {ref: $t, sha: $b, repo: {full_name: "o/r"}},
         head: {ref: "work", sha: $h, repo: {full_name: $hr, node_id: "REPO_ID"}}}' |
       if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
+  "api repos/"*) jq -n --arg d "$(cat "$FAKE/default" 2>/dev/null || echo main)" '{node_id: "REPO_ID", default_branch: $d}' ;;
   "auth git-credential") cat > /dev/null; echo username=x-access-token; echo password=GHTOKEN ;;
   "api graphql") case "$*" in
     *mutation*) echo "$*" >> "$FAKE/mutations.log"; echo '{}' ;;
@@ -166,6 +169,15 @@ esac
 """
 CODERABBIT = {"__typename": "StatusContext", "context": "CodeRabbit", "state": "SUCCESS",
               "description": "Review completed", "creator": {"login": "coderabbitai"}}
+
+
+# Git over SSH: -G names an alias's real host; any other call serves the repository in $FAKE/origin, or the worktree.
+SSH = r"""#!/bin/bash
+last="${!#}"
+if [ "$1" = -G ]; then echo "hostname $(cat "$FAKE/ssh.$last" 2>/dev/null || echo "$last")"; exit; fi
+cmd="${last%% *}"
+exec git "${cmd#git-}" "$(cat "$FAKE/origin" 2>/dev/null || echo "$WT")"
+"""
 
 
 def thread(i: int, body: str, author: dict | None = None) -> dict:
@@ -226,6 +238,8 @@ class ConvergeBotsTest(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "gh").write_text(GH)
         (self.bin / "gh").chmod(0o755)
+        (self.bin / "ssh").write_text(SSH)
+        (self.bin / "ssh").chmod(0o755)
         (self.bin / "codex").write_text("#!/bin/sh\nexit 0\n")
         (self.bin / "codex").chmod(0o755)
         self.home = self.tmp / "home"
@@ -240,7 +254,9 @@ class ConvergeBotsTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True, env=env)
         for cmd in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"],
                     ["checkout", "-qb", "candidate"],
-                    ["remote", "add", "origin", str(self.wt)],
+                    ["remote", "add", "origin", "git@github.com:o/r.git"],
+                    ["config", "core.sshCommand", f"FAKE={self.fake} WT={self.wt} {self.bin}/ssh"],
+                    ["config", "ssh.variant", "ssh"],
                     ["config", f"url.{self.wt}.insteadOf", "https://github.com/o/r"]):  # the PR's base repository
             subprocess.run(["git", "-C", str(self.wt), *cmd], check=True, env=env)
 
@@ -269,7 +285,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", advance: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         deep_opt = args.pop("deepReview", bool(deep))
@@ -281,7 +297,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "retarget": retarget, "rebase": rebase, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home),
+            "retarget": retarget, "rebase": rebase, "advance": advance, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home),
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -803,6 +819,50 @@ signal.pause()
         self.assertIn("same worktree, head, base", resumed["result"]["handBack"])
         self.assertNotIn("deep review r1", resumed["calls"])
 
+    def test_a_base_that_moves_ahead_keeps_the_review(self) -> None:
+        finding = {"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]}
+        fix = {"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}}
+        self.size_repo()
+        for step in ("publish 1", "read bots", "write PR body"):
+            with self.subTest(step=step):
+                out = self.run_workflow([[]], base="base", advance=step, deep=finding, fixers=fix)
+                self.assertTrue(out["result"]["ready"], out["result"])
+                self.assertEqual(self.head("work"), self.head())
+        out = self.run_workflow([[]], base="base", nulls=["closure r1"], deep=finding, fixers=fix)
+        self.assertTrue(out["result"]["resume"])
+        resumed = self.run_workflow([[]], base="base", advance="fetch base", deepReview=True, body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("codex r1", resumed["calls"])
+        self.assertEqual(self.head("work"), self.head())
+
+    def test_a_pinned_base_whose_target_moves_ahead_resumes(self) -> None:
+        self.size_repo()
+        (self.fake / "target").write_text("base")
+        other = self.head("base~1")
+        for base in ("FETCH_HEAD", self.head("base")):
+            with self.subTest(base=base):
+                self.git("fetch", "-q", str(self.wt), "base")
+                out = self.run_workflow([[]], base=base, nulls=["closure r1"],
+                                        deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+                self.assertTrue(out["result"]["resume"], out["result"])
+                body = (self.fake / "body.md").read_text()
+                resumed = self.run_workflow([[]], base=base, advance="fetch base", deepReview=True, body=body)
+                self.assertTrue(resumed["result"]["ready"], resumed["result"])
+                self.assertNotIn("codex r1", resumed["calls"])
+        wrong = self.run_workflow([[]], base=other)
+        self.assertIn("could not confirm base", wrong["result"]["handBack"])
+
+    def test_a_checkpoint_with_spaces_at_page_edges_resumes(self) -> None:
+        self.size_repo()
+        out = self.run_workflow([[]], base="base", nulls=["closure r1"],
+                                deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "a" + " " * 20000 + "b"}]},
+                                fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+        self.assertTrue(out["result"]["resume"])
+        resumed = self.run_workflow([[]], base="base", deepReview=True, body=(self.fake / "body.md").read_text())
+        self.assertTrue(resumed["result"]["ready"], resumed["result"])
+        self.assertNotIn("fixer r1", resumed["calls"])
+
     def test_edited_bot_evidence_invalidates_saved_disposition(self) -> None:
         self.size_repo()
         prefix = "_Major_ **Repro**\n" + "x" * 300
@@ -1149,6 +1209,35 @@ signal.pause()
         self.assertNotIn("Verified locally, not published", out["result"]["handoff"])
         self.assertIn("| B1 P2 Fix (a.go:11) | Open | Workflow evidence: Verified locally; publication unconfirmed", out["result"]["handoff"])
 
+    def test_push_url_must_be_on_the_pr_host(self) -> None:
+        self.size_repo()
+        (self.fake / "ssh.work").write_text("github.com")
+        (self.fake / "ssh.443").write_text("ssh.github.com")
+        (self.fake / "ssh.mirror").write_text("git.example")
+        real = shutil.which("git")
+        (self.bin / "git").write_text(f"""#!/bin/sh
+[ "$1 $2" != "remote get-url" ] || exec cat "$FAKE/pushurl"
+exec {real} "$@"
+""")
+        (self.bin / "git").chmod(0o755)
+        for url, allowed in (("https://github.com/o/r.git", True), ("https://me:tok@GitHub.com/o/r/", True),
+                             ("git@work:o/r.git", True), ("ssh://git@443:443/o/r", True),
+                             ("https://git.example/o/r.git", False), ("https://github.com@git.example/o/r", False),
+                             ("https://github.com:8443/o/r", False), ("git@mirror:o/r.git", False),
+                             ("ssh://git@git.example/o/r", False), (f"file://{self.tmp}/o/r", False), (f"{self.tmp}/o/r", False)):
+            with self.subTest(url=url):
+                self.git("config", f"url.{self.wt}.insteadOf", "https://github.com/o/r")
+                self.git("config", "--add", f"url.{self.wt}.insteadOf", url)  # every destination would take the push
+                (self.fake / "pushurl").write_text(url + "\n")
+                draft = self.head()
+                out = self.run_workflow([[]], base="base",
+                                        deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]},
+                                        fixers={"fixer r1": {"commit": True, "dispositions": [disp("D1.1", "fixed", test="t")]}})
+                self.assertIn("publish 1", out["calls"])
+                self.assertEqual(out["result"]["ready"], allowed, out["result"])
+                self.assertEqual(self.head("work"), self.head() if allowed else draft)
+                self.git("config", "--unset-all", f"url.{self.wt}.insteadOf")
+
     def test_same_branch_name_on_a_fork_is_a_separate_destination(self) -> None:
         self.size_repo()
         parent = self.tmp / "parent"
@@ -1185,14 +1274,14 @@ exec {shutil.which("git")} "$@"
         self.git("branch", "work")
         dest = self.tmp / "remote.git"
         self.git("clone", "--bare", str(self.wt), str(dest))
-        self.git("remote", "set-url", "origin", str(dest))
+        (self.fake / "origin").write_text(str(dest))
         self.git("tag", "-a", "release", "-m", "local only")
         self.git("config", "push.followTags", "true")
         out = self.run_workflow([[thread(1, "**Fix**")]], base="base", protectedPaths=["tests2/"],
                                 fixers={"bot fixer": {"commit": True, "dispositions": [disp("B1", "fixed", test="t")]}})
         self.assertIn("publish bots", out["calls"])
-        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/work").split()[0], self.head())
-        self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
+        self.assertEqual(self.git("ls-remote", str(dest), "refs/heads/work").split()[0], self.head())
+        self.assertEqual(self.git("ls-remote", "--tags", str(dest)), "")
 
     def test_delayed_pr_head_does_not_lose_a_verified_push(self) -> None:
         (self.fake / "lag").touch()
@@ -1328,9 +1417,9 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(out["result"]["ready"], out["result"])
         self.assertEqual(self.polls(), 2)
 
-    def test_moved_base_during_check_reads_leaves_the_prior_body_intact(self) -> None:
+    def test_retarget_during_check_reads_leaves_the_prior_body_intact(self) -> None:
         moved = json.loads(self.snapshot([], []))
-        moved["data"]["node"]["baseRefOid"] = "f" * 40
+        moved["data"]["node"]["baseRefName"] = "other"
         for page in (1, 2):
             (self.fake / "n").unlink(missing_ok=True)
             for n in range(page, page + 3):
@@ -1342,6 +1431,19 @@ exec {shutil.which("git")} "$@"
             self.assertEqual((self.fake / "body.md").read_text(), "original")
             self.assertFalse(result.get("resume"))
             self.assertIn("base moved", result["handBack"])
+
+    def test_rebased_target_during_check_reads_leaves_the_prior_body_intact(self) -> None:
+        failing = {"__typename": "CheckRun", "id": "C1", "name": "unit-tests", "status": "COMPLETED", "conclusion": "FAILURE",
+                   "isRequired": True, "startedAt": "2026-12-16T01:00:00Z", "completedAt": "2026-12-16T01:00:05Z"}
+        self.size_repo()
+        for step, more in (("read bots", False), ("check CI", True), ("write PR body", False)):
+            with self.subTest(step=step):
+                self.git("branch", "-f", "base", "HEAD~1")
+                out = self.run_workflow([[]], base="base", rebase=step, contexts=[CODERABBIT, failing], more_contexts=more, body="original")
+                self.assertIn(step, out["calls"])
+                self.assertFalse(out["result"]["ready"])
+                self.assertIn("base moved", out["result"]["handBack"])
+                self.assertEqual((self.fake / "body.md").read_text(), "original")
 
     def test_bot_without_a_result_on_head_is_listed_silent(self) -> None:
         out = self.run_workflow([[]], contexts=[], older=[CODERABBIT])
@@ -1599,6 +1701,7 @@ exec {shutil.which("git")} "$@"
         up = self.tmp / "up"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.wt), str(up)], check=True)
         subprocess.run(["git", "-C", str(self.wt), "remote", "set-url", "origin", str(up)], check=True)
+        (self.fake / "fork").write_text(str(up))  # GitHub answers from its own branches, not the local ones
         subprocess.run(["git", "-C", str(self.wt), "config", "--rename-section", f"url.{self.wt}", f"url.{up}"], check=True)
         git = lambda *a: subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
         sha = git("rev-parse", "base")
@@ -1708,7 +1811,9 @@ exec {shutil.which("git")} "$@"
         (self.fake / "url").write_text("https://github.com/up/r/pull/7\n")
         out = self.run_workflow([[]], base="base")
         self.assertEqual(seen, [])
-        self.assertEqual(self.reviews()[-1].split()[0], git(clone, 'rev-parse', 'HEAD'))
+        tip = git(clone, "rev-parse", "HEAD")
+        git(self.wt, "cat-file", "-e", tip)  # fetched
+        self.assertEqual(self.reviews()[-1].split()[0], git(self.wt, "merge-base", tip, "HEAD"))
 
     def test_fetch_head_base_is_the_callers(self) -> None:
         self.size_repo()
@@ -2363,7 +2468,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 6)
+        self.assertEqual(ident[0], 7)
         ident[0] = 2
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))

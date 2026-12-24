@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -12,6 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
+from test_converge_pr import SSH
 from test_models import CLAUDE, HOST_JUDGE, LAST, PRIMARY, RISKY, SHELL
 
 
@@ -546,6 +548,14 @@ t3.runTaskAsync({{ target: {{}}, prompt: 'check', schema: {{}}, timeoutMs: 1000 
         self.git("push", "-q", "--force", "origin", f"{self.base}:refs/heads/main")
         self.git("fetch", "-q", "origin", "main")
         pr_head = self.git("rev-parse", "HEAD")
+        # Publishing requires a push URL on the PR's host, so serve up.git as the PR's repository.
+        (self.fake / "origin").write_text(str(self.tmp / "up.git"))
+        (self.bin / "ssh").write_text(SSH)
+        (self.bin / "ssh").chmod(0o755)
+        self.git("remote", "set-url", "origin", "git@github.com:o/r.git")
+        self.env["GIT_SSH_COMMAND"] = "ssh"
+        self.git("config", f"url.{self.tmp}/up.git.insteadOf", "https://github.com/o/r")
+        upstream = shlex.quote(str(self.tmp / "up.git"))
         # Fake gh matching converge-pr's pr view / repo view / graphql calls.
         (self.fake / "threads.json").write_text(json.dumps({
             "data": {"node": {"headRefOid": pr_head, "commits": {"nodes": [{"commit": {"oid": pr_head, "statusCheckRollup": {"contexts": {"nodes": []}}}}]}, "reviewThreads": {"nodes": []}}}
@@ -554,7 +564,7 @@ t3.runTaskAsync({{ target: {{}}, prompt: 'check', schema: {{}}, timeoutMs: 1000 
 case "$1 $2" in
   "pr view")
     case "$*" in
-      *url*) echo file://{self.tmp}/up.git/pull/1 ;;
+      *url*) echo https://github.com/o/r/pull/1 ;;
       *headRefName*) echo work ;;
       *isCrossRepository*) echo false ;;
       *headRepository*) echo REPO_ID ;;
@@ -566,24 +576,22 @@ case "$1 $2" in
       *body*) cat "$FAKE/body.md" ;;
       *) echo PR_ID ;;
     esac ;;
-  "repo view")
-    case "$*" in
-      *defaultBranchRef*) echo '{{"id":"REPO_ID","defaultBranchRef":{{"name":"main"}}}}' ;;
-      *) echo REPO_ID ;;
-    esac ;;
   "pr edit") cp "$5" "$FAKE/body.md" ;;
   "api -X") jq -j .body > "$FAKE/body.md"; date -u +%Y-%m-%dT%H:%M:%SZ ;;
   "api -i") : ;;
-  "api repos/"*)
-    h="$(git -C "{self.tmp}/up.git" rev-parse refs/heads/work)"
+  "api repos/"*/compare/*) range="${{2##*/compare/}}"; range="${{range%%[?]*}}"
+    git -C {upstream} merge-base "${{range%%...*}}" "${{range##*...}}" ;;
+  "api repos/"*/pulls/*)
+    h="$(git -C {upstream} rev-parse refs/heads/work)"
     f=""; prev=""; for a in "$@"; do [ "$prev" != "--jq" ] || f="$a"; prev="$a"; done
-    jq -n --arg url "file://{self.tmp}/up.git/pull/1" --arg h "$h" --arg b "{self.base}" \\
+    jq -n --arg url "https://github.com/o/r/pull/1" --arg h "$h" --arg b "{self.base}" \\
       --arg body "$(cat "$FAKE/body.md" 2>/dev/null)" \\
       '{{html_url: $url, node_id: "PR_ID", body: $body, base: {{ref: "main", sha: $b, repo: {{full_name: "o/r"}}}},
         head: {{ref: "work", sha: $h, repo: {{full_name: "o/r", node_id: "REPO_ID"}}}}}}' |
       if [ -n "$f" ]; then jq -r "$f"; else cat; fi ;;
+  "api repos/"*) echo '{{"node_id":"REPO_ID","default_branch":"main"}}' ;;
   "api graphql")
-    h="$(git -C "{self.tmp}/up.git" rev-parse refs/heads/work)"
+    h="$(git -C {upstream} rev-parse refs/heads/work)"
     jq --arg h "$h" '.data.node.headRefOid = $h | .data.node.commits.nodes[-1].commit.oid = $h | [.]' "$FAKE/threads.json" ;;
 esac
 """)
