@@ -134,6 +134,17 @@ class ProveTest(unittest.TestCase):
             os.kill(int((self.tmp / "test.pid").read_text()), 0)
 
 
+    def test_the_first_run_cannot_reach_the_second(self) -> None:
+        head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
+        # It leaves a process running and moves HEAD.
+        leave = (f'if [ -s {self.tmp}/server.pid ] && kill -0 "$(cat {self.tmp}/server.pid)" 2> /dev/null; then echo reached; fi; '
+                 f"sleep 60 & echo $! > {self.tmp}/server.pid; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x; git rev-parse HEAD~1; bash tests/five.sh")
+        got = self.prove(head, ["tests/five.sh"], command=leave)
+        self.assertEqual((got["candidate"], got["prior"]), (0, 1))
+        log = Path(got["log"]).read_text()
+        self.assertNotIn("reached", log)
+        self.assertEqual(log.count(head), 2)
+
     def test_a_worker_stuck_before_the_job_is_stopped_at_the_limit(self) -> None:
         head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
         hook = self.wt / ".git" / "hooks" / "post-checkout"

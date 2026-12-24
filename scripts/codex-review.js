@@ -217,6 +217,7 @@ const readReviewSection = (bodyText) => {
   const s = lines.indexOf(START), e = lines.indexOf(END)
   return s >= 0 && e > s ? lines.slice(s, e + 1).join('\n') : ''
 }
+const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 // P0 and P1 findings that this script recorded on earlier heads of the PR. Sorted, since recording a review moves the one before it to the history.
 const earlierBlockers = (bodyText) => {
   const lines = (bodyText || '').replace(/\r/g, '').split('\n'), s = lines.indexOf(START), e = lines.indexOf(HISTORY_END)
@@ -243,8 +244,19 @@ if (o['--now']) {
     if (followUp.merged) requirePrBase(pre)
     promptPriorBlockers = extractUnresolvedFollowUps(readReviewSection(pre.body || ''), since).findings
   }
-} else if (o['--pr']) promptPriorBlockers = earlierBlockers(readPrRest(o['--pr']).body)
-const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
+} else if (o['--pr']) {
+  // They are part of the review's cache key, so the last ones read let a finished review print when GitHub can't be reached.
+  const kept = path.join(common, 'codex-review-blockers.json'), of = JSON.stringify([o['--pr'], head, base, done])
+  const pre = readPrRest(o['--pr'], { bestEffort: true })
+  if (pre) {
+    promptPriorBlockers = earlierBlockers(pre.body)
+    fs.writeFileSync(kept, JSON.stringify({ of, blockers: promptPriorBlockers }))
+  } else {
+    let last = null
+    try { last = JSON.parse(fs.readFileSync(kept, 'utf8')) } catch {}
+    promptPriorBlockers = last?.of === of ? last.blockers : earlierBlockers(readPrRest(o['--pr']).body)
+  }
+}
 const request = (done.length || promptPriorBlockers.length)
   ? require('node:crypto').createHash('sha256').update(JSON.stringify([done, promptPriorBlockers])).digest('hex')
   : ''

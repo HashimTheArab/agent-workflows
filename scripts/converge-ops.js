@@ -124,19 +124,29 @@ async function proveWorker(spec, home) {
     fs.writeFileSync(join(files, 'command.sh'), command)
     // Both runs use one folder, since build caches key on its path, and each starts without ignored files such as a test database.
     fs.writeFileSync(join(files, 'run.sh'), `run() {
-  git reset -q --hard && git clean -ffdxq -e /.converge-proof || exit 1
+  git reset -q --hard ${head} && git clean -ffdxq -e /.converge-proof || exit 1
   if [ "$1" = prior ]; then git apply --whitespace=nowarn .converge-proof/prior.patch || exit 1; fi
   printf '\\n%s %s start\\n' ${mark} "$1"
-  bash -eo pipefail .converge-proof/command.sh < /dev/null
-  printf '\\n%s %s exit %s\\n' ${mark} "$1" "$?"
+  bash -eo pipefail .converge-proof/command.sh < /dev/null &
+  tests=$!
+  wait $tests
+  code=$?
+  kill -KILL -- -$tests 2> /dev/null
+  printf '\\n%s %s exit %s\\n' ${mark} "$1" "$code"
 }
+# Each run's tests get their own process group, so a server the first run started can't answer the second.
+set -m
+trap 'kill -KILL -- -$tests 2> /dev/null; exit 143' TERM
 run candidate
 run prior
 `)
     const fd = fs.openSync(log, 'wx', 0o600)
     const job = spawn('bash', ['-c', `${runner} bash .converge-proof/run.sh ${basename(home)}`], { cwd: tree, stdio: ['ignore', fd, fd] })
     fs.closeSync(fd)
-    const timers = [['SIGTERM', 0], ['SIGKILL', 10000]].map(([signal, extra]) => setTimeout(() => job.kill(signal), PROOF_LIMIT + extra))
+    const timers = [
+      setTimeout(() => { process.on('SIGTERM', () => {}); process.kill(-process.pid, 'SIGTERM') }, PROOF_LIMIT),
+      setTimeout(() => job.kill('SIGKILL'), PROOF_LIMIT + 10000),
+    ]
     const status = await new Promise((resolve, reject) => job.once('error', reject).once('exit', (code, signal) => resolve(signal || `exit ${code}`)))
     timers.forEach(clearTimeout)
     const out = fs.readFileSync(log, 'latin1')

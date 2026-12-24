@@ -846,11 +846,11 @@ signal.pause()
         body = (self.fake / "body.md").read_text()
         locked = self.run_workflow([[]], base="base", body=body, deepReview=True, allowed="opus")
         self.assertFalse(locked["result"]["ready"], locked["result"])
-        self.assertIn("same worktree, head, base", locked["result"]["handBack"])
+        self.assertIn("since it started: checkout, PR or allowed models", locked["result"]["handBack"])
         self.assertNotIn("deep review r1", locked["calls"])
         locked_arg = self.run_workflow([[]], base="base", body=body, deepReview=True, models=["opus"])
         self.assertFalse(locked_arg["result"]["ready"], locked_arg["result"])
-        self.assertIn("same worktree, head, base", locked_arg["result"]["handBack"])
+        self.assertIn("since it started: reviewer models", locked_arg["result"]["handBack"])
         unlocked = self.run_workflow([[]], base="base", body=body, deepReview=True)
         self.assertTrue(unlocked["result"]["ready"], unlocked["result"])
         self.assertNotIn("codex r1", unlocked["calls"])
@@ -874,7 +874,7 @@ signal.pause()
         self.assertTrue(out["result"]["resume"])
         self.git("branch", "-f", "base", "HEAD")
         resumed = self.run_workflow([[]], base="base", body=(self.fake / "body.md").read_text(), deepReview=True)
-        self.assertIn("same worktree, head, base", resumed["result"]["handBack"])
+        self.assertIn("since it started: merge base", resumed["result"]["handBack"])
         self.assertNotIn("deep review r1", resumed["calls"])
 
     def test_a_base_that_moves_ahead_keeps_the_review(self) -> None:
@@ -2526,15 +2526,15 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 7)
-        ident[0] = 2
+        self.assertEqual(ident["version"], 8)
+        ident["version"] = 7
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))
         digest = self.git("hash-object", str(cp)).strip()
         old_body = (self.fake / "body.md").read_text().replace(ir["resume"], digest)
         legacy = self.run_workflow([[]], base="base", deepReview=True, body=old_body)
         self.assertFalse(legacy["result"]["ready"])
-        self.assertIn("same worktree, head, base", legacy["result"]["handBack"])
+        self.assertIn("saved by another version", legacy["result"]["handBack"])
 
     def test_bounded_repair_recovers_from_closure_gate_and_claim_mismatch(self) -> None:
         self.size_repo()

@@ -445,7 +445,7 @@ const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
 // A resume names the entries that differ, so the keys are written for the person reading the refusal.
 const identity = JSON.stringify({
-  version: 8, 'checkout or PR': [context, PR], 'merge base': FORK, base: [target, BASE_ARG], done: outcomes, gate: GATE, rules: RULES, notes: A.notes || '',
+  version: 8, 'checkout, PR or allowed models': [context, PR], 'merge base': FORK, base: [target, BASE_ARG], done: outcomes, gate: GATE, rules: RULES, notes: A.notes || '',
   protectedPaths, 'reviewer models': [DEEP, host?.roleConfig || null, opusFirst, MODELS_ARG, effectiveProfile || ''], deep: A.deep ?? null, replyBots: A.replyBots ?? null,
 })
 const changedInputs = (was) => {
@@ -765,7 +765,6 @@ Return one proof for all findings marked fixed. command: one shell command from 
   // Null leaves the proof to the independent check, which then runs the tests itself. A step cut off before the command
   // answered may have left its job running: asking again finds that job, and a resumed review does too.
   async function prove(before, proof, label, phase) {
-    if (!proof?.command?.trim() || !proof.paths?.length) return null
     const cmd = `cd ${WTQ} && ${ops} prove ${q(JSON.stringify({ before, head: gatedHead, command: proof.command, paths: proof.paths, runner: RUNNER }))}`
     for (let ask = 1; ask <= 2; ask++) {
       try {
@@ -790,7 +789,8 @@ Return one proof for all findings marked fixed. command: one shell command from 
       async () => {
         if (!claims.length) return null
         const label = `closure r${r}${suffix}`
-        const ran = !saved[label] && claims.some((f) => by.get(f.id).action === 'fixed') ? await prove(before, proof, `prove r${r}${suffix}`, phase) : null
+        const provable = proof?.command?.trim() && proof.paths?.length && claims.some((f) => by.get(f.id).action === 'fixed')
+        const ran = provable && !saved[label] ? await prove(before, proof, `prove r${r}${suffix}`, phase) : null
         return opus(`Independently verify the entire candidate ${gatedHead} in ${WT}. Never edit, commit or push there.
 Read git diff ${before}..${gatedHead}, including every change outside the claims. Compare with the original draft ${cx.head}. Return exactly ${outcomes.length} short public evidence strings, one per requested line in order, including the concrete reason for any failure. No private details. Set preserved=false on uncertainty, unrelated edits, any new correctness risk for a permitted caller, an unrequested change of behavior, or a weakened check. Compare old assertions and fixtures even when the gate passed.
 Claims: ${JSON.stringify(claims.map(f => ({ ...f, ...by.get(f.id) })))}

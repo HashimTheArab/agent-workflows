@@ -1550,13 +1550,14 @@ t3.runTaskAsync({{
                 {"id": "C1.2", "action": "rejected", "correctness": False, "test": "", "reason": "not real", "causedBy": ""},
             ],
         }))
-        (self.fake / "answer-task-3.json").write_text(json.dumps({
-            "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
-            "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
-        }))
         # Put a strict Claude usage limit on arbiter (after closure starts or via answer-task-4? Use limit-RISKY only on arbiter?
         # Simpler: test arbiter fallback directly on a single rejected finding, and closure Opus in the same test!).
-        (self.fake / "answer-task-4.json").write_text(json.dumps({"verdict": "rejection-valid", "reason": "ok"}))
+        # The closure and the arbiter start together, so either may be task 3; one answer serves both.
+        for task in (3, 4):
+            (self.fake / f"answer-task-{task}.json").write_text(json.dumps({
+                "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"], "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+                "verdict": "rejection-valid", "reason": "ok",
+            }))
         r1 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
         by_title = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in self.t3_calls()}
@@ -1597,7 +1598,7 @@ t3.runTaskAsync({{
         (self.fake / "caps.json").write_text(json.dumps(caps))
         r3_resume = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps({**args, "deep": True, "done": "b2 no fallback"}), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertEqual(r3_resume.returncode, 1, r3_resume.stderr + r3_resume.stdout)
-        self.assertIn("same worktree, head, base", json.loads(r3_resume.stdout)["handBack"])
+        self.assertIn("since it started: reviewer models", json.loads(r3_resume.stdout)["handBack"])
         (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
         (self.fake / "caps.json").write_text(json.dumps(DEFAULT_CAPS))
 
@@ -1857,7 +1858,7 @@ console.log(JSON.stringify({{
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(r_mismatch.returncode, 1, r_mismatch.stderr + r_mismatch.stdout)
-        self.assertIn("same worktree, head, base", json.loads(r_mismatch.stdout)["handBack"])
+        self.assertIn("since it started: reviewer models", json.loads(r_mismatch.stdout)["handBack"])
         # Resuming with explicit profile="neon-opus" succeeds even if an overridden AGENT_WORKFLOWS_PROFILE differs across shells.
         r_override_int = subprocess.run(
             ["node", str(CONVERGE_PR)],
