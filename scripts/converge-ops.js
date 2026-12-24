@@ -39,12 +39,17 @@ const PROOF = 'converge-proof-', PROOF_LIMIT = 90 * 60000, PROOF_TREE = join(dir
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
 const workerPid = (home) => readJson(join(home, 'pid'))
 // Everything a proof starts inherits a variable named after it, even a process that detaches or outlives its parent. A saved process number
-// alone may by now belong to another program. macOS hides the environment of its own bash, so run.sh is also known by its arguments.
+// alone may by now belong to another program. macOS hides the environment of its own bash, so there run.sh is known by its exact command.
 const markOf = (home) => basename(home).replace(/-/g, '_').toUpperCase()
 const groupsOf = (home, ...only) => {
-  const show = process.platform === 'darwin' ? '-Eww' : 'eww', marks = [` ${markOf(home)}=1`, `.converge-proof/run.sh ${basename(home)}`]
+  const show = process.platform === 'darwin' ? '-Eww' : 'eww', script = `bash .converge-proof/run.sh ${basename(home)}`
   const lines = spawnSync('ps', [show, '-o', 'pgid=,args=', ...(only.length ? ['-p', ...only.map(String)] : ['-A'])], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')
-  return [...new Set(lines.filter((line) => marks.some((m) => line.includes(m))).map((line) => Number(line.trim().split(' ')[0])).filter((group) => group > 1))]
+  const found = new Set()
+  for (const line of lines) {
+    const [, group, text] = line.trim().match(/^(\d+) +(.*)$/) ?? []
+    if (group > 1 && (text === script || text.includes(` ${markOf(home)}=1`))) found.add(Number(group))
+  }
+  return [...found]
 }
 const signalGroup = (group, signal) => { try { return process.kill(-group, signal) } catch { return false } }
 const working = (home) => {

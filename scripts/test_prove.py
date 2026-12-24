@@ -128,7 +128,13 @@ class ProveTest(unittest.TestCase):
             time.sleep(0.05)
         left.kill()
         left.communicate()
+        name = next((self.wt / ".git").glob("converge-proof-*")).name
+        watchers = [subprocess.Popen(["sh", "-c", f"sleep 60; : {text}"], start_new_session=True) for text in (f"bash .converge-proof/run.sh {name}", f"{name}/log")]
+        for watcher in watchers:
+            self.addCleanup(watcher.wait)
+            self.addCleanup(os.killpg, watcher.pid, 9)
         got = self.prove(head, ["tests/five.sh"])
+        self.assertEqual([watcher.poll() for watcher in watchers], [None, None])
         self.assertEqual((got["candidate"], got["prior"]), (0, 1))
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.tmp / "test.pid").read_text()), 0)
