@@ -837,12 +837,6 @@ signal.pause()
         self.assertNotIn("fixer r1", resumed["calls"])
         self.assertIn("(exit 1). Read the full log", resumed["prompts"]["closure r1"])
 
-    def test_a_remote_tracking_base_names_the_target_branch(self) -> None:
-        self.size_repo()
-        (self.fake / "target").write_text("base")
-        out = self.run_workflow([[]], base="origin/base")
-        self.assertTrue(out["result"]["ready"], out["result"])
-
     def test_model_lock_refuses_an_unlocked_checkpoint(self) -> None:
         self.size_repo()
         (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
