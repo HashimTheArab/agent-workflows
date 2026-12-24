@@ -39,25 +39,27 @@ const PROOF = 'converge-proof-', PROOF_LIMIT = 90 * 60000, PROOF_TREE = join(dir
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
 const workerPid = (home) => readJson(join(home, 'pid'))
 // Everything a proof starts inherits a variable named after it, even a process that detaches or outlives its parent. A saved process number
-// alone may by now belong to another program. macOS hides the environment of its own bash, so there run.sh is known by its exact command.
+// alone may by now belong to another program. Without /proc, ps shows the environment, except that of macOS's own bash: run.sh is known by its exact command.
 const markOf = (home) => basename(home).replace(/-/g, '_').toUpperCase()
-const groupsOf = (home, ...only) => {
-  const show = process.platform === 'darwin' ? '-Eww' : 'eww', script = `bash .converge-proof/run.sh ${basename(home)}`
-  const lines = spawnSync('ps', [show, '-o', 'pgid=,args=', ...(only.length ? ['-p', ...only.map(String)] : ['-A'])], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')
-  const found = new Set()
-  for (const line of lines) {
-    const [, group, text] = line.trim().match(/^(\d+) +(.*)$/) ?? []
-    if (group > 1 && (text === script || text.includes(` ${markOf(home)}=1`))) found.add(Number(group))
+const processes = () => {
+  if (!fs.existsSync('/proc/self/environ')) {
+    return spawnSync('ps', ['-A', '-Eww', '-o', 'pgid=,args='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')
+      .map((line) => line.trim().match(/^(\d+) +(.*)$/)).filter(Boolean).map(([, group, text]) => ({ group: Number(group), text, env: text.split(' ') }))
   }
-  return [...found]
+  return fs.readdirSync('/proc').filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
+    const read = (name) => fs.readFileSync(`/proc/${pid}/${name}`, 'latin1')
+    try { return { group: Number(read('stat').replace(/.*\) /s, '').split(' ')[2]), env: read('environ').split('\0') } } catch { return [] }
+  })
 }
+const groupsOf = (home) => [...new Set(processes()
+  .filter(({ group, text, env }) => group > 1 && (env.includes(`${markOf(home)}=1`) || text === `bash .converge-proof/run.sh ${basename(home)}`)).map(({ group }) => group))]
 const signalGroup = (group, signal) => { try { return process.kill(-group, signal) } catch { return false } }
 const working = (home) => {
   const pid = workerPid(home)
   if (!pid) return Date.now() - fs.statSync(home).mtimeMs < 10000
   // The worker limits the job itself; this ends one stuck before or after it, such as in a Git hook.
   if (Date.now() - fs.statSync(join(home, 'pid')).mtimeMs > PROOF_LIMIT + 5 * 60000) return false
-  try { return process.kill(pid, 0) && groupsOf(home, pid).includes(pid) } catch { return false }
+  try { return process.kill(pid, 0) && groupsOf(home).includes(pid) } catch { return false }
 }
 const dropTree = () => {
   spawnSync('git', ['worktree', 'remove', '--force', '--force', PROOF_TREE], { stdio: 'ignore' })
@@ -131,11 +133,12 @@ async function proveWorker(spec, home) {
     fs.mkdirSync(files)
     git('diff', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', `--output=${join(files, 'prior.patch')}`, head, prior)
     fs.writeFileSync(join(files, 'command.sh'), command)
-    fs.writeFileSync(join(files, 'mark'), ` ${runMark}=1`)
+    fs.writeFileSync(join(files, 'mark'), `${runMark}=1`)
     // Both runs use one folder, since build caches key on its path, and each starts without ignored files such as a test database.
     fs.writeFileSync(join(files, 'run.sh'), `stop() {
   kill -KILL -- -$tests 2> /dev/null
-  { ps -A -Eww -o pid=,args= 2> /dev/null || ps -A eww -o pid=,args=; } | grep -F -f .converge-proof/mark | while read -r pid _; do kill -KILL $pid 2> /dev/null; done
+  if [ -e /proc/self/environ ]; then grep -lszxF -f .converge-proof/mark /proc/[0-9]*/environ | cut -d / -f 3
+  else ps -A -Eww -o pid=,args= | grep -F -f .converge-proof/mark; fi | while read -r pid _; do kill -KILL $pid 2> /dev/null; done
 }
 run() {
   git -c core.hooksPath=/dev/null checkout -q --force --detach ${head} && git clean -ffdxq -e /.converge-proof || exit 1
