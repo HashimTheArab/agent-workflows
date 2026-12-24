@@ -187,7 +187,16 @@ for (; i < list.length; i++) {
   for (let batch = 2; xs.length < n; batch++) {
     const b = await sh(`${label} ${batch}`, `node -e ${q(slicer)} ${q(file)} ${q(list)} ${xs.length} ${BATCH_BYTES}`, phase)
     if (b.exitCode !== 0) throw new Error(`${label}: batch ${batch} failed`)
-    const rows = b.output.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+    const rows = b.output.replace(/\r/g, '\n').split('\n').flatMap((l) => {
+      const t = l.trim()
+      if (!t.startsWith('{')) return []
+      try {
+        const x = JSON.parse(t)
+        return validItem(x) ? [x] : []
+      } catch {
+        return []
+      }
+    })
     if (!rows.length) break
     xs.push(...rows)
   }
