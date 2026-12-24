@@ -145,7 +145,7 @@ Keep these logs private and remove them when no longer needed.
 
 - A `Resume:` marker in the PR body identifies a private checkpoint in the worktree's Git directory.
 - Restore access and rerun with the same arguments and checkout once GitHub shows the pushed head.
-- Changed inputs, a new merge base, or unexpected head changes require reconciliation. Without a matching checkpoint, spent rounds stay spent.
+- Changed inputs, a new merge base, or unexpected head changes require reconciliation; the hand-back names what differs. Without a matching checkpoint, spent rounds stay spent.
 
 </details>
 
@@ -157,7 +157,7 @@ Keep these logs private and remove them when no longer needed.
 - For a design or approach check, start with `node scripts/codex-review.js <base> --approach --done "<brief>"` on a clean checkout when the host permits standalone reviewers. Include a proposed design in the brief or commit the change locally. The `reviewRisky` model (Opus) runs first. Only a structured Opus error reporting a usage limit sends the same brief to Astra. Each reviewer has five minutes by default, configurable with `--approach-timeout <seconds>`. A timeout, generic HTTP 429, log output or an unknown error leaves the check incomplete. Name the returned `reviewer` and summarize the `approach` outside the PR's review section. Keep any example review markers quoted. The independent review is still required.
 - Both hosts run `reviewPrimary` (Sol) first; `--opus-first` remains available for explicit Opus-first CLI runs (with Astra fallback on usage limit), and `--profile <name>` (or `AGENT_WORKFLOWS_PROFILE`) applies a `models.json` profile such as `neon-opus`. `--models <list>` (and `AGENT_WORKFLOWS_ALLOWED_MODELS`) restricts and reroutes reviews to the listed models with no fallback outside them, alone or with `--approach` or `--profile`.
 - Exit `75` means the detached worker is still active. Repeat the same command to collect its output. The cache includes the outcomes.
-- Use `converge-pr` for delivery, including small PRs.
+- Use `converge-pr` for delivery, including small PRs, unless the repository's own rules allow `--pr` for them. `--pr` records a `Clean head` only for at most 50 non-test lines that the reviewer calls low-risk, with no P0, P1 or correctness finding; other P2 and P3 findings stay listed as advice. Anything else needs `converge-pr`.
 
 </details>
 

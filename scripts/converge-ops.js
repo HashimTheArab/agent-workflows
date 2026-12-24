@@ -1,6 +1,6 @@
 // Private commands shared by the native workflow and the Codex launcher.
 const fs = require('node:fs')
-const { execFileSync, spawnSync } = require('node:child_process')
+const { execFileSync, spawn, spawnSync } = require('node:child_process')
 const { createHash, randomUUID } = require('node:crypto')
 const { join } = require('node:path')
 
@@ -31,6 +31,99 @@ function gate(command) {
   if (result.error) throw result.error
   if (result.status !== 0) failure(result.status ?? 1, log)
   else fs.rmSync(log, { force: true })
+}
+
+// Runs the fixer's test command once on the candidate and once on the prior code with only the candidate's checks added.
+// It records what happened and judges nothing. A queue can outlast the caller's shell limit, so a detached worker does it.
+const PROOF = 'converge-proof-', PROOF_LIMIT = 45 * 60000
+const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
+const working = (home) => {
+  const pid = readJson(join(home, 'pid'))
+  if (Date.now() - fs.statSync(home).mtimeMs > (pid ? PROOF_LIMIT + 5 * 60000 : 10000)) return false
+  if (!pid) return true
+  try { return process.kill(pid, 0) } catch (e) { return e.code === 'EPERM' }
+}
+
+async function prove(spec) {
+  const home = join(dir, PROOF + createHash('sha256').update(spec).digest('hex').slice(0, 16)), done = join(home, 'result.json')
+  let mine = true
+  try { fs.mkdirSync(home, { mode: 0o700 }) } catch (e) { if (e.code !== 'EEXIST') throw e; mine = false }
+  if (mine) {
+    for (const old of fs.readdirSync(dir).filter((n) => n.startsWith(PROOF)).map((n) => join(dir, n)).filter((d) => d !== home)) {
+      if (!fs.existsSync(join(old, 'result.json')) && working(old)) {
+        fs.rmSync(home, { recursive: true })
+        return print({ skipped: 'another proof is still running in this worktree' })
+      }
+      fs.rmSync(old, { recursive: true, force: true })
+    }
+    const worker = spawn(process.execPath, [__filename, 'prove-worker', spec, home], { detached: true, stdio: 'ignore' })
+    fs.writeFileSync(join(home, 'pid'), String(worker.pid))
+    worker.unref()
+  }
+  // Waiting on a timer lets Node reap a worker that died, which would otherwise still look alive.
+  for (const end = Date.now() + 540000; Date.now() < end; await new Promise((r) => setTimeout(r, 500))) {
+    const alive = working(home), result = readJson(done)
+    if (result) return print(result)
+    if (!alive) return print({ skipped: 'the proof worker stopped before it finished' })
+  }
+  process.exitCode = 75
+}
+
+function proveWorker(spec, home) {
+  const { before, head, command, paths, runner } = JSON.parse(spec)
+  const at = (name) => join(home, name), tree = join(dir, 'converge-prooftree'), log = at('log'), mark = `proof-${randomUUID()}`
+  const dropTree = () => {
+    spawnSync('git', ['worktree', 'remove', '--force', '--force', tree])
+    fs.rmSync(tree, { recursive: true, force: true })
+  }
+  let result
+  try {
+    const raw = execFileSync('git', ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', '--ignore-submodules=none', before, head], { encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0')
+    const changed = new Map()
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      const [oldMode, mode, , blob] = raw[i].slice(1).split(' ')
+      if ([oldMode, mode].some((m) => m === '120000' || m === '160000')) throw new Error('the fix changes a symlink or submodule')
+      changed.set(raw[i + 1], { mode, blob })
+    }
+    const missing = paths.find((p) => !Number(changed.get(p)?.mode))
+    if (missing) throw new Error(`${missing} is not a file the fix added or changed`)
+    const index = { encoding: 'utf8', env: { ...process.env, GIT_INDEX_FILE: at('index') } }
+    execFileSync('git', ['read-tree', before], index)
+    for (const p of paths) execFileSync('git', ['update-index', '--add', '--replace', '--cacheinfo', `${changed.get(p).mode},${changed.get(p).blob},${p}`], index)
+    const prior = execFileSync('git', ['write-tree'], index).trim()
+    if (prior === git('rev-parse', `${head}^{tree}`)) throw new Error('the fix changes nothing besides its checks')
+
+    dropTree()
+    git('worktree', 'add', '-q', '--detach', '--force', tree, head)
+    const files = join(tree, '.converge-proof')
+    fs.mkdirSync(files)
+    git('diff', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', `--output=${join(files, 'prior.patch')}`, head, prior)
+    fs.writeFileSync(join(files, 'command.sh'), command)
+    // One folder keeps the build cache valid for both runs; what the first run left is removed before the second.
+    fs.writeFileSync(join(files, 'run.sh'), `run() {
+  printf '\\n%s %s start\\n' ${mark} "$1"
+  bash -eo pipefail .converge-proof/command.sh < /dev/null
+  printf '\\n%s %s exit %s\\n' ${mark} "$1" "$?"
+}
+run candidate
+git reset -q --hard && git clean -ffdq -e /.converge-proof && git apply --whitespace=nowarn .converge-proof/prior.patch || exit 1
+run prior
+`)
+    const fd = fs.openSync(log, 'wx', 0o600)
+    const job = spawnSync('bash', ['-c', `${runner} bash .converge-proof/run.sh`], { cwd: tree, stdio: ['ignore', fd, fd], timeout: PROOF_LIMIT })
+    fs.closeSync(fd)
+    const out = fs.readFileSync(log, 'latin1')
+    const exit = (name) => out.match(new RegExp(`^${mark} ${name} exit (\\d+)\\s*$`, 'm'))?.[1]
+    if (!exit('candidate') || !exit('prior')) throw new Error(`the job did not finish both runs (${job.error?.code || `exit ${job.status}`})`)
+    result = { candidate: Number(exit('candidate')), prior: Number(exit('prior')), mark, log }
+  } catch (e) {
+    result = { skipped: short(e.message, 200), ...(fs.existsSync(log) ? { log } : {}) }
+  }
+  dropTree()
+  fs.writeFileSync(at('result.tmp'), JSON.stringify(result))
+  fs.renameSync(at('result.tmp'), at('result.json'))
+  // A job past its limit may have left processes in this worker's own group.
+  try { process.kill(-process.pid, 'SIGTERM') } catch {}
 }
 
 const bots = new Set(['coderabbitai', 'cursor'])
@@ -228,4 +321,6 @@ function checks() {
 }
 
 if (op === 'gate') gate(pr)
+else if (op === 'prove') prove(pr)
+else if (op === 'prove-worker') proveWorker(pr, head)
 else checks()

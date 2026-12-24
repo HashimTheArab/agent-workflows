@@ -707,20 +707,21 @@ exec {real} "$@"
         self.assertEqual((self.fake / "body.md").read_text(), saved)
 
     def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
-        self.answer([P2])
+        self.answer([{**P2, "severity": "P1"}])
         head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet from ", body)
-        # The fix's review replaces the section; a P3 alone leaves the head clean.
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet from ", body)
+        # The fix's review replaces the section; P2 and P3 advice leaves the head clean and stays listed.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
-        self.answer([P3])
+        self.answer([P2, P3])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertEqual(body.count("<!-- converge-pr:review:start -->"), 1, body)
-        self.assertNotIn("[P2]", body)
+        self.assertNotIn("[P1]", body)
+        self.assertIn("- [P2] bug (a.go:3)", body)
         self.assertIn(f"Clean head: {head} from ", body)
 
     def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:

@@ -12,7 +12,7 @@ Investigate solo. Build the smallest change that meets the current request. Foll
 These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`. Edit them only here.
 
 <!-- agents-block:start -->
-- Investigate solo and read-only. For code PRs, run `converge-pr` before readiness or merge. Use Claude Code’s native workflow or pipe JSON to the installed command or Codex launcher in `delivery-loop`. Name it in delegated briefs. Follow stricter repo gates. Check access first and leave the PR open if unavailable.
+- Investigate solo and read-only. For code PRs, run `converge-pr` before readiness or merge, or `codex-review <base> --pr <n>` where the repository's own rules allow it for small, low-risk changes and it records a `Clean head`. Use Claude Code’s native workflow or pipe JSON to the installed command or Codex launcher in `delivery-loop`. Name it in delegated briefs. Follow stricter repo gates. Check access first and leave the PR open if unavailable.
 - Only the owner can skip review. Quote that instruction in the PR body. A changed head needs fresh evidence. After interruption, verify local and remote state before repeating writes. Resume in the same checkout with the same inputs or report the last checked commit and open findings.
 - Before coding, find the component that owns the data across repos. Keep one independently shippable behavior per PR. Write up to five verifiable outcomes without prescribing implementation. Only the owner settles product decisions. Get explicit owner authorization for merges, force-pushes, deploys and spending. Decide and report the rest. A size budget is optional and never gates delivery.
 - Keep new behavior out of a PR under review or after `Clean head` unless the owner changes its scope. Track unrelated work separately.
@@ -80,11 +80,11 @@ Its `models.json` alone sets every model, effort and role; opt-in profiles (`neo
 - Pass `wt` (absolute path), `base` (target branch), `pr` (number), `gate` (trusted shell command) and
   `done` (current PR outcomes, one per line, including compatibility and acceptance checks). Put rationale
   in `notes`. Use `protectedPaths` for an array of repository-relative files or directories to freeze.
-  A path inside a submodule freezes its entire pinned commit.
+  A path inside a submodule freezes its entire pinned commit. Set `runner` to run the before/after proof elsewhere, such as `warmrack run --`.
 - Use `deep: true` for another opinion; unresolved prior P0/P1 findings also trigger it. For Opus with automatic quota fallback to Astra, start with `opusFirst: true` in the Codex launcher.
   To restrict models, pass `models` (`--models <list>` for `codex-review`) or export `AGENT_WORKFLOWS_ALLOWED_MODELS=<list>` (intersected when both are set): steps reroute within the allowlist and refuse all other models.
   Record the actual reviewer, including usage-limit fallbacks. Use `simplify-diff` on request.
-- Verify the entire change since the draft, including assertions and fixtures. A revert must identify
+- Verify the entire change since the draft, including assertions and fixtures. The workflow runs a fix's checks with and without it in one job; rerun only what that log leaves unsettled. A revert must identify
   the verified fix and reopen its original finding.
 - With a resume marker, restore access and rerun unchanged once the PR shows the pushed head. Check outstanding
   findings first. Never switch models silently, retry a posted reply blindly or treat a missing review as approval.

@@ -88,9 +88,9 @@ async function agent(prompt, { label, agentType, schema, model }) {
   if (fx) {
     if (fx.gitlink) git(`update-index --cacheinfo 160000,${fx.gitlink},sub`)
     if (fx.reset) git(`reset --hard ${fx.reset}`)
-    if (fx.commit) shell(`cd ${JSON.stringify(S.args.wt)} && seq ${fx.grow || 1} >> ${fx.file || 'a.go'} && git add ${fx.file || 'a.go'} && git -c user.name=t -c user.email=t@t commit -qm ${JSON.stringify(fx.msg || 'grow')}`)
+    if (fx.commit) shell(`cd ${JSON.stringify(S.args.wt)} && for f in ${fx.file || 'a.go'}; do seq ${fx.grow || 1} >> $f; done && git add ${fx.file || 'a.go'} && git -c user.name=t -c user.email=t@t commit -qm ${JSON.stringify(fx.msg || 'grow')}`)
     if (fx.emptyCommit) git('-c user.name=t -c user.email=t@t commit --allow-empty -qm empty')
-    return { outcome: fx.outcome || 'done', reason: fx.reason || '', head: fx.head ?? git('rev-parse HEAD'), dispositions: fx.dispositions || [] }
+    return { outcome: fx.outcome || 'done', reason: fx.reason || '', head: fx.head ?? git('rev-parse HEAD'), dispositions: fx.dispositions || [], proof: fx.proof || { command: '', paths: [] } }
   }
   if (/^closure/.test(label)) {
     const custom = (S.closures || {})[label]
@@ -770,6 +770,14 @@ signal.pause()
         self.assertNotEqual(self.head(), draft)
         stale = self.run_workflow([[]], base="base", body=body, done="new behavior", deepReview=True)
         self.assertFalse(stale["result"]["ready"])
+        self.assertIn("these inputs changed since it started: done. Rerun", stale["result"]["handBack"])
+        both = self.run_workflow([[]], base="base", body=body, deepReview=True, gate="true ", notes="Owner: keep it.")
+        self.assertIn("since it started: gate, notes. Rerun", both["result"]["handBack"])
+        (self.wt / "stray").write_text("x")
+        subprocess.run(["git", "-C", self.wt, "add", "-N", "stray"], check=True)
+        self.assertIn("uncommitted changes", self.run_workflow([[]], base="base", body=body, deepReview=True)["result"]["handBack"])
+        subprocess.run(["git", "-C", self.wt, "rm", "-qf", "--cached", "stray"], check=True)
+        (self.wt / "stray").unlink()
         self.assertEqual(self.head("work"), draft)
         resumed = self.run_workflow([[]], base="base", body=body, deepReview=True)
         self.assertTrue(resumed["result"]["ready"], resumed["result"])
@@ -778,6 +786,48 @@ signal.pause()
         self.assertNotIn("fixer r1", resumed["calls"])
         self.assertNotIn("codex r1", resumed["calls"])
         self.assertNotIn("Resume: ", (self.fake / "body.md").read_text())
+
+    def test_the_checker_reads_one_recorded_proof_instead_of_rerunning_it(self) -> None:
+        self.size_repo()
+        runner = self.bin / "remote"
+        runner.write_text(f'#!/bin/sh\necho job >> {self.fake}/jobs\nexec "$@"\n')
+        runner.chmod(0o755)
+        fixers = {"fixer r1": {"commit": True, "file": "fix_test.txt", "dispositions": [disp("D1.1", "fixed", test="fix_test")],
+                               "proof": {"command": "grep -q '^1$' a.go && echo ok", "paths": ["fix_test.txt"]}}}
+        deep = {"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]}
+        # A fix that changes only its check proves nothing, so the checker runs it as before.
+        out = self.run_workflow([[]], base="base", deep=deep, fixers=fixers, runner=str(runner))
+        self.assertIn("prove r1", out["calls"])
+        self.assertIn("then restore the prior implementation", out["prompts"]["closure r1"])
+        self.assertNotIn("the workflow already ran", out["prompts"]["closure r1"])
+        self.assertFalse((self.fake / "jobs").exists())
+        for part in ("Do not run the gate, a full suite", "in one command and one job"):
+            self.assertIn(part, out["prompts"]["fixer r1"])
+
+    def test_a_recorded_proof_reaches_the_checker(self) -> None:
+        self.size_repo()
+        runner = self.bin / "remote"
+        runner.write_text(f'#!/bin/sh\necho job >> {self.fake}/jobs\nexec "$@"\n')
+        runner.chmod(0o755)
+        before = self.head()
+        out = self.run_workflow([[]], base="base", deep={"1": [{"severity": "P1", "file": "a.go", "title": "bug", "scenario": "s"}]}, runner=str(runner),
+                                fixers={"fixer r1": {"commit": True, "file": "a.go fix_test.txt", "dispositions": [disp("D1.1", "fixed", test="fix_test")],
+                                                     "proof": {"command": "echo checking; git diff --quiet HEAD -- a.go", "paths": ["fix_test.txt"]}}})
+        self.assertTrue(out["result"]["ready"], out["result"])
+        prompt = out["prompts"]["closure r1"]
+        self.assertIn(f"once on the candidate (exit 0) and once on {before} with only", prompt)
+        self.assertIn("taken from the candidate (exit 1)", prompt)
+        self.assertIn("Do not rerun a check the log settles", prompt)
+        self.assertIn("Compare old assertions and fixtures", prompt)
+        log = Path(prompt.split("Read the full log at ")[1].split(";")[0])
+        self.assertEqual(log.read_text().count("checking"), 2)
+        self.assertEqual((self.fake / "jobs").read_text(), "job\n")
+
+    def test_a_remote_tracking_base_names_the_target_branch(self) -> None:
+        self.size_repo()
+        (self.fake / "target").write_text("base")
+        out = self.run_workflow([[]], base="origin/base")
+        self.assertTrue(out["result"]["ready"], out["result"])
 
     def test_model_lock_refuses_an_unlocked_checkpoint(self) -> None:
         self.size_repo()

@@ -728,8 +728,8 @@ if (o['--pr']) {
   const n = countLines(`${base}...${head}`)
   const needsClosure = v.findings.some((f) => f.correctness)
   const small = n <= SMALL_LINES && !v.risky && !needsClosure
-  // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
-  const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
+  // Like converge-pr, only P0 and P1 block; a correctness risk of any severity also needs an independent check of its fix.
+  const blocks = v.findings.some((f) => f.severity <= 'P1' || f.correctness)
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; run converge-pr for another round')
   // A PR that leaves the small path keeps its count, so converge-pr continues from it instead of starting over.
   const why = v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''

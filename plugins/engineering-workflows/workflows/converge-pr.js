@@ -1,7 +1,7 @@
 export const meta = {
   name: 'converge-pr',
   description: 'Review a PR against the current request, verify one batch of fixes locally and publish only checked commits',
-  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), opusFirst? (Codex-hosted extra review with Astra on Claude usage exhaustion), profile? (models.json profile name, e.g. neon-opus; overrides AGENT_WORKFLOWS_PROFILE), models? (allowlist of models.json keys or IDs; intersects AGENT_WORKFLOWS_ALLOWED_MODELS), replyBots?}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
+  whenToUse: 'Take a pushed PR to ready. args: {wt, base, pr, gate, done (one outcome per line), budget?, rules?, notes?, protectedPaths? (immutable acceptance files), deep? (explicit extra review), opusFirst? (Codex-hosted extra review with Astra on Claude usage exhaustion), profile? (models.json profile name, e.g. neon-opus; overrides AGENT_WORKFLOWS_PROFILE), models? (allowlist of models.json keys or IDs; intersects AGENT_WORKFLOWS_ALLOWED_MODELS), replyBots?, runner? (command prefix that runs the before/after proof elsewhere, such as `warmrack run --`)}. Requires node, codex, gh, jq and the marketplace checkout. Returns a ready-to-paste Markdown handoff with reviewer status and finding dispositions. Rerun the same arguments in the same worktree after a provider interruption.',
   phases: [
     { title: 'Review', detail: 'one independent review, a second opinion on explicit request or prior P0/P1 findings, then up to two locally verified fix attempts' },
     { title: 'Bots', detail: 'read the review bots once on the final head; settle open threads (verifying fixes or arbitrating P0/P1 rejections); reply and resolve when replyBots is set' },
@@ -27,6 +27,8 @@ const outcomes = DONE.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
 if (!outcomes.length) throw new Error('missing outcomes')
 const contract = `Current requested outcomes in order: ${JSON.stringify(outcomes)}
 Preserve every outcome. Treat prior preferences as superseded where the request changed. Do not reverse requested behavior to satisfy a finding. Reject any weakened check, snapshot or expectation unless the request itself requires the change. Check the original evidence independently.${protectedPaths.length ? ` Frozen acceptance paths: ${JSON.stringify(protectedPaths)}.` : ''}`
+const RUNNER = A.runner || ''
+if (typeof RUNNER !== 'string') throw new Error('runner must be a command prefix')
 const USED = A.roundsUsed || 0
 const MAX_ROUNDS = 3
 const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
@@ -77,7 +79,7 @@ const FINDING = obj({ correctness: bool, severity: { type: 'string', enum: ['P0'
 const FINDINGS = obj({ head: str, findings: arr(FINDING) })
 const SH = obj({ exitCode: num, output: str })
 const FIXED = obj({
-  outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str, head: str,
+  outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str, head: str, proof: obj({ command: str, paths: arr(str) }),
   dispositions: arr(obj({ id: str, correctness: bool, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'correctness', 'action', 'reason'])),
 }, ['outcome', 'reason', 'head', 'dispositions'])
 const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejection-valid'] }, reason: str })
@@ -391,8 +393,8 @@ const MODEL_PREFLIGHT = host
 const fetched = await sh('fetch base', `for cmd in git node jq gh perl; do command -v "$cmd" > /dev/null || { echo "$cmd is not installed"; exit 1; }; done; [ -f ${REVIEWER} ] || { echo "reviewer script not found: ${REVIEWER}"; exit 1; }
 [ -f ${scripts}/converge-ops.js ] || { echo "missing converge-ops.js"; exit 1; }
 mp="$(${MODEL_PREFLIGHT})" || { [ -n "$mp" ] && printf '%s\\n' "$mp"; exit 1; }
-set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && pr="$(gh api ${PR_API})" && u="$(jq -r .html_url <<<"$pr")" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
-target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
+set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$g" ] || { echo 'git directory is not writable'; exit 1; }; changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes" || { echo 'uncommitted changes'; exit 1; }; dest="$(git remote get-url --push --all origin)" && test -n "$dest" && test "$(printf '%s\\n' "$dest" | wc -l)" -eq 1 || { echo 'origin must have a single push URL'; exit 1; }; function git_gh { git -c credential.helper= -c "credential.$U.helper=!gh auth git-credential" "$@"; } && pr="$(gh api ${PR_API})" && u="$(jq -r .html_url <<<"$pr")" && U="\${u%/pull/*}" && git fetch -q --no-write-fetch-head origin && B=${q(BASE_ARG)} && target="$(jq -r .base.ref <<<"$pr")" && { [ "$B" != "origin/$target" ] || B="$target"; } && n=git && { r="$(git ls-remote "$U" "refs/heads/$B")" || { n=git_gh; r="$($n ls-remote "$U" "refs/heads/$B")"; }; } && h="$(R="refs/heads/$B" awk '$2 == ENVIRON["R"] { print $1 }' <<<"$r")" && if [ -n "$h" ]; then $n fetch -q --no-write-fetch-head --no-recurse-submodules "$U" "$h" && x="$h"; elif git show-ref -q --verify "refs/heads/$B" || ! x="$(git rev-parse -q --verify "$B^{commit}")"; then echo "base $B is not a branch on $U"; exit 1; fi &&
+test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")" || { f="$(git merge-base --all "$x" HEAD)" && test "$f" = "$(gh api "${REPO_API}/compare/$(jq -r '.base.ref | @uri' <<<"$pr")...$(jq -r .head.sha <<<"$pr")?per_page=1" --jq .merge_base_commit.sha)"; }; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
 echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk 'function settle() { held = blocked ? held block : block; block = ""; blocked = 0 } $0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { settle(); printf "%s", held; held = ""; inside = 0; rem = 0; next } !inside { next } /^Follow-ups used:[ \t]*[0-9]+ of [0-9]+/ { print "FOLLOW_UPS=" $0; next } /^> Follow-up review / { settle(); next } /^> - \\[P[01]\\] / { block = block "PRIOR=" substr($0, 3) "\\n"; blocked = 1; next } /^> - \\[P[23]\\] \\[correctness\\] / { block = block "PRIOR_ADV=" substr($0, 3) "\\n"; next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')} && { [ -z "$mp" ] || printf '%s\\n' "$mp"; }`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
@@ -441,7 +443,16 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([7, context, protectedPaths, PR, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : []), ...(effectiveProfile ? [`profile=${effectiveProfile}`] : [])])
+// A resume names the entries that differ, so the keys are written for the person reading the refusal.
+const identity = JSON.stringify({
+  version: 8, 'checkout or PR': [context, PR], 'merge base': FORK, base: [target, BASE_ARG === `origin/${target}` ? target : BASE_ARG], done: outcomes, gate: GATE, rules: RULES, notes: A.notes || '',
+  protectedPaths, 'reviewer models': [DEEP, host?.roleConfig || null, opusFirst, MODELS_ARG, effectiveProfile || ''], deep: A.deep ?? null, replyBots: A.replyBots ?? null,
+})
+const changedInputs = (was) => {
+  const old = JSON.parse(was), now = JSON.parse(identity)
+  if (old.version !== now.version) return 'it was saved by another version of converge-pr'
+  return `these inputs changed since it started: ${Object.keys(now).filter((k) => JSON.stringify(old[k]) !== JSON.stringify(now[k])).join(', ')}. Rerun with the ones it started with`
+}
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 // The PR's head, target and merge base. The target's tip is left out: it moves with every merge, which changes nothing here.
@@ -467,12 +478,14 @@ if (resume) {
       const r = await sh('load progress', `set -o pipefail; ${checkpoint} && test "$(git hash-object "$f")" = ${resume} && jq -ac . "$f" | cut -c ${json.length + 1}-${json.length + 4001} | sed 's/.*/[&]/'`, 'Review')
       // The brackets keep a page's own outer spaces, which a relayed output loses.
       const page = r.exitCode ? null : r.output.trim().match(/^\[(.*)\]$/s)?.[1]
-      if (!page) throw new Error()
+      if (!page) throw new Error('its saved progress is missing or was replaced in this checkout')
       json += page.slice(0, 4000)
       if (page.length <= 4000) break
     }
-    const state = JSON.parse(json)
-    if (state.identity !== identity || state.roundsUsed !== prior) throw new Error()
+    let state
+    try { state = JSON.parse(json) } catch { throw new Error('its saved progress could not be read back; rerun unchanged') }
+    if (state.identity !== identity) throw new Error(changedInputs(state.identity))
+    if (state.roundsUsed !== prior) throw new Error(`the PR records ${prior} round(s) but the saved progress has ${state.roundsUsed}`)
     ;({ saved, first, risks } = state)
     if (saved.primary) round = prior || 1 // already counted, except in a first round saved before 0.17 after the draft moved
     priorAdvisory = Array.isArray(state.priorAdvisory) ? state.priorAdvisory : []
@@ -480,16 +493,16 @@ if (resume) {
     const start = saved.primary?.head || saved.draft
     const local = saved.pendingPublish?.head || saved['bot fixer repair']?.head || saved['bot fixer']?.head || saved['fixer r1 repair']?.head || saved['fixer r1']?.head || start
     const expectedRemote = saved.published || saved.pendingPublish?.before || start
-    if (![start, local, expectedRemote].every(h => /^[a-f0-9]{40}$/.test(h))) throw new Error()
-    if (saved['deep review r1'] && saved['deep review r1'].head !== start) throw new Error()
-    const check = await sh('check progress', `${gitDir} && ${clean} && test "$(git rev-parse HEAD)" = ${local} && r="$(${remote})" && { test "$r" = ${q(expectedRemote + ' ' + target + ' ' + FORK)}${saved.pendingPublish ? ` || test "$r" = ${q(saved.pendingPublish.head + ' ' + target + ' ' + FORK)}` : ''}; } && echo "REMOTE=$r"`, 'Review')
-    if (check.exitCode !== 0) throw new Error()
+    if (![start, local, expectedRemote].every(h => /^[a-f0-9]{40}$/.test(h))) throw new Error('its saved progress names no commit')
+    if (saved['deep review r1'] && saved['deep review r1'].head !== start) throw new Error('its two reviews cover different commits')
+    const check = await sh('check progress', `${gitDir} && { ${clean} || { echo 'the checkout has uncommitted changes'; exit 1; }; } && h="$(git rev-parse HEAD)" && { test "$h" = ${local} || { echo "local HEAD is $h, expected ${local}"; exit 1; }; } && r="$(${remote})" && { test "$r" = ${q(expectedRemote + ' ' + target + ' ' + FORK)}${saved.pendingPublish ? ` || test "$r" = ${q(saved.pendingPublish.head + ' ' + target + ' ' + FORK)}` : ''} || { echo "the PR's head, target and merge base are $r, expected ${expectedRemote} ${target} ${FORK}"; exit 1; }; } && echo "REMOTE=$r"`, 'Review')
+    if (check.exitCode !== 0) throw new Error(oneLine(check.output.slice(-400)) || 'the checkout or PR could not be read')
     if (saved.pendingPublish && check.output.split('\n').includes(`REMOTE=${saved.pendingPublish.head} ${target} ${FORK}`)) {
       saved.published = saved.pendingPublish.head
       delete saved.pendingPublish
     }
     log(`Resuming ${state.interrupted}`)
-  } catch { return finish({ ready: false, roundsUsed: prior, handBack: 'interrupted review needs the same worktree, head, base, request and settings' }) }
+  } catch (e) { return finish({ ready: false, roundsUsed: prior, handBack: `cannot resume the interrupted review: ${e?.message || e}` }) }
 }
 if (!host && (requestExtra || risks.length) && !singleModelLabel) {
   if (nativeProfileRisky && !/opus/i.test(nativeProfileRisky.id)) {
@@ -724,12 +737,14 @@ Check the code and every use the public contract allows. A single consumer canno
 ${intro}
 ${JSON.stringify(open, null, 1)}
 Verify each claim against the code and every caller the public contract allows. Set correctness on every disposition, true for a behavior risk even if the reviewer missed it, false otherwise. For P0/P1 findings, fix or revert with evidence, reject with proof, or return blocked. Never defer them.
+The workflow runs the gate and then your proof after you return. Do not run the gate, a full suite, or a race, e2e, benchmark or lint job yourself. Finish every fix and its check first, then run the focused tests for all of them together in one command and one job; run it again only after changing code because it failed. Run a wider job only when a finding is about something no focused test shows, and name it in the reason.
 For each id pick one action. Only fix concrete defects. Simplification and style are advisory.
-- fixed: correct a defect in scope. Add a check that fails for this defect on the prior code and passes now. Give the command in test. A P2 fix may only change, narrow or delete code.
+- fixed: correct a defect in scope. Add a check that fails for this defect on the prior code and passes now. Name that check in test. The workflow shows the failure on the prior code, so do not reproduce it yourself. A P2 fix may only change, narrow or delete code.
 - follow-up: advisory only. Never for P0/P1.
 - reverted: ONLY undo a verified earlier fix from this run. Eligible IDs: ${fixed.map(f => f.id).join(', ') || 'none. Reverted is unavailable'}. Supply its exact ID in causedBy. Restoring the requested behavior from the draft counts as fixed.
 - rejected: not real; give concrete evidence.
-Accepting or rejecting everything are both red flags. Return exactly one disposition per id.`, label, FIXED, phase, 'execute')
+Accepting or rejecting everything are both red flags. Return exactly one disposition per id.
+Return one proof for all findings marked fixed. command: one shell command from the repository root that runs every named check and prints each one's name and result, without stopping at the first failure or adding a remote runner. paths: the files you added or changed that hold only those checks and their helpers or fixtures. When a check shares a file with production code or cannot run this way, return an empty command and no paths.`, label, FIXED, phase, 'execute')
     if (fx.outcome !== 'done') return { handBack: `${label} blocked: ${fx.reason}`, blocked: true, blockedReason: fx.reason }
     if (!/^[0-9a-f]{40}$/.test(fx.head)) return { handBack: `${label} returned no head SHA`, retryable: true }
     const known = new Set(open.map((f) => f.id)), by = new Map()
@@ -744,19 +759,34 @@ Accepting or rejecting everything are both red flags. Return exactly one disposi
       by.set(d.id, d)
     }
     const missed = open.filter((f) => !by.has(f.id))
-    return missed.length ? { handBack: `${label} skipped ${missed.map((f) => f.id).join(', ')}` } : { by, head: fx.head }
+    return missed.length ? { handBack: `${label} skipped ${missed.map((f) => f.id).join(', ')}` } : { by, head: fx.head, proof: fx.proof }
+  }
+
+  // Null leaves the proof to the independent check, which then reruns the tests itself.
+  async function prove(before, proof, label, phase) {
+    if (!proof?.command?.trim() || !proof.paths?.length) return null
+    try {
+      const r = await sh(label, `cd ${WTQ} && ${ops} prove ${q(JSON.stringify({ before, head: gatedHead, command: proof.command, paths: proof.paths, runner: RUNNER }))}`, phase)
+      const p = JSON.parse(r.output.trim().split('\n').pop())
+      return r.exitCode === 0 && Number.isInteger(p.candidate) && Number.isInteger(p.prior) && p.log ? p : null
+    } catch { return null }
   }
 
   // Verify fixes and reverts against the full cumulative diff from the batch baseline, and arbitrate rejected mandatory findings.
   // Dispositions are staged and returned without mutating global state until the attempt is committed.
-  async function verify(r, before, open, by, phase = 'Review', suffix = '') {
+  async function verify(r, before, open, by, proof, phase = 'Review', suffix = '') {
     const claims = open.filter((f) => ['fixed', 'reverted'].includes(by.get(f.id).action))
     const disputed = open.filter((f) => by.get(f.id).action === 'rejected' && mandatory(f))
     const [checked, ...verdicts] = await all(
-      async () => claims.length ? opus(`Independently verify the entire candidate ${gatedHead} in ${WT}. Never edit, commit or push there.
+      async () => {
+        if (!claims.length) return null
+        const label = `closure r${r}${suffix}`
+        const ran = !saved[label] && claims.some((f) => by.get(f.id).action === 'fixed') ? await prove(before, proof, `prove r${r}${suffix}`, phase) : null
+        return opus(`Independently verify the entire candidate ${gatedHead} in ${WT}. Never edit, commit or push there.
 Read git diff ${before}..${gatedHead}, including every change outside the claims. Compare with the original draft ${cx.head}. Return exactly ${outcomes.length} short public evidence strings, one per requested line in order, including the concrete reason for any failure. No private details. Set preserved=false on uncertainty, unrelated edits, any new correctness risk for a permitted caller, an unrequested change of behavior, or a weakened check. Compare old assertions and fixtures even when the gate passed.
 Claims: ${JSON.stringify(claims.map(f => ({ ...f, ...by.get(f.id) })))}
-Return the exact checked head and one result per claim. For a revert confirm the named fix is completely undone and the regression gone. For a fix run the named test in a throwaway copy (git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}, remove after use), then restore the prior implementation from before and reproduce the assertion failure. Set closed=false for missing proof, build or setup failure, or a P2 fix adding state, a timer, flag, lock or layer. Cite a short reason without private details.`, `closure r${r}${suffix}`, CLOSURE, phase, 'closure') : null,
+Return the exact checked head and one result per claim. For a revert confirm the named fix is completely undone and the regression gone. ${ran ? `For fixes the workflow already ran ${JSON.stringify(proof.command)} once on the candidate (exit ${ran.candidate}) and once on ${before} with only ${JSON.stringify(proof.paths)} taken from the candidate (exit ${ran.prior}). Read the full log at ${ran.log}; lines starting with ${ran.mark} open and close each run. It settles a fix only if that fix's own check passed on the candidate and failed on its own assertion on the prior code. A build or setup failure, another check's failure, or a check that was skipped or is not named settles nothing. Check that the command runs those checks, that each one tests its finding, and that the paths hold no production code. Do not rerun a check the log settles. Rerun` : 'For a fix, run'} the named check${ran ? ' only when the log leaves its fix unsettled, or when it depends on timing or concurrency, where one run proves little. Use' : ' using'} a throwaway copy (git -C ${WTQ} worktree add --detach <tmp> ${gatedHead}, remove after use), then restore the prior implementation from before and reproduce the assertion failure. Put every rerun in one job. Set closed=false for missing proof, build or setup failure, or a P2 fix adding state, a timer, flag, lock or layer. Cite a short reason without private details.`, label, CLOSURE, phase, 'closure')
+      },
       ...disputed.map((f) => () => arbiter(f, by.get(f.id).reason, phase, suffix)),
     )
     const results = new Map((checked?.results || []).map(c => [c.id, c]))
@@ -849,7 +879,7 @@ Return the exact checked head and one result per claim. For a revert confirm the
       for (const [f, status, ev] of lastStageRows) record(f, status, ev)
       if (lastCarried) carried = lastCarried
     }
-    let by, head, claimed, published, closureReasons, verifierLabel = `closure r${r}`
+    let by, head, proof, claimed, published, closureReasons, verifierLabel = `closure r${r}`
 
     for (let attempt = startAttempt; attempt <= 2; attempt++) {
       const suffix = attempt === 1 ? '' : ' repair'
@@ -893,7 +923,7 @@ Return the exact checked head and one result per claim. For a revert confirm the
         }
         return { handBack: fx.handBack }
       }
-      ;({ by, head } = fx)
+      ;({ by, head, proof } = fx)
       claimed = open.some(f => ['fixed', 'reverted'].includes(by.get(f.id).action))
       if (claimed !== (head !== before)) {
         if (attempt === 1) {
@@ -959,7 +989,7 @@ Repair or undo the broken local edits (staying a clean fast-forward descendant o
         }
         if (d.action === 'reverted') hasRevert = true
       }
-      const st = await verify(r, before, open, by, phase, suffix)
+      const st = await verify(r, before, open, by, proof, phase, suffix)
       if (st.preservedFailed) {
         if (attempt === 1 && !hasRevert) {
           prevTree = await treeOf(head)
