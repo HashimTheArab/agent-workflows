@@ -80,6 +80,7 @@ async function agent(prompt, { label, agentType, schema, model }) {
     }
     // The commit the fake PR is at, or the one a scenario says the gate saw before HEAD moved.
     if (S.gatedHead[label]) r.output = r.output.replace(/^GATED=\w+$/m, `GATED=${S.gatedHead[label]}`)
+    if ((S.shellReplace || {})[label]) r.output = r.output.replace(S.shellReplace[label][0], S.shellReplace[label][1])
     if ((S.shellSuffix || {})[label]) r.output += S.shellSuffix[label]
     // A model relaying the output may swap two opaque ids.
     if (S.garble && /^read bot/.test(label)) r.output = r.output.replace(/PRRT_[12]\b/g, (x) => x === 'PRRT_1' ? 'PRRT_2' : 'PRRT_1')
@@ -288,7 +289,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", advance: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", shell_suffix: dict | None = None, **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", advance: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", shell_suffix: dict | None = None, shell_replace: dict | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         deep_opt = args.pop("deepReview", bool(deep))
@@ -300,7 +301,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "retarget": retarget, "rebase": rebase, "advance": advance, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home), "shellSuffix": shell_suffix or {},
+            "retarget": retarget, "rebase": rebase, "advance": advance, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home), "shellSuffix": shell_suffix or {}, "shellReplace": shell_replace or {},
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -3081,7 +3082,8 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         self.assertTrue(gate_fail["result"].get("failure", {}).get("logPath"))
         self.assertIn("boom", gate_fail["result"]["failure"]["diagnostic"])
 
-        # 4) Native readAll ignores malformed brace-prefixed banners and unrelated JSON diagnostics on subsequent batches.
+        # 4) Native readAll ignores malformed brace-prefixed banners and unrelated JSON diagnostics on subsequent batches,
+        #    while rejecting a damaged real finding row (missing contiguous index) so a P1 can never silently vanish.
         seven = [{"severity": "P3", "correctness": False, "file": f"f_{i}.go", "line": i + 1, "title": f"Nit {i}", "scenario": "s"} for i in range(7)]
         paginated = self.run_workflow(
             [[]], base="base", codex={"1": seven},
@@ -3089,6 +3091,13 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         )
         self.assertTrue(paginated["result"]["ready"], paginated["result"])
         self.assertEqual(len(paginated["result"]["followUps"]), 7)
+        with_p1 = [*seven[:5], {"severity": "P1", "correctness": True, "file": "bad.go", "line": 9, "title": "real bug", "scenario": "s"}, seven[6]]
+        damaged = self.run_workflow(
+            [[]], base="base", codex={"1": with_p1},
+            shell_replace={"read codex r1 findings 2": ['"title":"real bug"}', '"title":"real bug"']},
+        )
+        self.assertFalse(damaged["result"]["ready"])
+        self.assertIn("out of sequence", damaged["result"]["handBack"])
 
         # 5) Node host mode (scripts/converge-pr.js) also handles gh stderr hints cleanly.
         env = self.host_env()

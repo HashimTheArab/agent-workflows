@@ -178,7 +178,7 @@ const clip = (s, k) => Array.from(String(s || '')).slice(0, k).join('')
 let used = 0, i = start
 for (; i < list.length; i++) {
   const x = list[i]
-  const out = JSON.stringify(isF ? { severity: x.severity, correctness: x.correctness, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 120) } : { id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 80) })
+  const out = JSON.stringify(isF ? { idx: i, severity: x.severity, correctness: x.correctness, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 120) } : { idx: i, id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 80) })
   const bytes = Buffer.byteLength(out, 'utf8') + 1
   if (i > start && used + bytes > budget) break
   console.log(out)
@@ -192,13 +192,14 @@ for (; i < list.length; i++) {
       if (!t.startsWith('{')) return []
       try {
         const x = JSON.parse(t)
-        return validItem(x) ? [x] : []
+        return validItem(x) && Number.isInteger(x.idx) ? [x] : []
       } catch {
         return []
       }
     })
     if (!rows.length) break
-    xs.push(...rows)
+    if (!rows.every((x, k) => x.idx === xs.length + k)) throw new Error(`${label}: batch ${batch} out of sequence`)
+    xs.push(...rows.map(({ idx: _, ...rest }) => rest))
   }
   if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
   return xs
