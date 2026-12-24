@@ -133,17 +133,36 @@ class ProveTest(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.tmp / "test.pid").read_text()), 0)
 
+    def test_tests_are_stopped_when_the_script_that_runs_them_cannot(self) -> None:
+        head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
+        for signal in ("STOP", "KILL"):
+            with self.subTest(signal=signal):
+                pid = self.tmp / f"{signal}.pid"
+                stuck = self.start(head, ["tests/five.sh"], command=f"trap '' TERM; kill -{signal} $(pgrep -o -f \"run.sh $(basename ../converge-proof-*)\"); echo $$ > {pid}; sleep 60; sleep 60")
+                while not pid.exists() or not pid.read_text().strip():
+                    self.assertIsNone(stuck.poll())
+                    time.sleep(0.05)
+                if signal == "KILL":
+                    self.assertIn("did not finish", json.loads(stuck.communicate(timeout=30)[0])["skipped"])
+                else:
+                    stuck.kill()
+                    stuck.communicate()
+                    self.assertEqual(self.prove(head, ["tests/five.sh"])["prior"], 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid.read_text()), 0)
 
     def test_the_first_run_cannot_reach_the_second(self) -> None:
         head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})
-        # It leaves a process running and moves HEAD.
+        self.git("branch", "other", self.before)
+        # It leaves a process running, commits, and checks out a branch.
         leave = (f'if [ -s {self.tmp}/server.pid ] && kill -0 "$(cat {self.tmp}/server.pid)" 2> /dev/null; then echo reached; fi; '
-                 f"sleep 60 & echo $! > {self.tmp}/server.pid; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x; git rev-parse HEAD~1; bash tests/five.sh")
+                 f"sleep 60 & echo $! > {self.tmp}/server.pid; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x; git rev-parse HEAD~1; bash tests/five.sh; git checkout -q other")
         got = self.prove(head, ["tests/five.sh"], command=leave)
         self.assertEqual((got["candidate"], got["prior"]), (0, 1))
         log = Path(got["log"]).read_text()
         self.assertNotIn("reached", log)
         self.assertEqual(log.count(head), 2)
+        self.assertEqual(self.git("rev-parse", "other"), self.before)
 
     def test_a_worker_stuck_before_the_job_is_stopped_at_the_limit(self) -> None:
         head = self.commit({"calc.sh": "echo 5\n", "tests/five.sh": '[ "$(bash calc.sh)" = 5 ]\n'})

@@ -38,31 +38,37 @@ function gate(command) {
 const PROOF = 'converge-proof-', PROOF_LIMIT = 90 * 60000, PROOF_TREE = join(dir, 'converge-prooftree')
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
 const workerPid = (home) => readJson(join(home, 'pid'))
-// The worker, its runner and run.sh all carry the proof's folder name. A saved number alone may since belong to another program.
-const ownsGroup = (pid, home) => spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,args='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout
-  .split('\n').some((line) => Number(line.trim().split(' ')[0]) === pid && line.includes(basename(home)))
+// The process groups of a proof: the worker's, and one per test run. All carry the proof's folder name, since a saved number alone may
+// by now belong to another program. Another program may name the folder too, such as one reading the log, so outside the worker's group only run.sh counts.
+const groupsOf = (home) => {
+  const pid = workerPid(home), id = basename(home), found = new Set()
+  for (const line of spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,args='], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout.split('\n')) {
+    const group = Number(line.trim().split(' ')[0])
+    if (group > 1 && (line.trimEnd().endsWith(`.converge-proof/run.sh ${id}`) || (group === pid && line.includes(id)))) found.add(group)
+  }
+  return [...found]
+}
+const signalGroup = (group, signal) => { try { return process.kill(-group, signal) } catch { return false } }
 const working = (home) => {
   const pid = workerPid(home)
   if (!pid) return Date.now() - fs.statSync(home).mtimeMs < 10000
   // The worker limits the job itself; this ends one stuck before or after it, such as in a Git hook.
   if (Date.now() - fs.statSync(join(home, 'pid')).mtimeMs > PROOF_LIMIT + 5 * 60000) return false
-  try { return process.kill(pid, 0) && ownsGroup(pid, home) } catch { return false }
+  try { return process.kill(pid, 0) && groupsOf(home).includes(pid) } catch { return false }
 }
 const dropTree = () => {
   spawnSync('git', ['worktree', 'remove', '--force', '--force', PROOF_TREE], { stdio: 'ignore' })
   fs.rmSync(PROOF_TREE, { recursive: true, force: true })
 }
-// The worker leads its own process group, which outlives it while a test it started still runs.
+// The groups are listed before the first signal: they outlive their leaders while a test still runs.
 async function stopWorker(home) {
-  const pid = workerPid(home)
-  for (const signal of pid && ownsGroup(pid, home) ? ['SIGTERM', 'SIGKILL'] : []) {
-    try {
-      process.kill(-pid, signal)
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 100))
-        process.kill(-pid, 0)
-      }
-    } catch { break }
+  let left = groupsOf(home)
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    left = left.filter((group) => signalGroup(group, signal))
+    for (let i = 0; left.length && i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+      left = left.filter((group) => signalGroup(group, 0))
+    }
   }
   dropTree()
 }
@@ -124,10 +130,10 @@ async function proveWorker(spec, home) {
     fs.writeFileSync(join(files, 'command.sh'), command)
     // Both runs use one folder, since build caches key on its path, and each starts without ignored files such as a test database.
     fs.writeFileSync(join(files, 'run.sh'), `run() {
-  git reset -q --hard ${head} && git clean -ffdxq -e /.converge-proof || exit 1
+  git -c core.hooksPath=/dev/null checkout -q --force --detach ${head} && git clean -ffdxq -e /.converge-proof || exit 1
   if [ "$1" = prior ]; then git apply --whitespace=nowarn .converge-proof/prior.patch || exit 1; fi
   printf '\\n%s %s start\\n' ${mark} "$1"
-  bash -eo pipefail .converge-proof/command.sh < /dev/null &
+  { bash -eo pipefail .converge-proof/command.sh; exit $?; } < /dev/null &
   tests=$!
   wait $tests
   code=$?
@@ -156,6 +162,8 @@ run prior
   } catch (e) {
     result = { skipped: short(e.message, 200), ...(fs.existsSync(log) ? { log } : {}) }
   }
+  // run.sh ends its own tests, unless it was killed or suspended itself.
+  groupsOf(home).filter((group) => group !== process.pid).forEach((group) => signalGroup(group, 'SIGKILL'))
   dropTree()
   fs.writeFileSync(at('result.tmp'), JSON.stringify(result))
   fs.renameSync(at('result.tmp'), at('result.json'))
