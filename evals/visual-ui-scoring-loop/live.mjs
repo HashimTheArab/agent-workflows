@@ -40,6 +40,8 @@ const good = {
   'links in sentences': { html: main('<p>Totals refresh hourly; <a href="/how">read how they are counted</a>.</p><ul><li>Prices exclude tax, as the <a href="/tax">tax guide</a> explains.</li></ul><label class="row"><input type="checkbox"> <span>I agree to the <a href="/terms">terms</a></span></label>', { css: '.row{display:inline-flex;align-items:center;gap:8px;min-height:48px}' }) },
   'tight headline and intended truncation': { html: main(`<h2 style="font-size:48px;line-height:1;overflow:hidden">Quarter</h2><p style="width:200px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">A long name that ends in an ellipsis on purpose</p><p style="width:200px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden">Two lines of a longer description, and then the rest is clamped on purpose.</p><span style="${HIDE}">For screen readers</span><div style="height:0;overflow:hidden">Closed panel</div>`) },
   'app shell with an inner scroll area': { html: doc(`<main tabindex="0" style="height:100vh;overflow:auto"><h1>Report</h1><p id="v">1,284</p>${rows(30)}</main>`, { css: `html,body{height:100%}${ROW}` }) },
+  'app shell pane with a sticky header': { html: doc(`<main tabindex="0" style="height:100vh;overflow:auto;padding:0"><header>Bar</header><h1>Report</h1><p id="v">1,284</p>${rows(30)}</main>`, { css: `html,body{height:100%}${ROW}main{scroll-padding:80px 0}header{position:sticky;top:0;height:64px;background:#fff;z-index:2}` }) },
+  'main value with words for screen readers': { html: doc(`<main><h1>Report</h1><p id="v"><span style="${HIDE};white-space:nowrap">Total this month: </span>1,284</p></main>`) },
   'endless feed': { html: main(`<div id="f">${rows(10)}</div>`, { css: ROW }), script: 'let n=10;addEventListener("scroll",()=>{if(n<400&&scrollY+innerHeight>document.body.scrollHeight-200){for(let i=0;i<5;i++){n++;f.insertAdjacentHTML("beforeend","<p>Older entry</p>")}}})' },
   'unreadable imported stylesheet': { html: main('<button>Export</button>', { css: '' }).replace('<style>', '<style>@import url("http://localhost:PORT/other.css");</style><style>@media (400px <= width <= 505px){h1{color:#222}}') },
   'shadow DOM': { html: main('<x-b></x-b>'), script: 'customElements.define("x-b",class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML="<style>button{min-height:48px;min-width:80px}@media (min-width:871px){button{color:#111}}</style><button>Save</button>"}})' },
@@ -48,7 +50,8 @@ const good = {
   'short and Japanese sentences': { html: main('<p>See <a href="/d">details</a>.</p><p lang="ja">詳細は<a href="/j">こちら</a>をご覧ください。</p>') },
   'arrow-key widgets and duplicate links': { html: main(`<div role="tablist" aria-label="Range"><button role="tab" aria-selected="true" tabindex="0">Week</button><button role="tab" aria-selected="false" tabindex="-1">Month</button></div>
     <div role="toolbar" aria-label="Format"><button tabindex="0">Bold</button><button tabindex="-1">Italic</button></div>
-    <div><input role="combobox" aria-expanded="false" aria-label="City" style="height:48px"><button tabindex="-1" aria-label="Show cities">v</button></div>
+    <div><input role="combobox" aria-expanded="false" aria-label="City" style="height:48px"><button type="button" tabindex="-1" aria-label="Show cities" aria-haspopup="listbox" aria-expanded="false">v</button></div>
+    <form><input id="qty" type="number" aria-label="Quantity" style="height:48px"><button type="button" tabindex="-1" aria-label="More" aria-controls="qty">+</button><button>Save</button></form>
     <a class="btn" href="/r1" tabindex="-1">Photo</a> <a class="btn" href="/r1">Report 1</a>`) },
   'open popover with a dialog role': { html: main(`<button aria-expanded="true" aria-controls="pop">Filter</button>${rows(3)}<div id="pop" role="dialog" aria-label="Filter" style="position:absolute;top:200px;left:16px;width:260px;padding:16px;background:#fff;border:1px solid #888"><button>Apply</button></div>`, { css: ROW }) },
   'bars with room made for them': { html: doc(`<header>Bar</header><main><h1>Report</h1><p id="v">1,284</p>${rows(20)}<p>Last line</p></main><footer class="foot">Total 1,284</footer>`, { css: `${ROW}html{scroll-padding:80px 0}body{padding:64px 0 72px}header,.foot{position:fixed;left:0;right:0;height:64px;padding:8px 16px;background:#fff}header{top:0}.foot{bottom:0}` }) },
@@ -86,6 +89,7 @@ const bad = {
   'late banner pushes content': { fails: ['cls'], api: true, at: (w) => [320, 390, 640, 1440].every((x) => w.includes(x)), html: doc('<main><div id="b"></div><h1>Report</h1><p id="v">1,284</p><div style="height:400px">Chart</div></main>'), script: 'fetch("/api/total").then(r=>r.json()).then(()=>{b.style.height="300px"})' },
   'Tab does nothing': { fails: ['keyboard'], html: main('<button>One</button> <button>Two</button>'), script: 'addEventListener("keydown",e=>{if(e.key==="Tab")e.preventDefault()},true)' },
   'button left out of the Tab order': { fails: ['keyboard'], html: main('<button>One</button> <button tabindex="-1">Two</button> <button>Three</button>') },
+  'Save beside a number field left out of the Tab order': { fails: ['keyboard'], html: main('<form><input type="number" aria-label="Quantity" style="height:48px"><button tabindex="-1">Save</button></form>') },
   'keyboard trap': { fails: ['keyboard'], html: main('<button>One</button> <button id="a">Two</button> <button id="c">Three</button> <button>Four</button>'), script: 'c.addEventListener("keydown",e=>{if(e.key==="Tab"&&!e.shiftKey){e.preventDefault();a.focus()}});a.addEventListener("keydown",e=>{if(e.key==="Tab"&&e.shiftKey){e.preventDefault();c.focus()}})' },
   'no focus style': { fails: ['focus'], html: main('<button class="n">One</button> <button>Two</button>', { css: '.n:focus-visible{outline:none}' }) },
   'no focus style at one width': { fails: ['focus'], at: (w) => w.includes(768) && !w.includes(390) && !w.includes(1440), html: main('<button class="n">One</button> <button>Two</button>', { css: '@media (min-width:700px) and (max-width:1000px){.n:focus-visible{outline:none}}' }) },
@@ -104,11 +108,12 @@ const bad = {
 // Loads only when contextOptions sends the header and setup() ran first.
 const pageData = { html: doc('<main><h1>Report</h1><p id="v">1,284</p><p id="s" style="min-height:24px"></p></main>'), script: 'fetch("/page-data.json").then(r=>r.json()).then(d=>{s.textContent=d.note},()=>{})' };
 const pendingLeak = { html: doc('<main><h1>Report</h1><p id="v">Loading</p></main>'), pending: true, script: 'fetch("/api/profile").catch(()=>{})' };
+const pendingRefresh = { html: doc('<main><h1>Report</h1><p id="v">Loading</p><button onclick="fetch(`/api/refresh`).catch(()=>{})">Refresh</button></main>'), pending: true, routes: { '**/api/total': () => {} }, script: 'fetch("/api/total")', act: (p) => p.getByRole('button').click() };
 const oddQuery = { html: main('<p>Body</p>', { css: '@media (min-width:calc(10vw + 500px)){h1{color:#222}}' }) };
 const configured = { header: 'x-fixture', html: main('<button>Export</button>', { css: '@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}' }).replace('<p id="v">1,284</p>', '<p id="v"></p>'), ready: '#v:not(:empty)', script: 'v.textContent=window.fromSetup??"";if(matchMedia("(prefers-color-scheme:dark)").matches)document.head.insertAdjacentHTML("beforeend","<style>@media (min-width:905px){h1{color:#eee}}</style>")' };
 
 const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-const pages = new Map(Object.entries({ ...good, ...bad, configured, pageData, pendingLeak, oddQuery }).map(([name, f]) => [`/${slug(name)}`, f]));
+const pages = new Map(Object.entries({ ...good, ...bad, configured, pageData, pendingLeak, pendingRefresh, oddQuery }).map(([name, f]) => [`/${slug(name)}`, f]));
 const server = createServer((request, response) => {
   const page = pages.get(new URL(request.url, 'http://x').pathname);
   if (request.url === '/other.css') return response.writeHead(200, { 'content-type': 'text/css' }).end('@media (min-width:999px){h1{color:#111}}');
@@ -195,11 +200,12 @@ const suites = {
       invalid('unmocked API call', config([source('late data in reserved space').replace(/routes: \{.*?\} \} \}/, 'routes: {}')]), /no fixture for GET .*\/api\/total/),
       invalid('unmocked fetch outside the api glob', config([stateSource('pageData', pageData)]), /no fixture for GET .*\/page-data\.json/),
       invalid('unmocked call in a pending state', config([stateSource('pendingLeak', pendingLeak)]), /no fixture for GET .*\/api\/profile/),
+      invalid('unmocked call made by act in a pending state', config([stateSource('pendingRefresh', pendingRefresh)]), /no fixture for GET .*\/api\/refresh/),
       invalid('fixture that throws', config([source('late data in reserved space').replace(/routes: \{.*?\} \} \}/, "routes: { '**/api/total': () => { throw new Error('bad fixture'); } }")]), /fixture .*bad fixture/),
       invalid('nothing for judges to see', config([plain.replace('primary', 'stress: true, primary').replace('routes', 'stress: true, routes')]), /at least one state without stress/),
     ]);
     const waiver = "waivers: [{ rule: 'image', selector: 'img', state: 'broken image', reason: 'the CDN is off in fixtures' }, { rule: 'cls', state: 'plain', reason: 'never needed' }],";
-    const options = `captureWidths: [768], themes: ['light', 'dark'], contextOptions: { extraHTTPHeaders: { 'x-fixture': 'yes' } }, setup: async ({ page, state }) => { await page.addInitScript((s) => { window.fromSetup = s; }, state); },`;
+    const options = `allowUnmockedApi: false, captureWidths: [768], themes: ['light', 'dark'], contextOptions: { extraHTTPHeaders: { 'x-fixture': 'yes' } }, setup: async ({ page, state }) => { await page.addInitScript((s) => { window.fromSetup = s; }, state); },`;
     const [waived, dirty, stress, custom, allowed, odd] = await Promise.all([
       run('waiver', config([source('broken image'), plain], waiver)),
       run('allow dirty', config([plain]), { args: ['--allow-dirty'], before: (dir) => writeFileSync(path.join(dir, 'new.txt'), 'x') }),

@@ -268,8 +268,9 @@
     if (overlaid()) return [];
     const found = new Map(), body = lines.filter((l) => l.painted && !l.bar && !l.overlay), bars = lines.filter((l) => l.painted && l.bar && !l.overlay);
     const { clientWidth: w, clientHeight: h } = page();
-    for (const end of ['top', 'bottom']) {
-      scrollTo({ top: end === 'top' ? 0 : page().scrollHeight, behavior: 'instant' });
+    const panes = all('body *').filter((el) => el.scrollHeight > el.clientHeight && /auto|scroll/.test(css(el).overflowY));
+    for (const end of ['bottom', 'top']) {
+      for (const pane of [...panes, window]) pane.scrollTo({ top: end === 'top' ? 0 : 1e7, behavior: 'instant' });
       const rectNow = (l) => linesOf(l.node)[l.index], barLines = bars.map((l) => ({ ...l, now: rectNow(l) })).filter((l) => l.now);
       for (const l of body) {
         const r = found.has(l.el) ? null : rectNow(l), y = r && r.top + r.height / 2;
@@ -291,13 +292,16 @@
   // Indexes of the waivers whose rule and selector match. ui-gate.mjs checks their state.
   const matching = (waivers, rule, ...els) => waivers.flatMap((w, i) => (w.rule === rule && w.selector && els.some((el) => el && near(el, w.selector)) ? [i] : []));
 
-  // Controls people reach another way than Tab: arrow keys inside a composite widget, the buttons of a combobox or number
-  // field, or a second link to the same place.
+  // Controls people reach another way than Tab: arrow keys inside a composite widget, a button that ARIA ties to a combobox
+  // or number field, or a second link to the same place.
   const managed = (el, targets) => {
     if (el.matches('[role=option], [role^=menuitem], [role=treeitem], [role=gridcell]')) return true;
     const widget = parentOf(el) && near(parentOf(el), COMPOSITES);
     if (widget && (widget.tabIndex >= 0 || within(widget, active() ?? document.body) || [...widget.querySelectorAll('[tabindex="0"]')].some(visible))) return true;
-    if ([...parentOf(el)?.querySelectorAll('[role=combobox], [role=spinbutton], input[type=number], input[list]') ?? []].some((f) => f.tabIndex >= 0)) return true;
+    const ids = (el.getAttribute('aria-controls') ?? '').split(/\s+/).filter(Boolean);
+    const serves = (field) => ids.includes(field.id) || ids.includes(field.getAttribute('aria-controls')) ||
+      (field.matches('[role=combobox]') && el.hasAttribute('aria-haspopup') && parentOf(el) && within(parentOf(el), field));
+    if (!(el.form && el.type === 'submit') && all('[role=combobox], [role=spinbutton], input[type=number]').some((f) => f.tabIndex >= 0 && serves(f))) return true;
     return el.matches('a') && targets.some((t) => t.el !== el && t.el.tabIndex >= 0 && t.el.href === el.href);
   };
 
@@ -326,7 +330,7 @@
         fail('fold', `${describe(el)} spans ${Math.round(r.top)}-${Math.round(r.bottom)}px down and ${Math.round(r.left)}-${Math.round(r.right)}px across a ${root.clientWidth}x${root.clientHeight}px screen`, el);
       } else if (sliced.some((l) => within(el, l.el)) || (el.textContent.trim() && !lines.some((l) => l.painted && within(el, l.el)))) {
         fail('fold', `${describe(el)} is sliced or hidden by its box`, el);
-      } else if ([el, ...el.querySelectorAll('*')].some((n) => n.clientWidth && n.scrollWidth > n.clientWidth + 1 && (n === el || css(n).overflowX !== 'visible'))) {
+      } else if ([el, ...el.querySelectorAll('*')].some((n) => n.clientWidth > 1 && n.scrollWidth > n.clientWidth + 1 && (n === el || css(n).overflowX !== 'visible'))) {
         fail('fold', `${describe(el)} is too wide for its box, so part of it is missing`, el);
       } else if (lid) fail('fold', `${describe(el)}: ${lid.text}`, el, lid.by);
     }

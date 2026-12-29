@@ -239,54 +239,64 @@ async function runGate({ configPath, allowDirty }) {
     try {
       context.setDefaultTimeout(15000);
       await context.addInitScript({ path: PAGE_SCRIPT });
-      const page = view.page = await context.newPage(), inflight = new Set(), { unmocked } = view;
+      const page = view.page = await context.newPage(), inflight = new Set(), unsorted = new Set(), late = new WeakSet(), { unmocked } = view;
       page.on('pageerror', (error) => view.scriptErrors.push(oneLine(error)));
-      for (const event of ['requestfinished', 'requestfailed']) page.on(event, (request) => inflight.delete(request));
+      const isData = (request) => /^https?:/.test(request.url()) && ['fetch', 'xhr', 'eventsource'].includes(request.resourceType());
+      // `unsorted` holds calls no route has claimed yet, so one made at the last moment is still judged before closing.
+      if (cfg.allowUnmockedApi !== true) page.on('request', (request) => { if (isData(request) && !request.redirectedFrom()) unsorted.add(request); });
+      for (const event of ['requestfinished', 'requestfailed']) page.on(event, (request) => { inflight.delete(request); unsorted.delete(request); });
       if (cfg.now) {
         if (!page.clock) throw new Error('`now` needs Playwright 1.45 or newer');
         await page.clock.setFixedTime(new Date(cfg.now));
       }
       const broken = (error) => { if (!view.closing) view.routeError ??= error; };
-      const refuse = (route) => { unmocked.add(`${route.request().method()} ${route.request().url()}`); return route.abort().catch(broken); };
-      // Playwright tries the last route first: the delay, the fixtures, what the config lets through, then the refusal.
-      if (cfg.allowUnmockedApi !== true) {
-        await page.route(/^https?:/, (route) => (['fetch', 'xhr', 'eventsource'].includes(route.request().resourceType()) ? refuse(route) : route.continue().catch(broken)));
+      const refuse = (route) => {
+        unmocked.add(`${route.request().method()} ${route.request().url()}`);
+        unsorted.delete(route.request());
+        return route.abort().catch(broken);
+      };
+      const arrive = async (route) => { unsorted.delete(route.request()); if (late.has(route.request())) await sleep(API_DELAY); };
+      const pass = async (route) => { await arrive(route); if (!view.closing) await route.continue().catch(broken); };
+      // Playwright tries the last route first: the API marker, the fixtures, what the config lets through, then the refusal.
+      if (cfg.allowUnmockedApi === true) {
+        if (cfg.api) await page.route(cfg.api, pass);
+      } else {
+        await page.route(/^https?:/, (route) => (isData(route.request()) ? refuse(route) : route.continue().catch(broken)));
         if (cfg.api) await page.route(cfg.api, refuse);
-        for (const glob of cfg.allowUnmockedApi || []) await page.route(glob, (route) => route.continue().catch(broken));
+        for (const glob of cfg.allowUnmockedApi || []) await page.route(glob, pass);
       }
       for (const [glob, reply] of Object.entries(state.routes ?? {})) {
         let call = 0;
         await page.route(glob, async (route) => {
           call += 1;
           inflight.add(route.request());
+          await arrive(route);
+          if (view.closing) return;
           try { await (typeof reply === 'function' ? reply(route, { call }) : route.fulfill(reply)); } catch (error) { broken(new Error(`fixture ${glob} failed: ${oneLine(error)}`)); await route.abort().catch(() => {}); }
         });
       }
       if (cfg.api) {
-        await page.route(cfg.api, async (route) => {
+        await page.route(cfg.api, (route) => {
+          late.add(route.request());
           inflight.add(route.request());
-          await sleep(API_DELAY);
-          if (!view.closing) await route.fallback().catch(broken);
+          return route.fallback().catch(broken);
         });
       }
-      view.assertMocked = () => {
+      const settled = view.settled = async () => {
+        const deadline = Date.now() + API_TIMEOUT;
+        const waiting = () => [...unsorted, ...(state.pending ? [] : inflight)];
+        for (let quiet = Date.now(); Date.now() - quiet < 100; await sleep(20)) {
+          if (waiting().length) quiet = Date.now();
+          if (Date.now() > deadline) throw new Error(`still waiting for ${waiting().map((r) => r.url()).join(', ')}; set pending: true if this state is meant to show that`);
+        }
         if (view.routeError) throw view.routeError;
         if (unmocked.size) throw new Error(`no fixture for ${[...unmocked].join(', ')}; add one, or list it in allowUnmockedApi`);
-      };
-      const settled = async () => {
-        const deadline = Date.now() + API_TIMEOUT;
-        for (let quiet = Date.now(); !state.pending && Date.now() - quiet < 100; await sleep(20)) {
-          if (inflight.size) quiet = Date.now();
-          if (Date.now() > deadline) throw new Error(`still waiting for ${[...inflight].map((r) => r.url()).join(', ')}; set pending: true if this state is meant to show that`);
-        }
-        view.assertMocked();
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       };
       await cfg.setup?.({ context, page, theme, width, state: name });
       await page.goto(state.path);
       await page.addStyleTag({ content: '* { scroll-behavior: auto !important; }' });
-      await page.locator(state.ready).first().waitFor().catch(async (error) => { if (!state.pending) await settled(); throw error; });
-      if (state.pending) await sleep(API_DELAY + 100); // long enough to refuse a call that has no fixture
+      await page.locator(state.ready).first().waitFor().catch(async (error) => { await settled(); throw error; });
       await settled();
       await page.evaluate(async () => { // fonts, lazy images and scroll-triggered content, with a limit for endless feeds
         await document.fonts.ready;
@@ -426,7 +436,7 @@ async function runGate({ configPath, allowDirty }) {
         await page.screenshot({ path: path.join(cfg.out, 'diagnostics', file), fullPage: true, clip: { x: 0, y: 0, width, height: Math.min(full, 6000) } });
         diagnostics.push(file);
       }
-      view.assertMocked();
+      await view.settled(); // catches calls the checks themselves set off
       for (const message of new Set(view.scriptErrors)) fail('script', message);
       await view.close();
       if (width === 390 || width === 1440) {
