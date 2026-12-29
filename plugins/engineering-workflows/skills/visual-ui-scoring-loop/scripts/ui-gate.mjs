@@ -104,6 +104,9 @@ export function computeWidths(breakpoints, extra = []) {
 
 export const safeName = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'state';
 
+// A size left out, undefined or null keeps its default, so it can never switch the check off.
+export const targetSizes = (cfg) => ({ mobile: cfg.minTarget?.mobile ?? 48, desktop: cfg.minTarget?.desktop ?? 24 });
+
 export function validateConfig(cfg) {
   if (!cfg || typeof cfg !== 'object') return ['the config must export a default object'];
   const problems = [], need = (ok, message) => { if (!ok) problems.push(message); };
@@ -114,8 +117,7 @@ export function validateConfig(cfg) {
   need(cfg.themes === undefined || (Array.isArray(cfg.themes) && cfg.themes.length && cfg.themes.every((t) => t === 'light' || t === 'dark')), "themes must list 'light', 'dark' or both");
   need(cfg.widths === undefined || widths(cfg.widths), 'widths must be whole numbers of at least 320');
   need(cfg.captureWidths === undefined || widths(cfg.captureWidths), 'captureWidths must be whole numbers of at least 320');
-  need((cfg.minTarget?.mobile ?? 48) >= 44, 'minTarget.mobile cannot go below 44');
-  need((cfg.minTarget?.desktop ?? 24) >= 24, 'minTarget.desktop cannot go below 24');
+  for (const [device, least] of [['mobile', 44], ['desktop', 24]]) need(Number.isFinite(targetSizes(cfg)[device]) && targetSizes(cfg)[device] >= least, `minTarget.${device} must be a number of at least ${least}`);
   const states = Object.entries(cfg.states ?? {});
   need(states.length, 'states must define at least one state');
   need(new Set(states.map(([name]) => safeName(name))).size === states.length, 'state names must stay distinct as file names');
@@ -170,7 +172,7 @@ export const classifyExit = ({ errors, failures }) => (errors.length ? 2 : failu
 
 // Where to look for playwright and axe, in order.
 export function dependencyDirs({ deps, configDir, nodePath = '', cwd }) {
-  return [...new Set([...(deps ? [path.resolve(configDir, deps)] : []), configDir, ...nodePath.split(path.delimiter).filter(Boolean), cwd])];
+  return [...new Set([...(deps ? [path.resolve(configDir, deps)] : []), configDir, ...nodePath.split(path.delimiter).filter(Boolean).map((d) => path.resolve(cwd, d)), cwd])];
 }
 
 export function loadDependency(names, dirs) {
@@ -216,7 +218,7 @@ async function runGate({ configPath, allowDirty }) {
   }
   prepareOutput(cfg.out);
 
-  const themes = cfg.themes ?? ['light'], waivers = cfg.waivers ?? [], minTarget = { mobile: 48, desktop: 24, ...cfg.minTarget };
+  const themes = cfg.themes ?? ['light'], waivers = cfg.waivers ?? [], minTarget = targetSizes(cfg);
   const captureWidths = new Set([390, 1440, ...(cfg.captureWidths ?? [])]);
   const found = [], undecided = [], errors = [], warnings = new Set(), files = [], diagnostics = [];
   if (changed.length) warnings.add('uncommitted files: never send these captures to a judge');
@@ -431,13 +433,13 @@ async function runGate({ configPath, allowDirty }) {
         await page.evaluate(() => document.activeElement.blur());
         if (focused.equals(await page.screenshot({ clip: spot.clip }))) fail('focus', `${spot.name} looks the same with and without focus`, spot.waived);
       }
+      await view.settled(); // catches calls the checks themselves set off
+      for (const message of new Set(view.scriptErrors)) fail('script', message);
       if (count && !captured) {
         const file = `${safeName(name)}-${theme}-${width}x${viewport.height}.png`, { document: full } = await page.evaluate(() => { scrollTo(0, 0); return window.__uiGate.fullHeight(); });
         await page.screenshot({ path: path.join(cfg.out, 'diagnostics', file), fullPage: true, clip: { x: 0, y: 0, width, height: Math.min(full, 6000) } });
         diagnostics.push(file);
       }
-      await view.settled(); // catches calls the checks themselves set off
-      for (const message of new Set(view.scriptErrors)) fail('script', message);
       await view.close();
       if (width === 390 || width === 1440) {
         const motion = await motionCheck(job);

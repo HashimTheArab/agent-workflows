@@ -9,7 +9,8 @@
   observer.observe({ type: 'layout-shift', buffered: true });
 
   const CONTROLS = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex]:not([tabindex^="-"]):not([role]), ' +
-    '[role=button], [role=link], [role=tab], [role=switch], [role=checkbox], [role=radio], [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=option]';
+    '[role=button], [role=link], [role=tab], [role=switch], [role=checkbox], [role=radio], [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=option], ' +
+    '[role=slider], [role=spinbutton], [role=combobox], [role=listbox]';
   const NATIVE = 'a, button, input, select, textarea, summary';
   const TOGGLES = 'input[type=checkbox], input[type=radio], input[type=file], [role=checkbox], [role=radio], [role=switch]';
   const DISABLED = ':disabled, [aria-disabled=true]';
@@ -161,32 +162,45 @@
   // Every line of text, measured from the top of the page, and how much of it an ancestor hides for good.
   const textLines = () => {
     const cache = new Map(), lines = [];
+    const narrow = ([a, b], [c, d]) => [Math.max(a, c), Math.min(b, d)];
+    // Per axis: the boxes that hide text, how far scroll areas inside them can still move it, and where an ellipsis or
+    // line clamp ends it on purpose.
     const boundsOf = (el) => {
       if (cache.has(el)) return cache.get(el);
-      const cut = { left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity, by: null };
-      let escaped = false, freeX = false, freeY = false;
+      const axis = () => ({ limits: [], back: 0, ahead: 0, port: [-Infinity, Infinity], trim: [-Infinity, Infinity] });
+      const x = axis(), y = axis();
+      let escaped = false;
       for (const a of chain(el)) {
-        const s = css(a), root = a === document.body || a === page();
+        const s = css(a), b = a.getBoundingClientRect();
         if (escaped && s.position === 'static' && s.transform === 'none') continue; // absolute children escape static clips
-        const b = a.getBoundingClientRect();
-        // Scroll areas, ellipses and line clamps cut text on purpose.
-        if (/auto|scroll/.test(s.overflowX) || s.textOverflow !== 'clip') freeX = true;
-        if (/auto|scroll/.test(s.overflowY) || s.webkitLineClamp !== 'none') freeY = true;
-        if (s.display !== 'inline' && s.overflowX !== 'visible' && !freeX) {
-          cut.left = Math.max(cut.left, root ? 0 : b.left);
-          cut.right = Math.min(cut.right, root ? page().clientWidth : b.right);
-          cut.by ??= a;
-        }
-        if (s.display !== 'inline' && s.overflowY !== 'visible' && !freeY && !root) {
-          cut.top = Math.max(cut.top, b.top);
-          cut.bottom = Math.min(cut.bottom, b.bottom);
-          cut.by ??= a;
+        const visit = (ax, overflow, soft, box, scrolled, room) => {
+          if (/auto|scroll/.test(overflow)) { ax.back += scrolled; ax.ahead += room - scrolled; ax.port = box; }
+          else if (overflow !== 'visible' && soft) ax.trim = narrow(ax.trim, box);
+          else if (overflow !== 'visible') ax.limits.push({ span: narrow(ax.port, box), back: ax.back, ahead: ax.ahead, trim: ax.trim, by: a });
+        };
+        if (a === document.body || a === page()) {
+          if (/hidden|clip/.test(s.overflowX)) visit(x, s.overflowX, false, [0, page().clientWidth], 0, 0);
+        } else if (s.display !== 'inline') {
+          const roomX = a.scrollWidth - a.clientWidth;
+          visit(x, s.overflowX, s.textOverflow !== 'clip', [b.left, b.right], a.scrollLeft + (s.direction === 'rtl' ? roomX : 0), roomX);
+          visit(y, s.overflowY, s.webkitLineClamp !== 'none', [b.top, b.bottom], a.scrollTop, a.scrollHeight - a.clientHeight);
         }
         if (s.position === 'fixed') break;
         escaped = s.position === 'absolute';
       }
-      cache.set(el, { cut, bar: barOf(el), overlay: overlayOf(el) });
+      const gone = [...x.limits, ...y.limits].some(({ span }) => span[1] - span[0] <= 1); // for screen readers only, or collapsed
+      cache.set(el, { x, y, gone, bar: barOf(el), overlay: overlayOf(el) });
       return cache.get(el);
+    };
+    // How much of start-end stays hidden however far the user scrolls, by which box, and whether any of it shows.
+    const measure = ({ limits, trim }, start, end) => {
+      let lost = 0, by = null;
+      for (const l of limits) {
+        const from = Math.max(start, l.trim[0]), to = Math.min(end, l.trim[1]), [lo, hi] = l.span;
+        const out = to <= from ? 0 : Math.max(to - l.ahead - hi, lo - from - l.back, to - from - (hi - lo));
+        if (out > lost) { lost = out; by = l.by; }
+      }
+      return { lost, by, shows: Math.min(end, trim[1]) - Math.max(start, trim[0]) - lost > 1 };
     };
     for (const root of roots()) {
       const walker = document.createTreeWalker(root === document ? document.body : root, NodeFilter.SHOW_TEXT);
@@ -195,16 +209,12 @@
         if (!node.data.trim() || !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
         const style = css(el);
         if (alpha(style.color) === 0 && style.webkitBackgroundClip !== 'text') continue;
-        const { cut, bar, overlay } = boundsOf(el);
-        if (cut.right - cut.left <= 1 || cut.bottom - cut.top <= 1) continue; // for screen readers only, or collapsed
+        const { x, y, gone, bar, overlay } = boundsOf(el);
+        if (gone) continue;
         linesOf(node).forEach((r, index) => {
           if (r.width < 1 || r.height < 1) return;
-          const g = glyphs(r);
-          lines.push({
-            node, index, el, bar, overlay, by: cut.by, ...g,
-            lost: Math.max(cut.left - g.left, g.right - cut.right, cut.top - g.top, g.bottom - cut.bottom),
-            painted: Math.min(g.right, cut.right) - Math.max(g.left, cut.left) > 1 && Math.min(g.bottom, cut.bottom) - Math.max(g.top, cut.top) > 1,
-          });
+          const g = glyphs(r), across = measure(x, g.left, g.right), down = measure(y, g.top, g.bottom), worst = across.lost > down.lost ? across : down;
+          lines.push({ node, index, el, bar, overlay, ...g, lost: worst.lost, by: worst.by, painted: across.shows && down.shows });
         });
       }
     }
@@ -213,7 +223,7 @@
 
   // Text partly shown and partly cut away. Text hidden as a whole, like a closed panel, is not a defect.
   const slicedText = (lines) => [...Map.groupBy(lines, (l) => l.node).values()]
-    .filter((group) => group.some((l) => l.painted) && group.some((l) => l.lost > 1.5)).map((group) => group[0]);
+    .filter((group) => group.some((l) => l.painted)).flatMap((group) => group.find((l) => l.lost > 1.5) ?? []);
 
   const contains = (el, x, y) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
   // No scroll area or clip hides what `el` paints at this point.
@@ -296,6 +306,9 @@
   // or number field, or a second link to the same place.
   const managed = (el, targets) => {
     if (el.matches('[role=option], [role^=menuitem], [role=treeitem], [role=gridcell]')) return true;
+    // The wrapper of a custom field, or the list a combobox opens: focus goes to a part of it, or stays in the field.
+    if (el.matches('[role=combobox], [role=listbox], [role=spinbutton], [role=slider]') &&
+      (overlayOf(el) || [...el.querySelectorAll('*')].some((c) => c.tabIndex >= 0 && visible(c)))) return true;
     const widget = parentOf(el) && near(parentOf(el), COMPOSITES);
     if (widget && (widget.tabIndex >= 0 || within(widget, active() ?? document.body) || [...widget.querySelectorAll('[tabindex="0"]')].some(visible))) return true;
     const ids = (el.getAttribute('aria-controls') ?? '').split(/\s+/).filter(Boolean);

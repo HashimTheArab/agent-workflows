@@ -38,8 +38,8 @@ const good = {
   'radio group': { html: main('<fieldset><legend>Size</legend><label class="row"><input type="radio" name="s" checked> Small</label><label class="row"><input type="radio" name="s"> Large</label></fieldset>', { css: ROW }) },
   'dense desktop table': { html: main('<table><tr><td>Acme</td><td><button class="s">Edit</button></td></tr><tr><td>Globex</td><td><button class="s">Edit</button></td></tr></table>', { css: '@media (min-width:768px){.s{min-height:32px;padding:0 12px}}' }) },
   'links in sentences': { html: main('<p>Totals refresh hourly; <a href="/how">read how they are counted</a>.</p><ul><li>Prices exclude tax, as the <a href="/tax">tax guide</a> explains.</li></ul><label class="row"><input type="checkbox"> <span>I agree to the <a href="/terms">terms</a></span></label>', { css: '.row{display:inline-flex;align-items:center;gap:8px;min-height:48px}' }) },
-  'tight headline and intended truncation': { html: main(`<h2 style="font-size:48px;line-height:1;overflow:hidden">Quarter</h2><p style="width:200px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">A long name that ends in an ellipsis on purpose</p><p style="width:200px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden">Two lines of a longer description, and then the rest is clamped on purpose.</p><span style="${HIDE}">For screen readers</span><div style="height:0;overflow:hidden">Closed panel</div>`) },
-  'app shell with an inner scroll area': { html: doc(`<main tabindex="0" style="height:100vh;overflow:auto"><h1>Report</h1><p id="v">1,284</p>${rows(30)}</main>`, { css: `html,body{height:100%}${ROW}` }) },
+  'tight headline and intended truncation': { html: main(`<h2 style="font-size:48px;line-height:1;overflow:hidden">Quarter</h2><div style="width:240px;overflow:hidden"><p style="width:200px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">A long name that ends in an ellipsis on purpose</p></div><p style="width:200px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden">Two lines of a longer description, and then the rest is clamped on purpose.</p><span style="${HIDE}">For screen readers</span><div style="height:0;overflow:hidden">Closed panel</div>`) },
+  'app shell with an inner scroll area': { html: doc(`<div style="height:100vh;overflow:hidden"><main tabindex="0" style="height:100%;overflow:auto"><h1>Report</h1><p id="v">1,284</p>${rows(30)}</main></div>`, { css: `html,body{height:100%}${ROW}` }) },
   'app shell pane with a sticky header': { html: doc(`<main tabindex="0" style="height:100vh;overflow:auto;padding:0"><header>Bar</header><h1>Report</h1><p id="v">1,284</p>${rows(30)}</main>`, { css: `html,body{height:100%}${ROW}main{scroll-padding:80px 0}header{position:sticky;top:0;height:64px;background:#fff;z-index:2}` }) },
   'main value with words for screen readers': { html: doc(`<main><h1>Report</h1><p id="v"><span style="${HIDE};white-space:nowrap">Total this month: </span>1,284</p></main>`) },
   'endless feed': { html: main(`<div id="f">${rows(10)}</div>`, { css: ROW }), script: 'let n=10;addEventListener("scroll",()=>{if(n<400&&scrollY+innerHeight>document.body.scrollHeight-200){for(let i=0;i<5;i++){n++;f.insertAdjacentHTML("beforeend","<p>Older entry</p>")}}})' },
@@ -53,6 +53,10 @@ const good = {
     <div><input role="combobox" aria-expanded="false" aria-label="City" style="height:48px"><button type="button" tabindex="-1" aria-label="Show cities" aria-haspopup="listbox" aria-expanded="false">v</button></div>
     <form><input id="qty" type="number" aria-label="Quantity" style="height:48px"><button type="button" tabindex="-1" aria-label="More" aria-controls="qty">+</button><button>Save</button></form>
     <a class="btn" href="/r1" tabindex="-1">Photo</a> <a class="btn" href="/r1">Report 1</a>`) },
+  'custom combobox, listbox and slider': { html: main(`<div role="combobox" aria-expanded="true" aria-controls="cities" aria-label="City"><input aria-label="City" aria-controls="cities" style="height:48px"></div>
+    <div id="cities" role="listbox" tabindex="-1" aria-label="Cities" style="position:absolute;top:230px;left:16px;width:200px;background:#fff;border:1px solid #888;z-index:3"><div role="option" aria-selected="true" class="row">Oslo</div><div role="option" aria-selected="false" class="row">Rome</div></div>
+    <div role="listbox" tabindex="0" aria-label="Size" style="margin-top:140px"><div role="option" aria-selected="true" class="row">Small</div><div role="option" aria-selected="false" class="row">Large</div></div>
+    <div role="slider" tabindex="0" aria-label="Volume" aria-valuenow="4" aria-valuemin="0" aria-valuemax="9" style="width:48px;height:48px;border-radius:50%;background:#124"></div>`, { css: ROW }) },
   'open popover with a dialog role': { html: main(`<button aria-expanded="true" aria-controls="pop">Filter</button>${rows(3)}<div id="pop" role="dialog" aria-label="Filter" style="position:absolute;top:200px;left:16px;width:260px;padding:16px;background:#fff;border:1px solid #888"><button>Apply</button></div>`, { css: ROW }) },
   'bars with room made for them': { html: doc(`<header>Bar</header><main><h1>Report</h1><p id="v">1,284</p>${rows(20)}<p>Last line</p></main><footer class="foot">Total 1,284</footer>`, { css: `${ROW}html{scroll-padding:80px 0}body{padding:64px 0 72px}header,.foot{position:fixed;left:0;right:0;height:64px;padding:8px 16px;background:#fff}header{top:0}.foot{bottom:0}` }) },
   'clipped hero under a sticky header': { html: doc(`<header><a class="btn" href="/">Home</a></header><main><section class="hero"><h1>Report</h1><p id="v">1,284</p><button>Export</button><div class="glow"></div><div class="slides"><a class="btn" href="/s1">One</a><a class="btn" href="/s2" aria-hidden="true" tabindex="-1">Two</a></div></section>${rows(20)}</main>`,
@@ -75,9 +79,11 @@ const bad = {
   'main value ends in an ellipsis': { fails: ['fold'], html: doc('<main><h1>Report</h1><p id="v" style="width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">1,284,507,332</p></main>') },
   'sliced main value': { fails: ['clip', 'fold'], html: doc('<main><h1>Report</h1><p id="v" style="font-size:48px;height:36px;line-height:1.5;overflow:hidden">1,284</p></main>') },
   'paragraph cut mid-line': { fails: ['clip'], html: main('<div style="width:200px;height:58px;overflow:hidden">These words run on for several lines and the box stops in the middle of one of them.</div>') },
+  'text cut by a box around a scroll area': { fails: ['clip'], html: main('<div style="height:36px;overflow:hidden"><div style="height:200px;overflow:auto"><div>First line</div><div>Second line</div><div>Third line</div></div></div>') },
   'main value below the fold': { fails: ['fold'], html: doc('<main><h1>Report</h1><div style="height:900px"></div><p id="v">1,284</p></main>') },
   'cookie banner over the main value': { fails: ['fold', 'overlap'], html: main('<p>Body</p>').replace('</main>', '</main><div role="dialog" aria-label="Cookies" style="position:fixed;inset:0 0 auto;height:220px;padding:16px;background:#fff;border:1px solid"><button>Accept</button></div>') },
   'small buttons on touch': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<button class="s">Edit</button>', { css: '@media (pointer:coarse){.s{min-height:20px;height:20px}}' }) },
+  'small custom slider on touch': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<div role="slider" tabindex="0" aria-label="Volume" aria-valuenow="4" aria-valuemin="0" aria-valuemax="9" style="width:32px;height:32px;background:#124"></div>') },
   'crowded small buttons on desktop': { fails: ['target'], at: (w) => w.includes(1440), html: main('<div style="display:flex"><button class="s" aria-label="Up"></button><button class="s" aria-label="Down"></button></div>', { css: '.s{min-height:0;min-width:0;width:16px;height:16px;padding:0}' }) },
   'closed modal left in the page': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<button class="s">Edit</button>', { css: '.s{min-height:32px}' }).replace('</main>', '</main><div role="dialog" aria-modal="true" aria-label="Export" style="position:fixed;inset:0;opacity:0;pointer-events:none"><button tabindex="-1">CSV</button></div>') },
   'small footer link': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<p>End</p>').replace('</body>', '<footer><p>All rights reserved by the company <a href="/p">Privacy</a></p></footer></body>') },
@@ -102,6 +108,7 @@ const bad = {
   'broken image': { fails: ['image'], html: main('<img src="/missing.png" alt="Chart" width="80" height="80">') },
   'low contrast': { fails: ['axe'], html: main('<p style="color:#bbb">Faint words</p>') },
   'script error': { fails: ['script'], html: main('<p>Body</p>'), script: 'throw new Error("boom")' },
+  'script error at one width': { fails: ['script'], at: (w) => String(w) === '768', diagnostic: true, html: main('<p>Body</p>'), script: 'if(innerWidth===768)throw new Error("boom")' },
   'copy blocked but shows Copied': { fails: ['verify'], html: main('<button onclick="navigator.clipboard.writeText(1).catch(()=>{});s.textContent=`Copied`">Copy</button><p id="s" role="status"></p>'), script: 'navigator.clipboard.writeText=()=>Promise.reject(new Error("denied"))', act: (p) => p.getByRole('button').click(), verify: async ({ page }) => { if (await page.getByText('Copied').count()) throw new Error('says Copied after a refusal'); } },
 };
 
@@ -206,14 +213,16 @@ const suites = {
     ]);
     const waiver = "waivers: [{ rule: 'image', selector: 'img', state: 'broken image', reason: 'the CDN is off in fixtures' }, { rule: 'cls', state: 'plain', reason: 'never needed' }],";
     const options = `allowUnmockedApi: false, captureWidths: [768], themes: ['light', 'dark'], contextOptions: { extraHTTPHeaders: { 'x-fixture': 'yes' } }, setup: async ({ page, state }) => { await page.addInitScript((s) => { window.fromSetup = s; }, state); },`;
-    const [waived, dirty, stress, custom, allowed, odd] = await Promise.all([
+    const [waived, dirty, stress, custom, allowed, odd, unset] = await Promise.all([
       run('waiver', config([source('broken image'), plain], waiver)),
       run('allow dirty', config([plain]), { args: ['--allow-dirty'], before: (dir) => writeFileSync(path.join(dir, 'new.txt'), 'x') }),
       run('stress state', config([plain, source('radio group').replace('primary', 'stress: true, primary').replace('routes', 'stress: true, routes')])),
       run('optional settings', config([stateSource('configured', configured)], options)),
       run('allowed request', config([stateSource('pageData', pageData)], "allowUnmockedApi: ['**/page-data.json'],")),
       run('unreadable breakpoint', config([stateSource('oddQuery', oddQuery)])),
+      run('unset target sizes', config([source('small buttons on touch'), source('crowded small buttons on desktop')], 'minTarget: { mobile: undefined, desktop: null },')),
     ]);
+    expect('target sizes left undefined or null keep their defaults', new Set(unset.report?.failures.filter((f) => f.rule === 'target').map((f) => f.state)).size === 2, unset.output);
     expect('allowUnmockedApi lets the listed request through', allowed.exit === 0, allowed.output);
     expect('a breakpoint the gate cannot work out is reported', odd.exit === 0 && odd.report.warnings.some((w) => w.includes('10vw')), odd.output);
     expect('the packet carries checksums that match its PNGs', stress.sums === stress.packet.files.map((f) => `${f.sha256}  ${f.file}\n`).join(''), stress.output);

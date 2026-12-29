@@ -18,7 +18,8 @@ Visual acceptance needs all of this on one head SHA:
 
 - **Every** judge returns 0 P0, 0 P1, 0 `H1`–`H13` violations, 0 correctness defects and at least 90/100. Never
   average: one judge short is a fail, and so is a 95 with an open P1.
-- The browser gate and the repo's own build and tests are green.
+- The browser gate and the repo's own build and tests are green. A native app meets the
+  [native rows](references/execution.md#native-apps) instead of the browser gate.
 
 ## Scale
 
@@ -43,7 +44,7 @@ Spend no judge tokens until this passes.
 
 | Check | Passes when |
 | --- | --- |
-| Captures | Every state has fold and full PNGs at 1440×900 and 390×844; any other width that fails gets one too |
+| Captures | Every state has PNGs at 1440×900 and 390×844: the fold, plus the full page when it is taller than the screen and no menu or modal covers it. Any other width that fails gets one too |
 | Widths | Every check marked * holds at 320, 390, 640, 768, 1024, 1280, 1440 and both sides of every CSS breakpoint |
 | Accessibility | Zero axe violations, and every result axe could not decide has a written disposition |
 | Overflow * | `scrollWidth <= clientWidth` on the document |

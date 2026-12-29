@@ -66,12 +66,14 @@ cp -r .ui-scoring/a1/packet "$P/evidence"
 cp .ui-scoring/a1/report.json "$P/evidence/"   # after filling in every disposition
 cp <skill>/references/rubric.md "$P/"
 git rev-parse HEAD > "$P/HEAD_SHA"             # must equal "head" in evidence/manifest.json
-mkdir "$P/source" && git archive HEAD | tar -x -C "$P/source"
+mkdir "$P/source" && git archive HEAD . ':(exclude)docs/ui-reviews' | tar -x -C "$P/source"
 ```
 
 The snapshot has no `.git`, so no commit subject or branch name reaches a judge. Point the live head command at the pull
-request ref for the same reason.
+request ref for the same reason. Exclude any tracked scoreboards, review notes or old captures the same way as
+`docs/ui-reviews` above, one `:(exclude)` each, and look through `source/` before starting a judge.
 
+- A page no taller than the screen has only a fold PNG, and so does a state with a menu or modal open.
 - Keep it near 20 PNGs and never above 40. Beyond that, split the surface or mark more states `stress`.
 - Scan the diff for H4 yourself, drop hits in token files, and put the rest in the brief, so judges need no list of what
   changed. This prints each added color or fixed length as `file:line: text`:
@@ -81,7 +83,7 @@ request ref for the same reason.
     /^\+\+\+ / { file = substr($0, 7); next }
     /^@@ / { split($3, at, ","); line = substr(at[1], 2) - 1; next }
     /^\+/ { print file ":" ++line ": " substr($0, 2) }' |
-    grep -Ei '#[0-9a-f]{3,8}([^0-9a-z_-]|$)|(rgb|hsl|hwb|lab|lch|oklab|oklch)a?\(|(margin|padding|gap|inset|top|right|bottom|left)[a-z-]*["'"'"']?: *["'"'"']?-?[0-9.]+(px|r?em)|-\[-?[0-9.]+(px|r?em)\]'
+    grep -Ei '#[0-9a-f]{3,8}([^0-9a-z_-]|$)|(rgb|hsl|hwb|lab|lch|oklab|oklch)a?\(|(margin|padding|gap|inset|top|right|bottom|left)[a-z-]*["'"'"']?:([^;}]*[^a-z0-9_-])?-?[0-9.]+(px|r?em)|-\[-?[0-9.]+(px|r?em)\]'
   ```
 
 - `models.json` sits at the root of the marketplace checkout: `~/.claude/plugins/marketplaces/hashim-workflows` or
@@ -89,7 +91,14 @@ request ref for the same reason.
 
 ## Native apps
 
-The script covers the web. Meet the same rows with the platform's own tools, and report any row that could not run.
+The script covers the web. Meet the same rows with the platform's own tools, and write `report.json` with one entry per
+row: passed, failed or could not run. Then fill `packet/` and carry on from [Judge packet](#judge-packet):
+
+```sh
+mkdir -p .ui-scoring/a1/packet && cp shots/*.png .ui-scoring/a1/packet/ && cp report.json .ui-scoring/a1/
+(cd .ui-scoring/a1/packet && shasum -a 256 *.png > SHA256SUMS &&
+  jq -Rn --arg head "$(git rev-parse HEAD)" --arg changes "$(git status --porcelain)" '{tool: "native", head: $head, dirty: ($changes != ""), files: [inputs | split("  ") | {file: .[1], sha256: .[0]}]}' SHA256SUMS > manifest.json)
+```
 
 | Row | iOS | Android |
 | --- | --- | --- |

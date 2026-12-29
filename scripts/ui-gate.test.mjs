@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  RULES, classifyExit, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaWidths, safeName, sessionCls, unreadableWidths, validateConfig,
+  RULES, classifyExit, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaWidths, safeName, sessionCls, targetSizes, unreadableWidths, validateConfig,
 } from '../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs';
 
 const GATE = fileURLToPath(new URL('../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs', import.meta.url));
@@ -61,8 +61,15 @@ test('accepts a minimal config and rejects incomplete ones', () => {
   rejects({ allowUnmockedApi: '**/x' }, /allowUnmockedApi must be/);
   rejects({ allowUnmockedApi: [''] }, /allowUnmockedApi must be/);
   assert.deepEqual(validateConfig(valid({ allowUnmockedApi: ['**/i18n/*.json'] })), []);
-  rejects({ minTarget: { mobile: 40 } }, /mobile cannot go below 44/);
-  rejects({ minTarget: { desktop: 20 } }, /desktop cannot go below 24/);
+  rejects({ minTarget: { mobile: 40 } }, /minTarget\.mobile must be a number of at least 44/);
+  rejects({ minTarget: { desktop: 20 } }, /minTarget\.desktop must be a number of at least 24/);
+});
+
+test('an unset target size keeps its default', () => {
+  assert.deepEqual(targetSizes(valid()), { mobile: 48, desktop: 24 });
+  assert.deepEqual(targetSizes(valid({ minTarget: { mobile: undefined, desktop: null } })), { mobile: 48, desktop: 24 });
+  assert.deepEqual(targetSizes(valid({ minTarget: { mobile: 44 } })), { mobile: 44, desktop: 24 });
+  for (const mobile of ['48', NaN, Infinity]) rejects({ minTarget: { mobile } }, /minTarget\.mobile must be a number/);
 });
 
 test('a waiver needs a known rule, a scope and a reason', () => {
@@ -115,6 +122,7 @@ test('state names become safe file names', () => {
 test('looks for dependencies in deps, the config, NODE_PATH, then the working directory', () => {
   const dirs = dependencyDirs({ deps: '../lab', configDir: '/repo/ui', nodePath: ['/n1', '/n2'].join(path.delimiter), cwd: '/repo' });
   assert.deepEqual(dirs, ['/repo/lab', '/repo/ui', '/n1', '/n2', '/repo']);
+  assert.deepEqual(dependencyDirs({ configDir: '/ui', nodePath: './libs', cwd: '/repo' }), ['/ui', '/repo/libs', '/repo']);
   mkdirSync(path.join(tmp, 'a/node_modules/fake-dep'), { recursive: true });
   writeFileSync(path.join(tmp, 'a/node_modules/fake-dep/index.js'), 'module.exports = { from: "a" };');
   assert.equal(loadDependency(['fake-dep'], [path.join(tmp, 'none'), path.join(tmp, 'a')]).from, 'a');
