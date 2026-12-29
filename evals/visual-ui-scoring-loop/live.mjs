@@ -59,6 +59,7 @@ const bad = {
   'cookie banner over the main value': { fails: ['fold'], html: main('<p>Body</p>').replace('</main>', '</main><div role="dialog" aria-label="Cookies" style="position:fixed;inset:0 0 auto;height:220px;padding:16px;background:#fff;border:1px solid"><button>Accept</button></div>') },
   'small buttons on touch': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<button class="s">Edit</button>', { css: '@media (pointer:coarse){.s{min-height:20px;height:20px}}' }) },
   'crowded small buttons on desktop': { fails: ['target'], at: (w) => w.includes(1440), html: main('<div style="display:flex"><button class="s" aria-label="Up"></button><button class="s" aria-label="Down"></button></div>', { css: '.s{min-height:0;min-width:0;width:16px;height:16px;padding:0}' }) },
+  'closed modal left in the page': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<button class="s">Edit</button>', { css: '.s{min-height:32px}' }).replace('</main>', '</main><div role="dialog" aria-modal="true" aria-label="Export" style="position:fixed;inset:0;opacity:0;pointer-events:none"><button tabindex="-1">CSV</button></div>') },
   'small footer link': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<p>End</p>').replace('</body>', '<footer><p>All rights reserved by the company <a href="/p">Privacy</a></p></footer></body>') },
   'small skip link': { fails: ['target'], at: (w) => w.includes(390), html: main('<p>Body</p>', { css: '.k{position:absolute;top:-90px;left:0}.k:focus{top:0}' }).replace('<main>', '<a class="k" href="#v">Skip</a><main>') },
   'level 4 range query': { fails: ['overflow'], at: (w) => w.includes(701) && w.includes(640) && !w.includes(702) && !w.includes(639), html: main('<div class="w">Wide</div>', { css: '@media (640px <= width <= 701px){.w{width:900px}}' }) },
@@ -80,7 +81,7 @@ const bad = {
 };
 
 // Loads only when contextOptions sends the header and setup() ran first.
-const configured = { header: 'x-fixture', html: main('<button>Export</button>', { css: '@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}' }).replace('<p id="v">1,284</p>', '<p id="v"></p>'), ready: '#v:not(:empty)', script: 'v.textContent=window.fromSetup??""' };
+const configured = { header: 'x-fixture', html: main('<button>Export</button>', { css: '@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}' }).replace('<p id="v">1,284</p>', '<p id="v"></p>'), ready: '#v:not(:empty)', script: 'v.textContent=window.fromSetup??"";if(matchMedia("(prefers-color-scheme:dark)").matches)document.head.insertAdjacentHTML("beforeend","<style>@media (min-width:905px){h1{color:#eee}}</style>")' };
 
 const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 const pages = new Map(Object.entries({ ...good, ...bad, configured }).map(([name, f]) => [`/${slug(name)}`, f]));
@@ -159,6 +160,7 @@ const suites = {
       run('optional settings', config([stateSource('configured', configured)], options)),
     ]);
     expect('themes, captureWidths, contextOptions and setup take effect', custom.exit === 0 && ['light-768x900', 'dark-390x844', 'dark-1440x900'].every((k) => custom.manifest.files.some((f) => f.file.includes(k))), custom.output);
+    expect('breakpoints only the dark theme loads are found', [904, 905, 906].every((w) => custom.manifest?.widths.includes(w)), String(custom.manifest?.widths));
     expect('a waiver is reported word for word and passes', waived.exit === 0 && waived.report.waived[0]?.reason === 'the CDN is off in fixtures' && waived.report.waivers.length === 2, waived.output);
     expect('an unused waiver is flagged', waived.report?.warnings.some((w) => w.includes('matched nothing')));
     expect('--allow-dirty runs and marks the manifest', dirty.exit === 0 && dirty.manifest.dirty === true, dirty.output);

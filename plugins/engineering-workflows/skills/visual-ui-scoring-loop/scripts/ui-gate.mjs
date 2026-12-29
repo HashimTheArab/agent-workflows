@@ -385,10 +385,10 @@ async function runGate({ configPath, allowDirty }) {
   let widths = [];
   try {
     const states = Object.entries(cfg.states), breakpoints = new Set();
-    for (const [name, state] of states) {
+    for (const [name, state, theme] of states.flatMap(([n, s]) => themes.map((t) => [n, s, t]))) {
       let view;
       try {
-        view = await open({ name, state, theme: themes[0], width: 1440 });
+        view = await open({ name, state, theme, width: 1440 });
         const styles = await view.page.evaluate(() => window.__uiGate.styles());
         styles.queries.flatMap(parseMediaWidths).forEach((b) => breakpoints.add(b));
         for (const sheet of styles.unread) warnings.add(`cannot read ${sheet}; add its breakpoints to widths`);

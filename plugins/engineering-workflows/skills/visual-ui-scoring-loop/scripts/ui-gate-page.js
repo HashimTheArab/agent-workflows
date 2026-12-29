@@ -77,9 +77,12 @@
 
   // Controls a person can use right now: nothing hidden, inert or behind an open modal.
   const controls = () => {
-    const modal = all('dialog, [aria-modal=true]').filter((el) => visible(el) && (el.matches(':modal') || el.getAttribute('aria-modal') === 'true')).pop();
+    // Closed modals often stay in the page, transparent or moved off-screen.
+    const shown = (el) => { const r = el.getBoundingClientRect(); return el.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && !(r.width > 1 && r.height > 1 && parked(el, r)); };
+    const modal = all('dialog, [aria-modal=true]').filter((el) => (el.matches(':modal') || el.getAttribute('aria-modal') === 'true') && shown(el)).pop();
     const above = (el) => { const o = overlayOf(el); return o && modal.compareDocumentPosition(o) & Node.DOCUMENT_POSITION_FOLLOWING; };
-    return all(CONTROLS).filter((el) => visible(el) && !near(el, '[aria-hidden=true], [inert]') && !focusGuard(el) && !region(el) && (!modal || within(modal, el) || above(el)));
+    const usable = (el) => visible(el) && (el.tabIndex >= 0 || el.checkVisibility({ opacityProperty: true })); // seen or focusable
+    return all(CONTROLS).filter((el) => usable(el) && !near(el, '[aria-hidden=true], [inert]') && !focusGuard(el) && !region(el) && (!modal || within(modal, el) || above(el)));
   };
   const inMenu = () => !!near(active() ?? document.body, '[role=menu], [role=listbox]');
   // An open menu or modal has taken over: nothing outside it can be used.
