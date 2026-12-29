@@ -1,0 +1,83 @@
+# Execution
+
+Commands run from the product repo. `<skill>` is this skill's directory.
+
+## Set up once
+
+- Node 20 or newer, Git, Playwright 1.45 or newer with its Chromium, and `@axe-core/playwright`.
+- If the repo does not have them, install them outside it and set `deps` in the config to that directory:
+
+  ```sh
+  mkdir -p ../ui-gate-deps && (cd ../ui-gate-deps && npm init -y && npm i playwright @axe-core/playwright && npx playwright install chromium)
+  ```
+
+- Add the output directory, such as `.ui-scoring/`, to `.gitignore`. Commit the config, or keep it outside the repo:
+  an untracked file fails the gate, because the captures would not match the commit.
+
+## Write the config
+
+Start from the example at the top of `<skill>/scripts/ui-gate.mjs`. What people get wrong:
+
+- `ready` must match only once that state's own data is on screen. `h1` or a spinner lets a half-loaded page through.
+- `act` waits for what it opens, and `verify` throws when the outcome is wrong, such as "Copied" after the browser
+  refused clipboard access.
+- Signed-in pages: save a synthetic account's session and pass `contextOptions: { storageState: 'auth.json' }`, or set
+  cookies and permissions in `setup`. Keep the session file out of Git.
+- A state meant to show loading sets `pending: true` and a route that never answers: `() => {}`.
+- An API call with no fixture stops the run, so real user data cannot leak into a capture. Data rendered on the server
+  needs a synthetic database instead; the gate cannot see it.
+- Set `widths` for container queries, JavaScript breakpoints and any stylesheet the gate says it cannot read.
+- A tablet-first product should raise `minTarget.desktop` to 44 or more, since touch is only emulated below 768px.
+- The gate does not look inside iframes (axe does), at images covering text, or at a menu's arrow keys. Check those by
+  hand.
+
+Give each round its own output directory with a name that says nothing about the round, such as `a1`, then `b7`.
+
+## Old version, for the PR only
+
+```sh
+git worktree add --detach ../before "$(git merge-base origin/main HEAD)"
+```
+
+Build and serve it, then run the gate from there with the same config, changing only selectors the old markup needs.
+Its failures are context. A brand-new surface has no old version; say so in the PR.
+
+## Undecided axe results
+
+The coordinator owns these. `packet/report.json` lists each under `undecided` with its rule, selector and widths. Look
+at the PNG, then fill in `disposition`: `ok:` with the reason, or `fix:` with the change. Any `fix:` fails the gate.
+
+## Judge packet
+
+The gate puts what judges may see in `packet/`: core states, plus any stress state with a waiver or an undecided
+result. Build one packet per judge in a fresh directory and start the judge there:
+
+```sh
+P=$(mktemp -d)
+cp -r .ui-scoring/a1/packet "$P/evidence"
+cp <skill>/references/rubric.md "$P/"
+git clone -q --depth 1 "file://$(git rev-parse --show-toplevel)" "$P/source"
+git -C "$P/source" remote remove origin
+git -C "$P/source" rev-parse HEAD   # must equal "head" in evidence/manifest.json
+```
+
+- Keep it near 20 PNGs and never above 40. Beyond that, split the surface or mark more states `stress`.
+- Scan the diff for H4 yourself and put the hits in the brief, so judges need no list of what changed:
+
+  ```sh
+  git diff -U0 "$(git merge-base origin/main HEAD)" | grep -E '^(\+\+\+|\+.*#[0-9a-fA-F]{3,8}\b)'
+  ```
+
+- `models.json` sits at the root of the marketplace checkout: `~/.claude/plugins/marketplaces/hashim-workflows` or
+  `~/.codex/.tmp/marketplaces/hashim-workflows`. Without it, use Opus, Astra and Gemini Neon.
+
+## Native apps
+
+The script covers the web. Meet the same rows with the platform's own tools, and report any row that could not run.
+
+| Row | iOS | Android |
+| --- | --- | --- |
+| Captures | XCUITest screenshots, smallest and largest supported device | Espresso or Compose screenshots, 320–360dp and a tablet |
+| Accessibility, text, targets | `performAccessibilityAudit()`; 44pt; largest Dynamic Type | Accessibility Test Framework; 48dp; 1.3× font or larger |
+| Keyboard and focus | VoiceOver order, Full Keyboard Access | TalkBack order, D-pad |
+| Reduced motion, late data | Reduce Motion on; delayed stub server | Animator scale 0; delayed stub server |

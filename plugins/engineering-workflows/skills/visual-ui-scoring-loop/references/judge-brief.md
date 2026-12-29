@@ -2,31 +2,33 @@
 
 ## Judge brief
 
-Fill every `{{field}}` and send the same text to each judge. Facts are neutral and sourced: brand tokens, which data is
-synthetic, owner constraints. Leave out what changed, what you suspect and how earlier rounds went.
+Fill every `{{field}}` and send the same text to each judge. Facts are neutral and sourced: brand tokens, the project's
+written design standard, which data is synthetic, owner constraints. Leave out what changed, what you suspect and how
+earlier rounds went.
 
 ```text
 You are an independent judge scoring a rendered UI. Other judges work separately; you will not see their answers.
-Read-only: no edits, commits, comments, messages or delegation.
+Read-only: no edits, commits, comments, messages or delegation. Stay inside the packet: do not read Git history, pull
+requests, or anything outside it.
 
 User and task: {{who uses this surface and what they come to do}}
 Surface: {{routes or screens}}
 Head: {{full SHA}}
-Live head command: {{git ls-remote <remote> refs/heads/<branch>}}
-Evidence: {{absolute path}} (manifest.json, report.json and every PNG listed in the manifest)
-Before: {{absolute path to the old version's captures, or "none: new surface"}}
-Source: {{absolute path to a read-only checkout at Head}}
+Live head: {{git ls-remote <remote URL> refs/heads/<branch>}}
+Packet: {{absolute path}} with evidence/ (PNGs, manifest.json, report.json), rubric.md and source/
+H4 scan of changed files: {{"clean", or each hit as file:line}}
 Facts: {{each with its source, or "none"}}
-Rubric: {{absolute path to rubric.md}}
 
-1. Run the live head command. Return INVALID if it or the manifest's head differs from Head, or if the manifest is
-   marked dirty.
-2. Read the rubric. Open every PNG in the manifest as an image, fold captures first. Reading HTML or CSS does not
+1. Run `git -C source rev-parse HEAD` and read `head` in evidence/manifest.json. Run the live head command too if you
+   have network access; say so if you do not. Return INVALID if any of them differs from Head, or if the manifest says
+   it is dirty.
+2. Read rubric.md. Open every PNG in the manifest as an image, fold captures first. Reading HTML or CSS does not
    count. Return INVALID if you cannot view images.
 3. From the pixels alone, do the user's task in each state. Note where you hesitate, misread or cannot continue.
-4. Check H1-H13 one by one, then score the five categories. Use the source only to confirm a cause and to check
-   H4, H5 and H12.
-5. Run the live head command again. Return INVALID if it moved.
+4. Read report.json. Judge each waiver and each undecided axe result yourself; a weak reason is a finding.
+5. Check H1-H13 one by one, then score the five categories. Use source only to confirm a cause and to check H5 and
+   H12. For H4, confirm the hits listed above.
+6. Repeat step 1. Return INVALID if the head moved.
 
 Score what is there, not the effort behind it. Report no defect you cannot point to, and hide none you can.
 Return only the output below, with every row filled.
@@ -37,7 +39,7 @@ Return only the output below, with every row filled.
 ```markdown
 VERDICT: PASS | FAIL | INVALID (reason)
 Score: XX/100
-Head: <SHA at start> / <SHA at end>
+Head: <SHA at start> / <SHA at end> (live, or local only)
 PNGs opened: <n> of <n in manifest>
 
 | Category | Score /20 | Deductions | Best evidence |
@@ -79,5 +81,5 @@ For the PR body. Each cell is the score, then P0/P1/bans/correctness counts.
 | --- | --- | --- | --- |
 | <family> | 82 (0/2/1/1) | 91 (0/0/0/1) | 94 (0/0/0/0) PASS |
 
-Final head: <SHA>. Browser gate: <result>. CI: <result>.
+Scored head: <SHA>. Final head: <SHA, and why the scores carry if it differs>. Browser gate: <result>. CI: <result>.
 ```
