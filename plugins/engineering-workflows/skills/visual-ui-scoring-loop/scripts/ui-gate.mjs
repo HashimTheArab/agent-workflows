@@ -10,12 +10,14 @@
 // export default {
 //   baseURL: 'http://localhost:4173',
 //   out: '.ui-scoring/a1',               // git-ignored; new or written by an earlier run
-//   api: '**/api/**',                    // each match arrives 400 ms late and needs a fixture; null if there is no API
+//   api: '**/api/**',                    // each match arrives 400 ms late; null if there is no API. Every fetch or XHR
+//                                        // needs a fixture, whether it matches or not
 //   primary: '[data-primary]',           // the main value; a state can override it, or set null when it shows none
 //   now: '2030-01-15T09:41:00Z',         // fixed clock, so times do not drift between captures
 //   states: {
 //     // `ready` must match only once this state's own data is on screen: never a shell, heading or spinner.
-//     // `routes` maps a glob to a Playwright fulfill() object or a function taking the route. Synthetic data only.
+//     // `routes` maps a glob to a Playwright fulfill() object, or a function given the route and { call }, which counts
+//     // that page's calls from 1: ({ call }) lets a refresh fail after a good load. Synthetic data only.
 //     populated: { path: '/', ready: '[data-primary]:not(:empty)', routes: { '**/api/summary': { json: { total: 128 } } } },
 //     error: { path: '/', ready: '[role=alert]', primary: null, routes: { '**/api/summary': { status: 500 } } },
 //     // `act` runs after `ready` and waits for what it opens. The dialog covers the main value, so `primary` is null.
@@ -33,7 +35,7 @@
 //   // deps: '../ui-gate-deps',           // where playwright and @axe-core/playwright are, relative to this file
 //   // contextOptions: { storageState: 'auth.json' }, // passed to browser.newContext()
 //   // setup: async ({ context, page, theme, width, state }) => {}, // before each load, e.g. grant permissions
-//   // allowUnmockedApi: true,            // lets API calls reach a real server; make sure it holds no user data
+//   // allowUnmockedApi: ['**/i18n/*.json'], // requests that may reach the server, or true for all; no user data
 //   // Per state: stress: true (checked but not sent to judges), pending: true (its API never answers),
 //   // verify: async ({ page }) => {}     // throws when the outcome of `act` is wrong
 // };
@@ -53,11 +55,46 @@ const API_DELAY = 400, API_TIMEOUT = 10000, MAX_CLS = 0.1, TOUCH_BELOW = 768;
 const TILE_PIXELS = 2000, MAX_TILES = 12; // judges' image input shrinks taller images until text is unreadable
 const PAGE_SCRIPT = fileURLToPath(new URL('./ui-gate-page.js', import.meta.url));
 
+// Turns a length such as `40em` or `calc(40em + 61px)` into px, or null when it depends on something else, like vw.
+// Media queries measure em and rem against the browser's default 16px.
+const UNITS = { px: 1, em: 16, rem: 16, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, pt: 4 / 3, pc: 16 };
+function toPx(length) {
+  const tokens = length.replace(/\bcalc\(/g, '(').match(/\d*\.?\d+[a-z%]*|[-+*/()]|[^\s]/gi) ?? [];
+  let i = 0;
+  const value = () => {
+    const token = tokens[i++];
+    if (token === '-') return -value();
+    if (token === '(') { const inner = sum(); return tokens[i++] === ')' ? inner : NaN; }
+    const [, n, unit] = /^([\d.]+)([a-z%]*)$/i.exec(token ?? '') ?? [];
+    return n * (unit ? UNITS[unit.toLowerCase()] ?? NaN : 1);
+  };
+  const chain = (next, ops) => () => { let v = next(); while (ops[tokens[i]]) v = ops[tokens[i++]](v, next()); return v; };
+  const product = chain(value, { '*': (a, b) => a * b, '/': (a, b) => a / b });
+  const sum = chain(product, { '+': (a, b) => a + b, '-': (a, b) => a - b });
+  const px = sum();
+  return i === tokens.length && Number.isFinite(px) ? Math.round(px) : null;
+}
+
+// The parts of a media query that sit in their own parentheses, like `min-width: 600px`.
+function mediaFeatures(query) {
+  const found = [];
+  for (let i = query.indexOf('('); i >= 0; i = query.indexOf('(', i)) {
+    let end = i;
+    for (let depth = 0; end < query.length; end += 1) { if (query[end] === '(') depth += 1; else if (query[end] === ')' && (depth -= 1) === 0) break; }
+    const inner = query.slice(i + 1, end).trim();
+    if (/^(not\s*)?\(/.test(inner)) found.push(...mediaFeatures(inner)); else found.push(inner);
+    i = end + 1;
+  }
+  return found;
+}
+const widthTerms = (query) => mediaFeatures(query).filter((f) => /\bwidth\b/.test(f)).flatMap((f) => f.split(/[<>]=?|=|:/)).map((t) => t.trim()).filter((t) => t && !/width$/.test(t));
+
 // Every width a media query mentions, in px. Both bounds of `(400px <= width <= 800px)` count.
 export function parseMediaWidths(query) {
-  const groups = query.match(/\([^()]*\bwidth\b[^()]*\)/g) ?? [];
-  return groups.flatMap((g) => [...g.matchAll(/(\d*\.?\d+)(px|r?em)\b/g)].map(([, n, unit]) => Math.round(n * (unit === 'px' ? 1 : 16))));
+  return widthTerms(query).map(toPx).filter((px) => px !== null);
 }
+// The widths it mentions that have no fixed value, like `calc(10vw + 500px)`.
+export const unreadableWidths = (query) => widthTerms(query).filter((term) => toPx(term) === null);
 
 // min-width flips between b-1 and b, max-width between b and b+1, so check all three.
 export function computeWidths(breakpoints, extra = []) {
@@ -87,6 +124,8 @@ export function validateConfig(cfg) {
     need(typeof state?.ready === 'string' && state.ready, `states.${name}.ready is missing: a selector that matches only once this state's data is on screen`);
     need((state?.primary === undefined ? cfg.primary : state.primary) !== undefined, `states.${name} has no primary: set it here or at the top, or null when the state shows no main value`);
   }
+  need(!states.length || states.some(([, state]) => !state?.stress), 'judges would see nothing: leave at least one state without stress');
+  need(['undefined', 'boolean'].includes(typeof cfg.allowUnmockedApi) || (Array.isArray(cfg.allowUnmockedApi) && cfg.allowUnmockedApi.every((g) => g && typeof g === 'string')), 'allowUnmockedApi must be true or a list of globs');
   need(cfg.waivers === undefined || Array.isArray(cfg.waivers), 'waivers must be a list');
   for (const [i, w] of (Array.isArray(cfg.waivers) ? cfg.waivers : []).entries()) {
     need(RULES.includes(w?.rule), `waivers[${i}].rule must be one of ${RULES.join(', ')}`);
@@ -191,7 +230,7 @@ async function runGate({ configPath, allowDirty }) {
       baseURL: cfg.baseURL, viewport, deviceScaleFactor: touch && captureWidths.has(width) ? 2 : 1, hasTouch: touch, isMobile: touch,
       colorScheme: theme, reducedMotion, bypassCSP: true, serviceWorkers: 'block',
     });
-    const view = { context, touch, viewport, scriptErrors: [], closing: false };
+    const view = { context, touch, viewport, scriptErrors: [], unmocked: new Set(), closing: false };
     view.close = async () => {
       view.closing = true;
       await view.page?.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {});
@@ -200,36 +239,54 @@ async function runGate({ configPath, allowDirty }) {
     try {
       context.setDefaultTimeout(15000);
       await context.addInitScript({ path: PAGE_SCRIPT });
-      const page = view.page = await context.newPage(), inflight = new Set(), unmocked = new Set();
+      const page = view.page = await context.newPage(), inflight = new Set(), { unmocked } = view;
       page.on('pageerror', (error) => view.scriptErrors.push(oneLine(error)));
       for (const event of ['requestfinished', 'requestfailed']) page.on(event, (request) => inflight.delete(request));
       if (cfg.now) {
         if (!page.clock) throw new Error('`now` needs Playwright 1.45 or newer');
         await page.clock.setFixedTime(new Date(cfg.now));
       }
-      // Playwright tries the last route first: the delay, then the fixtures, then the refusal.
-      if (cfg.api && !cfg.allowUnmockedApi) await page.route(cfg.api, (route) => { unmocked.add(`${route.request().method()} ${route.request().url()}`); return route.abort(); });
-      for (const [glob, reply] of Object.entries(state.routes ?? {})) await page.route(glob, (route) => (typeof reply === 'function' ? reply(route) : route.fulfill(reply)));
+      const broken = (error) => { if (!view.closing) view.routeError ??= error; };
+      const refuse = (route) => { unmocked.add(`${route.request().method()} ${route.request().url()}`); return route.abort().catch(broken); };
+      // Playwright tries the last route first: the delay, the fixtures, what the config lets through, then the refusal.
+      if (cfg.allowUnmockedApi !== true) {
+        await page.route(/^https?:/, (route) => (['fetch', 'xhr', 'eventsource'].includes(route.request().resourceType()) ? refuse(route) : route.continue().catch(broken)));
+        if (cfg.api) await page.route(cfg.api, refuse);
+        for (const glob of cfg.allowUnmockedApi || []) await page.route(glob, (route) => route.continue().catch(broken));
+      }
+      for (const [glob, reply] of Object.entries(state.routes ?? {})) {
+        let call = 0;
+        await page.route(glob, async (route) => {
+          call += 1;
+          inflight.add(route.request());
+          try { await (typeof reply === 'function' ? reply(route, { call }) : route.fulfill(reply)); } catch (error) { broken(new Error(`fixture ${glob} failed: ${oneLine(error)}`)); await route.abort().catch(() => {}); }
+        });
+      }
       if (cfg.api) {
         await page.route(cfg.api, async (route) => {
           inflight.add(route.request());
           await sleep(API_DELAY);
-          if (!view.closing) await route.fallback().catch((error) => { if (!view.closing) errors.push({ state: name, detail: oneLine(error) }); });
+          if (!view.closing) await route.fallback().catch(broken);
         });
       }
+      view.assertMocked = () => {
+        if (view.routeError) throw view.routeError;
+        if (unmocked.size) throw new Error(`no fixture for ${[...unmocked].join(', ')}; add one, or list it in allowUnmockedApi`);
+      };
       const settled = async () => {
         const deadline = Date.now() + API_TIMEOUT;
         for (let quiet = Date.now(); !state.pending && Date.now() - quiet < 100; await sleep(20)) {
           if (inflight.size) quiet = Date.now();
           if (Date.now() > deadline) throw new Error(`still waiting for ${[...inflight].map((r) => r.url()).join(', ')}; set pending: true if this state is meant to show that`);
         }
-        if (unmocked.size) throw new Error(`no fixture for ${[...unmocked].join(', ')}`);
+        view.assertMocked();
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       };
       await cfg.setup?.({ context, page, theme, width, state: name });
       await page.goto(state.path);
       await page.addStyleTag({ content: '* { scroll-behavior: auto !important; }' });
       await page.locator(state.ready).first().waitFor().catch(async (error) => { if (!state.pending) await settled(); throw error; });
+      if (state.pending) await sleep(API_DELAY + 100); // long enough to refuse a call that has no fixture
       await settled();
       await page.evaluate(async () => { // fonts, lazy images and scroll-triggered content, with a limit for endless feeds
         await document.fonts.ready;
@@ -339,7 +396,7 @@ async function runGate({ configPath, allowDirty }) {
       if (captured) {
         await capture(job, view);
         // With a menu or modal open the rest of the page is hidden on purpose, so its landmarks are not missing.
-        const axe = await new AxeBuilder({ page })
+        const axe = await new AxeBuilder({ page }).options({ preload: { assets: ['media'] } }) // not stylesheets, which axe would fetch again itself
           .disableRules(await page.evaluate(() => window.__uiGate.overlaid()) ? ['aria-hidden-focus', 'landmark-one-main', 'page-has-heading-one', 'region'] : []).analyze();
         for (const v of axe.violations) {
           for (const n of v.nodes) fail('axe', `${v.id}: ${n.target.flat().join(' >> ')}`, await page.evaluate((a) => window.__uiGate.waivedBy(a), { waivers, rule: 'axe', target: n.target }));
@@ -357,7 +414,7 @@ async function runGate({ configPath, allowDirty }) {
         for (const f of await page.evaluate((a) => window.__uiGate.finish(a), { waivers, complete: !trap })) fail(f.rule, f.detail, f.waived);
         if (trap) break;
       }
-      for (let i = 0; captured && i < Math.min(20, await page.evaluate(() => window.__uiGate.plain())); i += 1) {
+      for (let i = 0; i < Math.min(20, await page.evaluate(() => window.__uiGate.plain())); i += 1) {
         const spot = await page.evaluate((a) => window.__uiGate.aim(a), { index: i, waivers });
         if (!spot?.focused || spot.clip.width < 1 || spot.clip.height < 1) continue;
         const focused = await page.screenshot({ clip: spot.clip });
@@ -369,6 +426,7 @@ async function runGate({ configPath, allowDirty }) {
         await page.screenshot({ path: path.join(cfg.out, 'diagnostics', file), fullPage: true, clip: { x: 0, y: 0, width, height: Math.min(full, 6000) } });
         diagnostics.push(file);
       }
+      view.assertMocked();
       for (const message of new Set(view.scriptErrors)) fail('script', message);
       await view.close();
       if (width === 390 || width === 1440) {
@@ -384,29 +442,32 @@ async function runGate({ configPath, allowDirty }) {
 
   let widths = [];
   try {
+    const workers = Math.max(2, Math.min(6, Math.floor(availableParallelism() / 2)));
+    const pool = (jobs, work) => Promise.all(Array.from({ length: workers }, async () => { for (let job; (job = jobs.shift());) await work(job); }));
     const states = Object.entries(cfg.states), breakpoints = new Set();
-    for (const [name, state, theme] of states.flatMap(([n, s]) => themes.map((t) => [n, s, t]))) {
+    const jobsAt = (list) => states.flatMap(([name, state]) => themes.flatMap((theme) => list.map((width) => ({ name, state, theme, width }))));
+    // A phone, a desktop and each theme can all load different stylesheets.
+    await pool(jobsAt([390, 1440]), async (job) => {
+      const { name } = job;
       let view;
       try {
-        view = await open({ name, state, theme, width: 1440 });
+        view = await open(job);
         const styles = await view.page.evaluate(() => window.__uiGate.styles());
         styles.queries.flatMap(parseMediaWidths).forEach((b) => breakpoints.add(b));
+        for (const width of styles.queries.flatMap(unreadableWidths)) warnings.add(`cannot work out the breakpoint ${width}; add its px value to widths`);
         for (const sheet of styles.unread) warnings.add(`cannot read ${sheet}; add its breakpoints to widths`);
         if (styles.containers) warnings.add(`${name} uses @container rules; add viewport widths that cross them to widths`);
         for (const frame of styles.frames) warnings.add(`${name} embeds ${frame}; only axe looks inside frames`);
       } catch (error) {
-        errors.push({ state: name, detail: `did not load: ${oneLine(error)}` });
+        errors.push({ state: name, detail: `did not load at ${job.width}px: ${oneLine(error)}` });
       } finally {
         await view?.close();
       }
-    }
+    });
     if (!errors.length) {
       widths = computeWidths([...breakpoints], [...(cfg.widths ?? []), ...captureWidths]);
-      const jobs = states.flatMap(([name, state]) => themes.flatMap((theme) => widths.map((width) => ({ name, state, theme, width }))));
-      const workers = Math.max(2, Math.min(6, Math.floor(availableParallelism() / 2)));
-      await Promise.all(Array.from({ length: workers }, async () => { for (let job; (job = jobs.shift());) await check(job); }));
+      await pool(jobsAt(widths), check);
     }
-    if (git('rev-parse', 'HEAD').trim() !== head) errors.push({ state: '', detail: 'HEAD moved during the run' });
   } finally {
     await browser.close();
   }
@@ -421,6 +482,11 @@ async function runGate({ configPath, allowDirty }) {
   const needsEye = new Set([...excused, ...undecided].map((f) => f.state));
   const packet = files.filter((f) => !cfg.states[f.state].stress || needsEye.has(f.state)).sort((a, b) => (a.file < b.file ? -1 : 1));
   if (packet.length > 40) warnings.add(`${packet.length} PNGs is too many for one judge; split the surface or mark stress states`);
+  for (const { file } of packet) copyFileSync(path.join(cfg.out, 'captures', file), path.join(cfg.out, 'packet', file));
+  // The evidence has to match one commit from start to finish, and the files on disk have to be the ones captured.
+  if (git('rev-parse', 'HEAD').trim() !== head) errors.push({ state: '', detail: 'HEAD moved during the run' });
+  if (!allowDirty && git('status', '--porcelain')) errors.push({ state: '', detail: 'files changed in the working tree during the run' });
+  for (const { file, sha256: hash } of packet) if (sha256(readFileSync(path.join(cfg.out, 'packet', file))) !== hash) errors.push({ state: '', detail: `${file} changed after it was captured` });
   const exit = classifyExit({ errors, failures });
   const report = {
     result: ['pass', 'fail', 'invalid'][exit], head, errors, failures: mergeByWidth(failures), waivers, waived: mergeByWidth(excused),
@@ -430,9 +496,8 @@ async function runGate({ configPath, allowDirty }) {
   const save = (file, data) => writeFileSync(path.join(cfg.out, file), `${JSON.stringify(data, null, 2)}\n`);
   save('manifest.json', { ...manifest, files: files.sort((a, b) => (a.file < b.file ? -1 : 1)), diagnostics: diagnostics.sort() });
   save('report.json', report);
-  for (const { file } of packet) copyFileSync(path.join(cfg.out, 'captures', file), path.join(cfg.out, 'packet', file));
   save('packet/manifest.json', { ...manifest, files: packet });
-  save('packet/report.json', report);
+  writeFileSync(path.join(cfg.out, 'packet', 'SHA256SUMS'), packet.map((f) => `${f.sha256}  ${f.file}\n`).join(''));
 
   for (const e of errors) console.log(`ERROR [${e.state}] ${e.detail}`);
   for (const f of report.failures.slice(0, 60)) console.log(`FAIL ${f.rule} [${f.state} ${f.theme} ${f.widths.join(',')}] ${f.detail}`);

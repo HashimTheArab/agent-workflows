@@ -32,7 +32,7 @@ const good = {
   'strict CSP': { html: main('<button>Export</button>'), headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" } },
   'native dialog': { html: main('<button onclick="d.showModal()">Open</button><dialog id="d" aria-label="Export"><p>Pick a format</p><button>CSV</button><button>PDF</button></dialog>'), act: (p) => p.getByRole('button', { name: 'Open' }).click(), primary: null },
   'library dialog with focus guards': { primary: null, html: doc(`<span data-guard tabindex="0" aria-hidden="true" style="opacity:0;position:fixed;pointer-events:none"></span><main aria-hidden="true" inert><h1>Report</h1><p id="v">1,284</p><button>Behind</button></main>
-    <div style="position:fixed;inset:0;background:#0008"></div><div role="dialog" aria-label="Export" tabindex="-1" style="position:fixed;top:80px;left:20px;width:260px;padding:16px;background:#fff"><h2>Export</h2><button>CSV</button> <button>PDF</button></div><span data-guard tabindex="0" style="opacity:0;position:fixed;pointer-events:none"></span>`) },
+    <div aria-hidden="true" style="position:fixed;inset:0;background:#0008"></div><div role="dialog" aria-label="Export" tabindex="-1" style="position:fixed;top:80px;left:20px;width:260px;padding:16px;background:#fff"><h2>Export</h2><button>CSV</button> <button>PDF</button></div><span data-guard tabindex="0" style="opacity:0;position:fixed;pointer-events:none"></span>`) },
   'open menu over the page': { primary: null, html: main(`<button id="t">More</button><div role="menu" aria-label="More" style="position:absolute;top:120px;left:16px;width:240px;background:#fff;border:1px solid #888;z-index:3"><div role="menuitem" tabindex="-1" class="row">Rename</div><div role="menuitem" tabindex="-1" class="row">Archive</div></div><p>Body copy that sits below the menu.</p>${rows(4)}`, { css: ROW }), act: (p) => p.getByRole('menuitem', { name: 'Rename' }).focus() },
   'custom checkbox in a label': { html: main(`<label style="display:flex;align-items:center;gap:8px;min-height:48px"><button role="checkbox" aria-checked="false" aria-labelledby="l" style="min-height:0;min-width:0;width:20px;height:20px;padding:0"></button><input type="checkbox" aria-hidden="true" tabindex="-1" style="position:absolute;opacity:0;pointer-events:none"><span id="l">Include drafts</span></label>`) },
   'radio group': { html: main('<fieldset><legend>Size</legend><label class="row"><input type="radio" name="s" checked> Small</label><label class="row"><input type="radio" name="s"> Large</label></fieldset>', { css: ROW }) },
@@ -45,6 +45,17 @@ const good = {
   'shadow DOM': { html: main('<x-b></x-b>'), script: 'customElements.define("x-b",class extends HTMLElement{connectedCallback(){this.attachShadow({mode:"open"}).innerHTML="<style>button{min-height:48px;min-width:80px}@media (min-width:871px){button{color:#111}}</style><button>Save</button>"}})' },
   'copy blocked and reported': { html: main('<button onclick="navigator.clipboard.writeText(1).then(()=>s.textContent=`Copied`,()=>s.textContent=`Copy failed`)">Copy</button><p id="s" role="status"></p>'), script: 'navigator.clipboard.writeText=()=>Promise.reject(new Error("denied"))', act: (p) => p.getByRole('button').click(), verify: async ({ page }) => { if (await page.getByText('Copied').count()) throw new Error('says Copied after a refusal'); } },
   'late data in reserved space': { html: doc('<main><h1>Report</h1><p id="v" style="min-height:60px"></p><p>Below</p></main>'), api: true, ready: '#v:not(:empty)', script: 'fetch("/api/total").then(r=>r.json()).then(d=>{v.textContent=d.total})' },
+  'short and Japanese sentences': { html: main('<p>See <a href="/d">details</a>.</p><p lang="ja">詳細は<a href="/j">こちら</a>をご覧ください。</p>') },
+  'arrow-key widgets and duplicate links': { html: main(`<div role="tablist" aria-label="Range"><button role="tab" aria-selected="true" tabindex="0">Week</button><button role="tab" aria-selected="false" tabindex="-1">Month</button></div>
+    <div role="toolbar" aria-label="Format"><button tabindex="0">Bold</button><button tabindex="-1">Italic</button></div>
+    <div><input role="combobox" aria-expanded="false" aria-label="City" style="height:48px"><button tabindex="-1" aria-label="Show cities">v</button></div>
+    <a class="btn" href="/r1" tabindex="-1">Photo</a> <a class="btn" href="/r1">Report 1</a>`) },
+  'open popover with a dialog role': { html: main(`<button aria-expanded="true" aria-controls="pop">Filter</button>${rows(3)}<div id="pop" role="dialog" aria-label="Filter" style="position:absolute;top:200px;left:16px;width:260px;padding:16px;background:#fff;border:1px solid #888"><button>Apply</button></div>`, { css: ROW }) },
+  'bars with room made for them': { html: doc(`<header>Bar</header><main><h1>Report</h1><p id="v">1,284</p>${rows(20)}<p>Last line</p></main><footer class="foot">Total 1,284</footer>`, { css: `${ROW}html{scroll-padding:80px 0}body{padding:64px 0 72px}header,.foot{position:fixed;left:0;right:0;height:64px;padding:8px 16px;background:#fff}header{top:0}.foot{bottom:0}` }) },
+  'clipped hero under a sticky header': { html: doc(`<header><a class="btn" href="/">Home</a></header><main><section class="hero"><h1>Report</h1><p id="v">1,284</p><button>Export</button><div class="glow"></div><div class="slides"><a class="btn" href="/s1">One</a><a class="btn" href="/s2" aria-hidden="true" tabindex="-1">Two</a></div></section>${rows(20)}</main>`,
+    { css: `${ROW}html{scroll-padding:80px 0}header{position:sticky;top:0;height:64px;padding:8px;background:#fff;z-index:2}.hero{height:340px;overflow:hidden}.glow{height:20px}.slides{display:flex;width:200px;overflow:hidden}.slides a{flex:none;width:200px}.hero::after{content:"";display:block;height:900px}` }) },
+  'refresh fails after a good load': { html: doc('<main><h1>Report</h1><p id="v" style="min-height:60px"></p><button onclick="load()">Refresh</button><p id="s" role="status" style="min-height:24px"></p></main>'), ready: '#v:not(:empty)', script: 'function load(){fetch("/api/total").then(r=>r.ok?r.json():Promise.reject()).then(d=>{v.textContent=d.total},()=>{s.textContent="Refresh failed. Showing the last total."})}load()',
+    routes: { '**/api/total': (route, { call }) => (call === 1 ? route.fulfill({ json: { total: '1,284' } }) : route.fulfill({ status: 500 })) }, act: (p) => p.getByRole('button').click(), verify: async ({ page }) => { if (!(await page.getByText('Refresh failed').count()) || !(await page.getByText('1,284').count())) throw new Error('lost the old total'); } },
   'loading state': { html: doc('<main><h1>Report</h1><p id="v">Loading</p></main>'), pending: true, routes: { '**/api/total': () => {} }, script: 'fetch("/api/total")' },
   'calm under reduced motion': { html: main('<div class="spin"></div>', { css: '@keyframes s{to{transform:rotate(1turn)}}@keyframes f{50%{opacity:.4}}.spin{width:20px;height:20px;border:2px solid #124;animation:s 1s infinite}@media (prefers-reduced-motion:reduce){.spin{animation:f 1s infinite}}' }) },
 };
@@ -53,21 +64,31 @@ const good = {
 const bad = {
   'text on text': { fails: ['overlap'], html: main('<div style="position:relative;height:60px"><span style="position:absolute;left:0;top:0">Revenue this month</span><span style="position:absolute;left:60px;top:4px">Refunds pending</span></div>') },
   'columns collide only above 1100px': { fails: ['overlap'], at: (w) => w.includes(1101) && !w.includes(1100) && !w.includes(1440), diagnostic: true, html: main('<div class="two"><div class="a">Quarterly revenue by region</div><div class="b">Quarterly refunds by region</div></div>', { css: '.a{white-space:nowrap}@media (min-width:1101px){.two{position:relative;height:40px}.a{position:absolute;left:0;font-size:40px}.b{position:absolute;right:0;width:760px;font-size:40px;white-space:nowrap}}' }) },
+  'text spills into the next grid column': { fails: ['overlap'], at: (w) => w.includes(1101) && !w.includes(1100), html: main('<div class="g"><p>Quarterly revenue by region</p><p>Refunds pending</p></div>', { css: '@media (min-width:1101px){.g{display:grid;grid-template-columns:160px 1fr}.g p{white-space:nowrap}}' }) },
+  'fixed header over the title': { fails: ['overlap'], html: doc(`<header>Bar</header><main><h1>Report</h1><p id="v">1,284</p>${rows(20)}</main>`, { css: `${ROW}html{scroll-padding:80px 0}h1{margin:0}header{position:fixed;top:0;left:0;right:0;height:52px;background:#fff}` }) },
+  'fixed bar over the last line': { fails: ['overlap'], html: main(`${rows(20)}<p>Last line</p><div class="foot"></div>`, { css: `${ROW}html{scroll-padding:0 0 80px}main{padding-bottom:0}.foot{position:fixed;left:0;right:0;bottom:0;height:44px;background:#eee}` }) },
+  'cookie banner over the footer': { fails: ['hit', 'overlap'], html: main(rows(20), { css: `${ROW}html{scroll-padding:0 0 220px}` }).replace('</body>', '<footer><a class="btn" href="/p">Privacy</a><p>Company registration details</p></footer><div role="dialog" aria-label="Cookies" style="position:fixed;left:0;right:0;bottom:0;height:200px;padding:16px;background:#fff;border-top:1px solid"><button>Accept</button></div></body>') },
+  'main value hidden by a short box': { fails: ['fold'], html: doc('<main><h1>Report</h1><p id="v" style="height:10px;overflow:hidden">1,284</p></main>') },
+  'main value ends in an ellipsis': { fails: ['fold'], html: doc('<main><h1>Report</h1><p id="v" style="width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">1,284,507,332</p></main>') },
   'sliced main value': { fails: ['clip', 'fold'], html: doc('<main><h1>Report</h1><p id="v" style="font-size:48px;height:36px;line-height:1.5;overflow:hidden">1,284</p></main>') },
   'paragraph cut mid-line': { fails: ['clip'], html: main('<div style="width:200px;height:58px;overflow:hidden">These words run on for several lines and the box stops in the middle of one of them.</div>') },
   'main value below the fold': { fails: ['fold'], html: doc('<main><h1>Report</h1><div style="height:900px"></div><p id="v">1,284</p></main>') },
-  'cookie banner over the main value': { fails: ['fold'], html: main('<p>Body</p>').replace('</main>', '</main><div role="dialog" aria-label="Cookies" style="position:fixed;inset:0 0 auto;height:220px;padding:16px;background:#fff;border:1px solid"><button>Accept</button></div>') },
+  'cookie banner over the main value': { fails: ['fold', 'overlap'], html: main('<p>Body</p>').replace('</main>', '</main><div role="dialog" aria-label="Cookies" style="position:fixed;inset:0 0 auto;height:220px;padding:16px;background:#fff;border:1px solid"><button>Accept</button></div>') },
   'small buttons on touch': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<button class="s">Edit</button>', { css: '@media (pointer:coarse){.s{min-height:20px;height:20px}}' }) },
   'crowded small buttons on desktop': { fails: ['target'], at: (w) => w.includes(1440), html: main('<div style="display:flex"><button class="s" aria-label="Up"></button><button class="s" aria-label="Down"></button></div>', { css: '.s{min-height:0;min-width:0;width:16px;height:16px;padding:0}' }) },
   'closed modal left in the page': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<button class="s">Edit</button>', { css: '.s{min-height:32px}' }).replace('</main>', '</main><div role="dialog" aria-modal="true" aria-label="Export" style="position:fixed;inset:0;opacity:0;pointer-events:none"><button tabindex="-1">CSV</button></div>') },
   'small footer link': { fails: ['target'], at: (w) => w.every((x) => x < 768), html: main('<p>End</p>').replace('</body>', '<footer><p>All rights reserved by the company <a href="/p">Privacy</a></p></footer></body>') },
   'small skip link': { fails: ['target'], at: (w) => w.includes(390), html: main('<p>Body</p>', { css: '.k{position:absolute;top:-90px;left:0}.k:focus{top:0}' }).replace('<main>', '<a class="k" href="#v">Skip</a><main>') },
   'level 4 range query': { fails: ['overflow'], at: (w) => w.includes(701) && w.includes(640) && !w.includes(702) && !w.includes(639), html: main('<div class="w">Wide</div>', { css: '@media (640px <= width <= 701px){.w{width:900px}}' }) },
+  'breakpoint in a phone-only stylesheet': { fails: ['overflow'], at: (w) => String(w) === '553', html: main('<div class="w">Wide</div>'), script: 'if(matchMedia("(pointer:coarse)").matches)document.head.insertAdjacentHTML("beforeend","<style>@media (width:553px){.w{width:900px}}</style>")' },
+  'breakpoint written with calc()': { fails: ['overflow'], at: (w) => String(w) === '535,536', html: main('<div class="w">Wide</div>', { css: '@media (min-width:calc(30em + 55px)) and (max-width:calc(30em + 56px)){.w{width:900px}}' }) },
   'no viewport meta': { fails: ['overflow'], at: (w) => w.every((x) => x < 768), html: main('<button>Export</button>', { head: '' }) },
-  'late banner pushes content': { fails: ['cls'], api: true, html: doc('<main><div id="b"></div><h1>Report</h1><p id="v">1,284</p><div style="height:400px">Chart</div></main>'), script: 'fetch("/api/total").then(r=>r.json()).then(()=>{b.style.height="300px"})' },
+  'late banner pushes content': { fails: ['cls'], api: true, at: (w) => [320, 390, 640, 1440].every((x) => w.includes(x)), html: doc('<main><div id="b"></div><h1>Report</h1><p id="v">1,284</p><div style="height:400px">Chart</div></main>'), script: 'fetch("/api/total").then(r=>r.json()).then(()=>{b.style.height="300px"})' },
   'Tab does nothing': { fails: ['keyboard'], html: main('<button>One</button> <button>Two</button>'), script: 'addEventListener("keydown",e=>{if(e.key==="Tab")e.preventDefault()},true)' },
+  'button left out of the Tab order': { fails: ['keyboard'], html: main('<button>One</button> <button tabindex="-1">Two</button> <button>Three</button>') },
   'keyboard trap': { fails: ['keyboard'], html: main('<button>One</button> <button id="a">Two</button> <button id="c">Three</button> <button>Four</button>'), script: 'c.addEventListener("keydown",e=>{if(e.key==="Tab"&&!e.shiftKey){e.preventDefault();a.focus()}});a.addEventListener("keydown",e=>{if(e.key==="Tab"&&e.shiftKey){e.preventDefault();c.focus()}})' },
   'no focus style': { fails: ['focus'], html: main('<button class="n">One</button> <button>Two</button>', { css: '.n:focus-visible{outline:none}' }) },
+  'no focus style at one width': { fails: ['focus'], at: (w) => w.includes(768) && !w.includes(390) && !w.includes(1440), html: main('<button class="n">One</button> <button>Two</button>', { css: '@media (min-width:700px) and (max-width:1000px){.n:focus-visible{outline:none}}' }) },
   'focus lands under a sticky header': { fails: ['focus'], html: doc(`<header>Bar</header><main><h1>Report</h1><p id="v">1,284</p>${rows(40)}</main>`, { css: `${ROW}header{position:sticky;top:0;height:64px;background:#fff;z-index:2}` }) },
   'closed drawer still takes focus': { fails: ['focus'], html: main('<p>Body</p>').replace('</main>', '</main><nav aria-label="Side" style="position:fixed;top:0;left:-300px;width:280px;height:100vh"><button>Settings</button></nav>') },
   'overlapping buttons': { fails: ['hit'], html: main('<div style="display:flex"><button style="width:120px">One</button><button style="width:120px;margin-left:-20px">Two</button></div>') },
@@ -81,13 +102,17 @@ const bad = {
 };
 
 // Loads only when contextOptions sends the header and setup() ran first.
+const pageData = { html: doc('<main><h1>Report</h1><p id="v">1,284</p><p id="s" style="min-height:24px"></p></main>'), script: 'fetch("/page-data.json").then(r=>r.json()).then(d=>{s.textContent=d.note},()=>{})' };
+const pendingLeak = { html: doc('<main><h1>Report</h1><p id="v">Loading</p></main>'), pending: true, script: 'fetch("/api/profile").catch(()=>{})' };
+const oddQuery = { html: main('<p>Body</p>', { css: '@media (min-width:calc(10vw + 500px)){h1{color:#222}}' }) };
 const configured = { header: 'x-fixture', html: main('<button>Export</button>', { css: '@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}' }).replace('<p id="v">1,284</p>', '<p id="v"></p>'), ready: '#v:not(:empty)', script: 'v.textContent=window.fromSetup??"";if(matchMedia("(prefers-color-scheme:dark)").matches)document.head.insertAdjacentHTML("beforeend","<style>@media (min-width:905px){h1{color:#eee}}</style>")' };
 
 const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-const pages = new Map(Object.entries({ ...good, ...bad, configured }).map(([name, f]) => [`/${slug(name)}`, f]));
+const pages = new Map(Object.entries({ ...good, ...bad, configured, pageData, pendingLeak, oddQuery }).map(([name, f]) => [`/${slug(name)}`, f]));
 const server = createServer((request, response) => {
   const page = pages.get(new URL(request.url, 'http://x').pathname);
   if (request.url === '/other.css') return response.writeHead(200, { 'content-type': 'text/css' }).end('@media (min-width:999px){h1{color:#111}}');
+  if (request.url === '/page-data.json') return response.writeHead(200, { 'content-type': 'application/json' }).end('{"note":"Static note"}');
   if (!page || (page.header && request.headers[page.header] !== 'yes')) return response.writeHead(404).end();
   const html = page.html.replaceAll('PORT', server.address().port);
   return response.writeHead(200, { 'content-type': 'text/html', ...page.headers }).end(page.script ? html.replace('</body>', `<script>${page.script}</script></body>`) : html);
@@ -99,8 +124,14 @@ const sh = (dir, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'us
 const stateSource = (name, f) => `${JSON.stringify(name)}: { path: ${JSON.stringify(`/${slug(name)}${f.hash ?? ''}`)}, ready: ${JSON.stringify(f.ready ?? '#v')}, ${f.primary === null ? 'primary: null, ' : ''}${f.pending ? 'pending: true, ' : ''}` +
   `routes: { ${f.api ? "'**/api/total': { json: { total: '1,284' } }" : Object.entries(f.routes ?? {}).map(([k, v]) => `${JSON.stringify(k)}: ${v}`).join()} }, ${f.act ? `act: ${f.act}, ` : ''}${f.verify ? `verify: ${f.verify}, ` : ''} }`;
 const config = (states, extra = '') => `export default { baseURL: 'http://127.0.0.1:${server.address().port}', out: 'out', api: '**/api/**', primary: '#v', now: '2030-01-15T09:41:00Z', deps: ${JSON.stringify(DEPS)}, states: { ${states.join(',\n')} }, ${extra} };`;
-// Runs the gate in its own throwaway repository.
-const run = async (label, source, { args = [], before = () => {}, env = {} } = {}) => {
+// Runs the gate in its own throwaway repository, three at a time.
+let running = 0;
+const waiting = [];
+const run = async (...args) => {
+  if (running === 3) await new Promise((r) => { waiting.push(r); }); else running += 1;
+  try { return await runOne(...args); } finally { if (waiting.length) waiting.shift()(); else running -= 1; }
+};
+const runOne = async (label, source, { args = [], before = () => {}, env = {} } = {}) => {
   const dir = path.join(work, slug(label));
   mkdirSync(dir);
   writeFileSync(path.join(dir, 'gate.config.mjs'), source);
@@ -112,7 +143,20 @@ const run = async (label, source, { args = [], before = () => {}, env = {} } = {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => { output += chunk; });
   const exit = await new Promise((r) => { child.on('close', r); });
   const read = (file) => (existsSync(path.join(dir, 'out', file)) ? JSON.parse(readFileSync(path.join(dir, 'out', file), 'utf8')) : null);
-  return { exit, output, report: read('report.json'), manifest: read('manifest.json'), packet: read('packet/manifest.json') };
+  const sums = path.join(dir, 'out/packet/SHA256SUMS');
+  return { exit, output, report: read('report.json'), manifest: read('manifest.json'), packet: read('packet/manifest.json'), sums: existsSync(sums) ? readFileSync(sums, 'utf8') : '' };
+};
+
+// Pages with media queries run apart from the rest, which then need only the standard widths. Returns both runs merged.
+const runAll = async (label, set) => {
+  const names = Object.keys(set), wide = names.filter((n) => /@media[^{]*width/.test(set[n].html + set[n].script));
+  const runs = await Promise.all([wide, names.filter((n) => !wide.includes(n))].map((group, i) => run(`${label} ${i}`, config(group.map(source)))));
+  const both = (pick) => runs.flatMap((r) => pick(r) ?? []);
+  return {
+    exits: runs.map((r) => r.exit), output: runs.map((r) => r.output).join(''), complete: runs.every((r) => r.report),
+    report: { failures: both((r) => r.report?.failures), errors: both((r) => r.report?.errors), warnings: both((r) => r.report?.warnings) },
+    manifest: { widths: both((r) => r.manifest?.widths), files: both((r) => r.manifest?.files), diagnostics: both((r) => r.manifest?.diagnostics) },
+  };
 };
 
 let failed = 0;
@@ -120,26 +164,25 @@ const expect = (name, ok, detail = '') => { if (!ok) failed += 1; console.log(`$
 const source = (name) => stateSource(name, { ...good, ...bad }[name]);
 const suites = {
   valid: async () => {
-    const r = await run('valid', config(Object.keys(good).map(source)));
+    const r = await runAll('valid', good);
     for (const name of Object.keys(good)) {
-      const hits = r.report?.failures.filter((f) => f.state === name) ?? [];
-      const errors = r.report?.errors.filter((e) => e.state === name) ?? [];
-      expect(`valid: ${name}`, r.report && !hits.length && !errors.length, [...errors, ...hits].map((f) => `${f.rule ?? 'error'} ${f.widths ?? ''} ${f.detail}`).slice(0, 4).join('\n     ') || r.output.slice(0, 400));
+      const hits = r.report.failures.filter((f) => f.state === name), errors = r.report.errors.filter((e) => e.state === name);
+      expect(`valid: ${name}`, r.complete && !hits.length && !errors.length, [...errors, ...hits].map((f) => `${f.rule ?? 'error'} ${f.widths ?? ''} ${f.detail}`).slice(0, 4).join('\n     ') || r.output.slice(0, 400));
     }
-    expect('valid pages exit 0', r.exit === 0, `exit ${r.exit}`);
-    expect('breakpoints found beside an unreadable @import and in a shadow root', [399, 400, 505, 506, 870, 871].every((w) => r.manifest?.widths.includes(w)), String(r.manifest?.widths));
-    expect('the unreadable stylesheet is reported', r.report?.warnings.some((w) => w.includes('other.css')));
-    expect('an inner scroll area is captured in full', r.manifest?.files.some((f) => f.state.startsWith('app shell') && f.file.includes('full')));
+    expect('valid pages exit 0', String(r.exits) === '0,0', `exits ${r.exits}`);
+    expect('breakpoints found beside an unreadable @import and in a shadow root', [399, 400, 505, 506, 870, 871].every((w) => r.manifest.widths.includes(w)), String(r.manifest.widths));
+    expect('the unreadable stylesheet is reported', r.report.warnings.some((w) => w.includes('other.css')));
+    expect('an inner scroll area is captured in full', r.manifest.files.some((f) => f.state.startsWith('app shell') && f.file.includes('full')));
   },
   broken: async () => {
-    const r = await run('broken', config(Object.keys(bad).map(source)));
+    const r = await runAll('broken', bad);
     for (const [name, f] of Object.entries(bad)) {
-      const hits = r.report?.failures.filter((h) => h.state === name) ?? [], rules = [...new Set(hits.map((h) => h.rule))].sort();
+      const hits = r.report.failures.filter((h) => h.state === name), rules = [...new Set(hits.map((h) => h.rule))].sort();
       const widths = [...new Set(hits.flatMap((h) => h.widths))];
       const ok = String(rules) === String([...f.fails].sort()) && (!f.at || f.at(widths)) && (!f.diagnostic || r.manifest.diagnostics.some((d) => d.startsWith(slug(name))));
-      expect(`broken: ${name} fails ${f.fails}`, ok, hits.map((h) => `${h.rule} ${h.widths} ${h.detail}`).slice(0, 5).join('\n     ') || r.output.slice(0, 400));
+      expect(`broken: ${name} fails ${f.fails}`, ok, hits.map((h) => `${h.rule} ${h.widths} ${h.detail}`).slice(0, 5).join('\n     ') || (r.complete ? 'nothing failed' : r.output.slice(0, 400)));
     }
-    expect('broken pages exit 1', r.exit === 1, `exit ${r.exit} ${JSON.stringify(r.report?.errors)}`);
+    expect('broken pages exit 1', String(r.exits) === '1,1', `exits ${r.exits} ${JSON.stringify(r.report.errors)}`);
   },
   runs: async () => {
     const plain = source('plain');
@@ -150,15 +193,24 @@ const suites = {
       invalid('missing dependencies', config([plain]).replace(JSON.stringify(DEPS), "'./nowhere'"), /cannot find playwright in .*nowhere[^]*npm i -D/),
       invalid('output directory with other files', config([plain]), /not written by ui-gate/, { before: (dir) => { mkdirSync(path.join(dir, 'out')); writeFileSync(path.join(dir, 'out', 'keep.txt'), 'x'); } }),
       invalid('unmocked API call', config([source('late data in reserved space').replace(/routes: \{.*?\} \} \}/, 'routes: {}')]), /no fixture for GET .*\/api\/total/),
+      invalid('unmocked fetch outside the api glob', config([stateSource('pageData', pageData)]), /no fixture for GET .*\/page-data\.json/),
+      invalid('unmocked call in a pending state', config([stateSource('pendingLeak', pendingLeak)]), /no fixture for GET .*\/api\/profile/),
+      invalid('fixture that throws', config([source('late data in reserved space').replace(/routes: \{.*?\} \} \}/, "routes: { '**/api/total': () => { throw new Error('bad fixture'); } }")]), /fixture .*bad fixture/),
+      invalid('nothing for judges to see', config([plain.replace('primary', 'stress: true, primary').replace('routes', 'stress: true, routes')]), /at least one state without stress/),
     ]);
     const waiver = "waivers: [{ rule: 'image', selector: 'img', state: 'broken image', reason: 'the CDN is off in fixtures' }, { rule: 'cls', state: 'plain', reason: 'never needed' }],";
     const options = `captureWidths: [768], themes: ['light', 'dark'], contextOptions: { extraHTTPHeaders: { 'x-fixture': 'yes' } }, setup: async ({ page, state }) => { await page.addInitScript((s) => { window.fromSetup = s; }, state); },`;
-    const [waived, dirty, stress, custom] = await Promise.all([
+    const [waived, dirty, stress, custom, allowed, odd] = await Promise.all([
       run('waiver', config([source('broken image'), plain], waiver)),
       run('allow dirty', config([plain]), { args: ['--allow-dirty'], before: (dir) => writeFileSync(path.join(dir, 'new.txt'), 'x') }),
       run('stress state', config([plain, source('radio group').replace('primary', 'stress: true, primary').replace('routes', 'stress: true, routes')])),
       run('optional settings', config([stateSource('configured', configured)], options)),
+      run('allowed request', config([stateSource('pageData', pageData)], "allowUnmockedApi: ['**/page-data.json'],")),
+      run('unreadable breakpoint', config([stateSource('oddQuery', oddQuery)])),
     ]);
+    expect('allowUnmockedApi lets the listed request through', allowed.exit === 0, allowed.output);
+    expect('a breakpoint the gate cannot work out is reported', odd.exit === 0 && odd.report.warnings.some((w) => w.includes('10vw')), odd.output);
+    expect('the packet carries checksums that match its PNGs', stress.sums === stress.packet.files.map((f) => `${f.sha256}  ${f.file}\n`).join(''), stress.output);
     expect('themes, captureWidths, contextOptions and setup take effect', custom.exit === 0 && ['light-768x900', 'dark-390x844', 'dark-1440x900'].every((k) => custom.manifest.files.some((f) => f.file.includes(k))), custom.output);
     expect('breakpoints only the dark theme loads are found', [904, 905, 906].every((w) => custom.manifest?.widths.includes(w)), String(custom.manifest?.widths));
     expect('a waiver is reported word for word and passes', waived.exit === 0 && waived.report.waived[0]?.reason === 'the CDN is off in fixtures' && waived.report.waivers.length === 2, waived.output);

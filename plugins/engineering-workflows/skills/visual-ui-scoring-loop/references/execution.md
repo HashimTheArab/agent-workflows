@@ -4,7 +4,8 @@ Commands run from the product repo. `<skill>` is this skill's directory.
 
 ## Set up once
 
-- Node 20 or newer, Git, Playwright 1.45 or newer with its Chromium, and `@axe-core/playwright`.
+- Node 22.12 or newer (current `@axe-core/playwright` requires it), Git, Playwright 1.45 or newer with its Chromium,
+  and `@axe-core/playwright`.
 - If the repo does not have them, install them outside it and set `deps` in the config to that directory:
 
   ```sh
@@ -24,14 +25,21 @@ Start from the example at the top of `<skill>/scripts/ui-gate.mjs`. What people 
 - Signed-in pages: save a synthetic account's session and pass `contextOptions: { storageState: 'auth.json' }`, or set
   cookies and permissions in `setup`. Keep the session file out of Git.
 - A state meant to show loading sets `pending: true` and a route that never answers: `() => {}`.
-- An API call with no fixture stops the run, so real user data cannot leak into a capture. Data rendered on the server
-  needs a synthetic database instead; the gate cannot see it.
-- Set `widths` for container queries, JavaScript breakpoints and any stylesheet the gate says it cannot read.
+- Any fetch or XHR with no fixture stops the run, so real user data cannot leak into a capture. List harmless ones, such
+  as translation files, in `allowUnmockedApi`. Data rendered on the server or sent over a WebSocket needs a synthetic
+  backend instead; the gate cannot see it.
+- A refresh that fails after a good load: `routes` functions get a call count for that page.
+  `(route, { call }) => (call === 1 ? route.fulfill({ json: data }) : route.fulfill({ status: 500 }))`, with an `act`
+  that presses Refresh.
+- Set `widths` for container queries, JavaScript breakpoints, and any stylesheet or breakpoint the gate warns it cannot
+  read. Those widths are unchecked until you do.
 - A tablet-first product should raise `minTarget.desktop` to 44 or more, since touch is only emulated below 768px.
 - The gate does not look inside iframes (axe does), at images covering text, or at a menu's arrow keys. Check those by
   hand.
 
-Give each round its own output directory with a name that says nothing about the round, such as `a1`, then `b7`.
+Give each round its own output directory with a name that says nothing about the round, such as `a1`, then `b7`. Each
+holds `report.json`, the only copy of the results; `manifest.json`, every capture and its hash; `captures/`;
+`diagnostics/`, one PNG per other width that failed; and `packet/`, the part judges may see.
 
 ## Old version, for the PR only
 
@@ -44,8 +52,8 @@ Its failures are context. A brand-new surface has no old version; say so in the 
 
 ## Undecided axe results
 
-The coordinator owns these. `packet/report.json` lists each under `undecided` with its rule, selector and widths. Look
-at the PNG, then fill in `disposition`: `ok:` with the reason, or `fix:` with the change. Any `fix:` fails the gate.
+The coordinator owns these. `report.json` lists each under `undecided` with its rule, selector and widths. Look at the
+PNG, then fill in `disposition`: `ok:` with the reason, or `fix:` with the change. Any `fix:` fails the gate.
 
 ## Judge packet
 
@@ -55,17 +63,25 @@ result. Build one packet per judge in a fresh directory and start the judge ther
 ```sh
 P=$(mktemp -d)
 cp -r .ui-scoring/a1/packet "$P/evidence"
+cp .ui-scoring/a1/report.json "$P/evidence/"   # after filling in every disposition
 cp <skill>/references/rubric.md "$P/"
-git clone -q --depth 1 "file://$(git rev-parse --show-toplevel)" "$P/source"
-git -C "$P/source" remote remove origin
-git -C "$P/source" rev-parse HEAD   # must equal "head" in evidence/manifest.json
+git rev-parse HEAD > "$P/HEAD_SHA"             # must equal "head" in evidence/manifest.json
+mkdir "$P/source" && git archive HEAD | tar -x -C "$P/source"
 ```
 
+The snapshot has no `.git`, so no commit subject or branch name reaches a judge. Point the live head command at the pull
+request ref for the same reason.
+
 - Keep it near 20 PNGs and never above 40. Beyond that, split the surface or mark more states `stress`.
-- Scan the diff for H4 yourself and put the hits in the brief, so judges need no list of what changed:
+- Scan the diff for H4 yourself, drop hits in token files, and put the rest in the brief, so judges need no list of what
+  changed. This prints each added color or fixed length as `file:line: text`:
 
   ```sh
-  git diff -U0 "$(git merge-base origin/main HEAD)" | grep -E '^(\+\+\+|\+.*#[0-9a-fA-F]{3,8}\b)'
+  git diff -U0 "$(git merge-base origin/main HEAD)" HEAD | awk '
+    /^\+\+\+ / { file = substr($0, 7); next }
+    /^@@ / { split($3, at, ","); line = substr(at[1], 2) - 1; next }
+    /^\+/ { print file ":" ++line ": " substr($0, 2) }' |
+    grep -Ei '#[0-9a-f]{3,8}([^0-9a-z_-]|$)|(rgb|hsl|hwb|lab|lch|oklab|oklch)a?\(|(margin|padding|gap|inset|top|right|bottom|left)[a-z-]*["'"'"']?: *["'"'"']?-?[0-9.]+(px|r?em)|-\[-?[0-9.]+(px|r?em)\]'
   ```
 
 - `models.json` sits at the root of the marketplace checkout: `~/.claude/plugins/marketplaces/hashim-workflows` or

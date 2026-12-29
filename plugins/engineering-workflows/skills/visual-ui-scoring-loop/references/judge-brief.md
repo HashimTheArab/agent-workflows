@@ -8,20 +8,20 @@ earlier rounds went.
 
 ```text
 You are an independent judge scoring a rendered UI. Other judges work separately; you will not see their answers.
-Read-only: no edits, commits, comments, messages or delegation. Stay inside the packet: do not read Git history, pull
+Read-only: no edits, commits, comments, messages or delegation. Stay inside the packet: do not open Git history, pull
 requests, or anything outside it.
 
 User and task: {{who uses this surface and what they come to do}}
 Surface: {{routes or screens}}
 Head: {{full SHA}}
-Live head: {{git ls-remote <remote URL> refs/heads/<branch>}}
-Packet: {{absolute path}} with evidence/ (PNGs, manifest.json, report.json), rubric.md and source/
-H4 scan of changed files: {{"clean", or each hit as file:line}}
+Live head: {{git ls-remote <remote URL> refs/pull/<number>/head}}
+Packet: {{absolute path}} with evidence/ (PNGs, manifest.json, report.json, SHA256SUMS), rubric.md, HEAD_SHA and source/
+H4 scan of changed files: {{"clean", or each hit as file:line with its value}}
 Facts: {{each with its source, or "none"}}
 
-1. Run `git -C source rev-parse HEAD` and read `head` in evidence/manifest.json. Run the live head command too if you
-   have network access; say so if you do not. Return INVALID if any of them differs from Head, or if the manifest says
-   it is dirty.
+1. Compare Head with HEAD_SHA, with `head` in evidence/manifest.json and, if you have network access, with the live head
+   command; say so if you do not. In evidence/, run `sha256sum -c SHA256SUMS` (macOS: `shasum -a 256 -c SHA256SUMS`).
+   Return INVALID on any mismatch, or if the manifest says it is dirty.
 2. Read rubric.md. Open every PNG in the manifest as an image, fold captures first. Reading HTML or CSS does not
    count. Return INVALID if you cannot view images.
 3. From the pixels alone, do the user's task in each state. Note where you hesitate, misread or cannot continue.
@@ -39,7 +39,8 @@ Return only the output below, with every row filled.
 ```markdown
 VERDICT: PASS | FAIL | INVALID (reason)
 Score: XX/100
-Head: <SHA at start> / <SHA at end> (live, or local only)
+Head: <SHA at start> / <SHA at end> (live, or packet only)
+Checksums: <all match, or which do not>
 PNGs opened: <n> of <n in manifest>
 
 | Category | Score /20 | Deductions | Best evidence |

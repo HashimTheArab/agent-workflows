@@ -35,10 +35,10 @@ Spend no judge tokens until this passes.
   failed, and no data. Add open dialogs and menus. Name any state that does not apply and why.
 - Add stress states, marked `stress: true`: a 64-character unbroken identifier, names that collide once truncated,
   null, malformed and future timestamps, zero and very large values, a slow refresh, and a refresh that fails after a
-  good load. The gate checks them; judges see one only when it needs a person's eye.
+  good load. The gate checks them; judges see one only when it needs a person's eye. At least one state stays core.
 - Run `node <this skill>/scripts/ui-gate.mjs <config>`. The header of [the script](scripts/ui-gate.mjs) documents the
-  config. Exit 1 is a UI failure to fix; exit 2 means the run itself is invalid. Then open the PNGs yourself: a wrong
-  fixture wastes the round.
+  config. Exit 1 is a UI failure to fix; exit 2 means the run itself is invalid. Settle every warning, then open the PNGs
+  yourself: a wrong fixture wastes the round.
 - Capture the old version separately for the PR. Judges never see it.
 
 | Check | Passes when |
@@ -47,14 +47,14 @@ Spend no judge tokens until this passes.
 | Widths | Every check marked * holds at 320, 390, 640, 768, 1024, 1280, 1440 and both sides of every CSS breakpoint |
 | Accessibility | Zero axe violations, and every result axe could not decide has a written disposition |
 | Overflow * | `scrollWidth <= clientWidth` on the document |
-| Text * | No text collides with unrelated text or is cut off, other than by an ellipsis or line clamp |
+| Text * | No text collides with unrelated text, sits under a fixed bar for good, or is cut off, other than by an ellipsis or line clamp |
 | Targets * | Below 768px, emulating touch, every standalone control is at least 48×48px. From 768px it is 24×24px or spaced as WCAG 2.2 AA allows. Only links in a sentence are exempt, never metadata, footers, nav or skip links |
 | Edge clicks * | `elementFromPoint` near all four corners and edges of each control returns that control |
-| Keyboard * | Real `Tab` and `Shift+Tab` presses reach every control, never get stuck, show where focus is, and never leave it under a sticky bar |
+| Keyboard * | Real `Tab` and `Shift+Tab` presses reach every control outside arrow-key widgets, never get stuck, show where focus is, and never leave it under a sticky bar |
 | Layout shift * | CLS stays below 0.1 with API responses arriving 400ms late |
-| Above the fold | At 390×844 the primary value is fully visible, with no sliced digits |
+| Above the fold | At 390×844 the primary value is fully visible: no sliced digits, no ellipsis, nothing on top of it |
 | Reduced motion | Nothing keeps moving under `prefers-reduced-motion` |
-| Evidence | The tree is clean, every API call has a fixture, and no image or script is broken |
+| Evidence | The tree stays clean on one commit, every fetch has a fixture, and no image or script is broken |
 
 Breakpoints matter because a layout that starts at 1101px but needs 1258px overlaps at every width between, while
 390px and 1440px look fine. Waive a check only for a deliberate design, with a reason; judges see every waiver.
@@ -66,11 +66,11 @@ Breakpoints matter because a layout that starts at 1101px but needs 1258px overl
   say so and report the loop incomplete; never substitute silently.
 - Give each judge a neutral [packet](references/execution.md#judge-packet) and the filled-in
   [brief](references/judge-brief.md) in a fresh read-only thread, all in parallel. The packet holds the core states,
-  the gate report, the [rubric](references/rubric.md) and a source snapshot without history. Leave out builder notes,
-  old captures, earlier scores, other verdicts, round numbers and hints about what changed.
+  the gate report, the [rubric](references/rubric.md) and a source snapshot without Git data. Leave out builder notes,
+  old captures, earlier scores, other verdicts, round numbers, branch names and hints about what changed.
 - Check the live head before sending and after the last return. If it moved, discard the round and restart it with
   fresh evidence.
-- A return is invalid if it names another SHA, skips a PNG, deducts without evidence and a fix, or does not add up.
+- A return is invalid if it names another SHA, skips a PNG or the checksums, deducts without evidence and a fix, or does not add up.
   Rerun that judge once with the same packet. After a second invalid return, treat the family as missing. Never rerun
   a valid return for a better score.
 

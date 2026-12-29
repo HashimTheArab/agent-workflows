@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  RULES, classifyExit, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaWidths, safeName, sessionCls, validateConfig,
+  RULES, classifyExit, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaWidths, safeName, sessionCls, unreadableWidths, validateConfig,
 } from '../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs';
 
 const GATE = fileURLToPath(new URL('../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs', import.meta.url));
@@ -29,6 +29,16 @@ test('reads classic width queries and ignores other features', () => {
   assert.deepEqual(parseMediaWidths('print'), []);
 });
 
+test('works out calc() and says which widths it cannot', () => {
+  assert.deepEqual(parseMediaWidths('(min-width: calc(40em + 61px))'), [701]);
+  assert.deepEqual(parseMediaWidths('(calc(20em + 10px) <= width < calc(2 * (300px + 100px)))'), [330, 800]);
+  assert.deepEqual(parseMediaWidths('(max-width: calc(50rem - 1px / 2))'), [800]);
+  assert.deepEqual(parseMediaWidths('((min-width: 10in) and (not (max-width: 500px)))'), [960, 500]);
+  assert.deepEqual(unreadableWidths('(min-width: calc(10vw + 500px)) and (max-width: 900px)'), ['calc(10vw + 500px)']);
+  assert.deepEqual(parseMediaWidths('(min-width: calc(10vw + 500px)) and (max-width: 900px)'), [900]);
+  assert.deepEqual(unreadableWidths('(min-width: 600px) and (min-height: 10vh) and (width)'), []);
+});
+
 test('checks both sides of every breakpoint, once each and in order', () => {
   const widths = computeWidths([701, 701, 100, 9000], [905]);
   for (const w of [320, 390, 640, 700, 701, 702, 768, 905, 1024, 1280, 1440]) assert.ok(widths.includes(w), String(w));
@@ -47,6 +57,10 @@ test('accepts a minimal config and rejects incomplete ones', () => {
   rejects({ states: { home: { path: '/' } } }, /home\.ready is missing/);
   rejects({ primary: undefined }, /has no primary/);
   rejects({ states: { 'a b': { path: '/', ready: 'p' }, 'a-b': { path: '/', ready: 'p' } } }, /distinct as file names/);
+  rejects({ states: { home: { path: '/', ready: 'p', stress: true } } }, /at least one state without stress/);
+  rejects({ allowUnmockedApi: '**/x' }, /allowUnmockedApi must be/);
+  rejects({ allowUnmockedApi: [''] }, /allowUnmockedApi must be/);
+  assert.deepEqual(validateConfig(valid({ allowUnmockedApi: ['**/i18n/*.json'] })), []);
   rejects({ minTarget: { mobile: 40 } }, /mobile cannot go below 44/);
   rejects({ minTarget: { desktop: 20 } }, /desktop cannot go below 24/);
 });

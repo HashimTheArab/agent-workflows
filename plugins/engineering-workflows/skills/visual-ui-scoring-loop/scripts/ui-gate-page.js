@@ -3,7 +3,8 @@
   if (window.__uiGate) return;
 
   const shifts = [];
-  const record = (entries) => { for (const e of entries) if (!e.hadRecentInput) shifts.push({ value: e.value, time: e.startTime }); };
+  // `hadRecentInput` is ignored: it is only read before `act`, when there was no input, and phone emulation sets it anyway.
+  const record = (entries) => { for (const e of entries) shifts.push({ value: e.value, time: e.startTime }); };
   const observer = new PerformanceObserver((list) => record(list.getEntries()));
   observer.observe({ type: 'layout-shift', buffered: true });
 
@@ -12,7 +13,8 @@
   const NATIVE = 'a, button, input, select, textarea, summary';
   const TOGGLES = 'input[type=checkbox], input[type=radio], input[type=file], [role=checkbox], [role=radio], [role=switch]';
   const DISABLED = ':disabled, [aria-disabled=true]';
-  const OVERLAYS = 'dialog, [role=dialog], [role=alertdialog], [role=menu], [role=listbox], [role=tooltip], [aria-modal=true], [popover]';
+  const DIALOGS = 'dialog, [role=dialog], [role=alertdialog]';
+  const COMPOSITES = '[role=tablist], [role=menu], [role=menubar], [role=listbox], [role=radiogroup], [role=grid], [role=treegrid], [role=tree], [role=toolbar], [role=group]';
   // These keep document.activeElement while Tab moves between their inner parts.
   const COMPOUND = 'iframe, embed, object, video, audio, input';
 
@@ -45,12 +47,33 @@
   };
   // The sticky or fixed bar `el` belongs to. Page content is meant to pass under it.
   const barOf = (el) => { for (const a of chain(el)) if (['fixed', 'sticky'].includes(css(a).position)) return a; return null; };
-  // The open dialog, menu or popover `el` belongs to, if it floats above the page.
+  // Everything outside `el` is hidden from the user, as dialog libraries do instead of setting aria-modal.
+  const alone = (el) => {
+    const others = [...document.body.children].filter((c) => !within(c, el) && visible(c) && c.offsetWidth > 1 && c.offsetHeight > 1);
+    return others.length > 0 && others.every((c) => c.matches('[aria-hidden=true], [inert]'));
+  };
+  // The open modal, menu or popover `el` belongs to. A dialog that leaves the page usable, like a cookie banner, is not
+  // one unless an expanded button opened it.
   const overlayOf = (el) => {
-    const overlay = el && near(el, OVERLAYS);
-    if (!overlay) return null;
-    for (const a of chain(overlay)) if (a.matches(':modal, :popover-open') || ['fixed', 'absolute'].includes(css(a).position)) return overlay;
+    for (const a of el ? chain(el) : []) {
+      if (a.matches(':modal, :popover-open')) return a;
+      const kind = a.matches('[role=menu], [role=listbox], [role=tooltip], [aria-modal=true]') ||
+        (a.matches(DIALOGS) && ((a.id && all('[aria-expanded=true][aria-controls]').some((b) => b.getAttribute('aria-controls') === a.id)) || alone(a)));
+      if (kind) for (const p of chain(a)) if (['fixed', 'absolute'].includes(css(p).position)) return a;
+    }
     return null;
+  };
+
+  // Centers `el` by scrolling only what a user can scroll. scrollIntoView also moves overflow: hidden boxes, which then
+  // stay shifted for every later check.
+  const reveal = (el) => {
+    for (const a of chain(parentOf(el))) {
+      if (a === document.body || a === page() || !/auto|scroll/.test(css(a).overflow)) continue;
+      const r = el.getBoundingClientRect(), b = a.getBoundingClientRect();
+      a.scrollTo({ left: a.scrollLeft + r.left + r.width / 2 - b.left - b.width / 2, top: a.scrollTop + r.top + r.height / 2 - b.top - b.height / 2, behavior: 'instant' });
+    }
+    const r = el.getBoundingClientRect();
+    scrollBy({ top: r.top + r.height / 2 - page().clientHeight / 2, behavior: 'instant' });
   };
 
   // A wrapped inline link is judged on its first line; an inline link around an image is as big as the image.
@@ -91,13 +114,14 @@
   const targetOf = (el) => [el, ...(el.matches(TOGGLES) ? el.labels ?? [] : [])]
     .map((box) => ({ box, r: rectOf(box) })).sort((a, b) => Math.min(b.r.width, b.r.height) - Math.min(a.r.width, a.r.height))[0].box;
 
-  // WCAG's inline exception: a text link in a sentence. A link alone in its block, or in a footer or nav, is standalone.
+  // WCAG's inline exception: a text link in a sentence, in any script. A link alone in its block, or in a footer or nav, is standalone.
   const inSentence = (el) => {
     const block = el.matches('a') && css(el).display === 'inline' && near(el, 'p, li, blockquote, dd, figcaption, label');
     if (!block || near(el, 'footer, nav, [role=contentinfo], [role=navigation]')) return false;
     const copy = block.cloneNode(true);
     copy.querySelectorAll('a, button').forEach((a) => a.remove());
-    return (copy.textContent.match(/\p{L}{2,}/gu) ?? []).length >= 2;
+    const words = [...new Intl.Segmenter(undefined, { granularity: 'word' }).segment(copy.textContent)].filter((w) => w.isWordLike && /\p{L}/u.test(w.segment)).length;
+    return words >= 2 || (words === 1 && /[.!?…。！？]["'”’)]*$/u.test(block.textContent.trim())); // "See details."
   };
 
   // The first corner or edge midpoint of `box` that belongs to something else. Rounded corners pull the point inward.
@@ -191,6 +215,21 @@
   const slicedText = (lines) => [...Map.groupBy(lines, (l) => l.node).values()]
     .filter((group) => group.some((l) => l.painted) && group.some((l) => l.lost > 1.5)).map((group) => group[0]);
 
+  const contains = (el, x, y) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
+  // No scroll area or clip hides what `el` paints at this point.
+  const unclipped = (el, x, y) => {
+    let escaped = false;
+    for (const a of chain(el)) {
+      const s = css(a);
+      if (escaped && s.position === 'static' && s.transform === 'none') continue;
+      const r = a.getBoundingClientRect(), root = a === document.body || a === page();
+      if (!root && s.display !== 'inline' && ((s.overflowX !== 'visible' && (x < r.left || x > r.right)) || (s.overflowY !== 'visible' && (y < r.top || y > r.bottom)))) return false;
+      if (s.clipPath !== 'none' && !contains(a, x, y)) return false;
+      if (s.position === 'fixed') break;
+      escaped = s.position === 'absolute';
+    }
+    return true;
+  };
   const opaque = (el) => { const s = css(el); return s.opacity === '1' && (alpha(s.backgroundColor) > 0.95 || s.backgroundImage !== 'none' || el.matches('img, video, canvas')); };
   const meet = (a, b) => {
     const m = { left: Math.max(a.left, b.left), right: Math.min(a.right, b.right), top: Math.max(a.top, b.top), bottom: Math.min(a.bottom, b.bottom) };
@@ -199,19 +238,20 @@
   // Pairs of unrelated text that collide. Layout suggests a pair; scrolling to it and hit-testing confirms both are painted there.
   const collisions = (lines) => {
     const shown = lines.filter((l) => l.painted).sort((a, b) => a.top - b.top), found = [], seen = new Map();
-    const force = document.createElement('style');
-    force.textContent = '* { pointer-events: auto !important; }'; // or elementsFromPoint misses some of what is painted
-    document.head.append(force);
     for (let i = 0; i < shown.length && found.length < 30; i += 1) {
       const a = shown[i];
       for (let j = i + 1; j < shown.length && shown[j].top < a.bottom - 2; j += 1) {
         const b = shown[j];
         if (!meet(a, b) || a.bar !== b.bar || a.overlay !== b.overlay || within(a.el, b.el) || within(b.el, a.el) || seen.get(a.el)?.has(b.el)) continue;
-        b.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        reveal(b.el);
         const m = meet(glyphs(linesOf(a.node)[a.index]), glyphs(linesOf(b.node)[b.index]));
         if (!m) continue;
-        const stack = document.elementsFromPoint((m.left + m.right) / 2, (m.top + m.bottom) / 2);
-        const depth = (el) => stack.findIndex((s) => s === el || (s.shadowRoot && within(s, el)));
+        const x = (m.left + m.right) / 2, y = (m.top + m.bottom) / 2, stack = document.elementsFromPoint(x, y);
+        // Text that spills out of its own box is painted but never listed, so it takes the place of its closest listed parent.
+        const depth = (el) => {
+          const own = stack.findIndex((s) => s === el || (s.shadowRoot && within(s, el)));
+          return own >= 0 || contains(el, x, y) || !unclipped(el, x, y) ? own : stack.findIndex((s) => within(s, el));
+        };
         const da = depth(a.el), db = depth(b.el);
         if (da < 0 || db < 0) continue;
         const [upper, lower] = da <= db ? [a.el, b.el] : [b.el, a.el];
@@ -220,12 +260,46 @@
         found.push([lid ? 'hides' : 'overlaps', upper, lower]);
       }
     }
-    force.remove();
     return found;
+  };
+  // Text under a fixed or sticky bar that no scrolling can bring out: behind the top bar with the page scrolled up, or
+  // behind the bottom bar with it scrolled down.
+  const buried = (lines) => {
+    if (overlaid()) return [];
+    const found = new Map(), body = lines.filter((l) => l.painted && !l.bar && !l.overlay), bars = lines.filter((l) => l.painted && l.bar && !l.overlay);
+    const { clientWidth: w, clientHeight: h } = page();
+    for (const end of ['top', 'bottom']) {
+      scrollTo({ top: end === 'top' ? 0 : page().scrollHeight, behavior: 'instant' });
+      const rectNow = (l) => linesOf(l.node)[l.index], barLines = bars.map((l) => ({ ...l, now: rectNow(l) })).filter((l) => l.now);
+      for (const l of body) {
+        const r = found.has(l.el) ? null : rectNow(l), y = r && r.top + r.height / 2;
+        if (!r || y < 0 || y > h) continue;
+        let bar = barLines.find((b) => meet(glyphs(b.now), glyphs(r)))?.bar;
+        for (const x of [r.left + 2, r.left + r.width / 2, r.right - 2]) {
+          const stack = document.elementsFromPoint(x, y), own = stack.findIndex((s) => within(s, l.el));
+          bar ??= stack.slice(0, Math.max(own, 0)).filter((s) => { const c = css(s); return Number(c.opacity) >= 0.5 && (alpha(c.backgroundColor) >= 0.5 || c.backgroundImage !== 'none' || s.matches('img, video, canvas')); })
+            .map(barOf).find((b) => b && !within(b, l.el) && !overlayOf(b));
+        }
+        const b = bar?.getBoundingClientRect();
+        if (!b || (b.width > w * 0.95 && b.height > h * 0.95)) continue; // a full-screen layer is a texture or backdrop
+        if ((end === 'top' ? b.top : h - b.bottom) < r.height) found.set(l.el, bar);
+      }
+    }
+    return [...found].map(([el, bar]) => ['hides', bar, el]);
   };
 
   // Indexes of the waivers whose rule and selector match. ui-gate.mjs checks their state.
   const matching = (waivers, rule, ...els) => waivers.flatMap((w, i) => (w.rule === rule && w.selector && els.some((el) => el && near(el, w.selector)) ? [i] : []));
+
+  // Controls people reach another way than Tab: arrow keys inside a composite widget, the buttons of a combobox or number
+  // field, or a second link to the same place.
+  const managed = (el, targets) => {
+    if (el.matches('[role=option], [role^=menuitem], [role=treeitem], [role=gridcell]')) return true;
+    const widget = parentOf(el) && near(parentOf(el), COMPOSITES);
+    if (widget && (widget.tabIndex >= 0 || within(widget, active() ?? document.body) || [...widget.querySelectorAll('[tabindex="0"]')].some(visible))) return true;
+    if ([...parentOf(el)?.querySelectorAll('[role=combobox], [role=spinbutton], input[type=number], input[list]') ?? []].some((f) => f.tabIndex >= 0)) return true;
+    return el.matches('a') && targets.some((t) => t.el !== el && t.el.tabIndex >= 0 && t.el.href === el.href);
+  };
 
   const struck = new Set(); // controls already reported as covered, so the keyboard walk does not repeat them
 
@@ -250,8 +324,11 @@
       if (!el) fail('fold', `nothing visible matches ${primary}`);
       else if (r.height === 0 || r.top < 0 || r.bottom > root.clientHeight || r.left < 0 || r.right > root.clientWidth) {
         fail('fold', `${describe(el)} spans ${Math.round(r.top)}-${Math.round(r.bottom)}px down and ${Math.round(r.left)}-${Math.round(r.right)}px across a ${root.clientWidth}x${root.clientHeight}px screen`, el);
-      } else if (sliced.some((l) => within(el, l.el))) fail('fold', `${describe(el)} is sliced`, el);
-      else if (lid) fail('fold', `${describe(el)}: ${lid.text}`, el, lid.by);
+      } else if (sliced.some((l) => within(el, l.el)) || (el.textContent.trim() && !lines.some((l) => l.painted && within(el, l.el)))) {
+        fail('fold', `${describe(el)} is sliced or hidden by its box`, el);
+      } else if ([el, ...el.querySelectorAll('*')].some((n) => n.clientWidth && n.scrollWidth > n.clientWidth + 1 && (n === el || css(n).overflowX !== 'visible'))) {
+        fail('fold', `${describe(el)} is too wide for its box, so part of it is missing`, el);
+      } else if (lid) fail('fold', `${describe(el)}: ${lid.text}`, el, lid.by);
     }
 
     for (const img of all('img')) {
@@ -270,13 +347,23 @@
     for (const t of targets) {
       if (t.small && !inSentence(t.el) && !spaced(t)) fail('target', `${describe(t.el)} is ${Math.round(t.r.width)}x${Math.round(t.r.height)}px, needs ${minTarget}px`, t.el);
     }
+    for (const { el } of targets) {
+      if (el.tabIndex < 0 && !el.matches(DISABLED) && !managed(el, targets)) fail('keyboard', `${describe(el)} is left out of the Tab order`, el);
+    }
     for (const { el, box } of targets) {
       if (el.matches(DISABLED)) continue;
-      box.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      reveal(box);
+      const now = rectOf(box);
+      if (!unclipped(box, now.left + now.width / 2, now.top + now.height / 2)) continue; // a slide or panel not shown yet
       const lid = covered(el, box);
       if (lid) { fail('hit', `${describe(el)}: ${lid.text}`, el, lid.by); struck.add(el); }
     }
-    for (const [verb, upper, lower] of collisions(lines)) fail('overlap', `${describe(upper)} ${verb} ${describe(lower)}`, upper, lower);
+    const force = document.createElement('style');
+    force.textContent = '* { pointer-events: auto !important; }'; // or elementsFromPoint misses some of what is painted
+    document.head.append(force);
+    const clashes = [...collisions(lines), ...buried(lines)];
+    force.remove();
+    for (const [verb, upper, lower] of clashes) fail('overlap', `${describe(upper)} ${verb} ${describe(lower)}`, upper, lower);
     scrollTo({ top: 0, left: 0, behavior: 'instant' });
     return fails;
   };
@@ -334,7 +421,7 @@
   const aim = ({ index, waivers }) => {
     const el = plain()[index];
     if (!el) return null;
-    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    reveal(el);
     el.focus({ focusVisible: true, preventScroll: true });
     const r = rectOf(targetOf(el)), x = Math.max(0, r.left - 8), y = Math.max(0, r.top - 8);
     return { name: describe(el), focused: active() === el, waived: matching(waivers, 'focus', el), clip: { x, y, width: Math.min(page().clientWidth - x, r.width + 16), height: Math.min(page().clientHeight - y, r.height + 16) } };
