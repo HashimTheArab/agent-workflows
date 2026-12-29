@@ -1,0 +1,3 @@
+interface:
+  display_name: "Visual UI Scoring Loop"
+  short_description: "Capture, score and polish a rendered UI until every judge passes"

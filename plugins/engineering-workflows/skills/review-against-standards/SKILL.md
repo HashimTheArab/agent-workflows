@@ -8,6 +8,7 @@ description: Use when a concrete design, flow, copy, campaign, product rule or a
 Judge a concrete result (a screen, flow, copy deck, campaign, name shortlist, product rule or architecture proposal)
 against a written bar, with judges who cannot see each other, the builder's reasoning or the owner's leaning.
 Choosing an approach belongs to `best-practice-research`. Code correctness and PR readiness belong to `delivery-loop`.
+Polishing a rendered UI to a scored bar over several rounds belongs to `visual-ui-scoring-loop`.
 Review only unless asked to change the result.
 
 ## Scale
