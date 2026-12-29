@@ -79,6 +79,11 @@ class ModelsManifestTest(unittest.TestCase):
             self.assertIsNotNone(found, const)
             self.assertEqual(found.groups(), (m["claudeAlias"], m["effort"]), const)
 
+    def test_default_fixer_and_primary_reviewer_use_distinct_families(self) -> None:
+        exec_model = MANIFEST["models"][MANIFEST["roles"]["execute"]]
+        rev_model = MANIFEST["models"][MANIFEST["roles"]["reviewPrimary"]]
+        self.assertNotEqual(exec_model["driver"], rev_model["driver"])
+
     def test_neon_opus_profile_defines_distinct_dual_review_roles(self) -> None:
         profile = MANIFEST["profiles"]["neon-opus"]
         self.assertEqual(profile["coordinator"], "neon")

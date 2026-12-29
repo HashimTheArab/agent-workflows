@@ -104,13 +104,8 @@ async function main() {
   }
   const reviewChain = t3.filterChain(uniqueChain([t3.findModel(profile.roles.reviewPrimary), ...FALLBACK_MODELS]), allowed)
   const primaryId = reviewChain[0]?.id || ''
-  const profileDualReview = Boolean(
-    profile.active &&
-    profile.profile &&
-    Object.hasOwn(profile.profile, 'reviewPrimary') &&
-    Object.hasOwn(profile.profile, 'reviewRisky') &&
-    profile.roles.reviewPrimary !== profile.roles.reviewRisky
-  )
+  // Dual review is triggered strictly by explicit deep: true or risky paths, never blindly from a profile.
+  const profileDualReview = false
   const roleChain = (role) => {
     const policy = ROLE_POLICY[role]
     if (!policy) throw new Error(`Unknown semantic role: ${role}`)

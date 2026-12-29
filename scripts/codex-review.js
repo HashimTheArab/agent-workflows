@@ -19,6 +19,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
+const policy = require(path.join(__dirname, 'policy.js'))
 
 const die = (code, msg) => { process.stderr.write(`${msg}\n`); process.exit(code) }
 // The chain's drivers are fixed (Codex, then Claude, then Codex); models.json picks each model.
@@ -34,7 +35,7 @@ const NAMES = {
   claude: `${CLAUDE.label} (${CLAUDE.effort}; Codex was over its usage limit)`
 }
 const models = new Map([[NAMES.codex, PRIMARY.id], [NAMES.astra, LAST.id], [NAMES.bothAstra, LAST.id], [NAMES.opus, RISKY.id], [NAMES.claude, CLAUDE.id]])
-const SMALL_LINES = 50, FOLLOWUP_MAX_LINES = 200, FOLLOWUP_MAX_ROUNDS = 2
+const SMALL_LINES = policy.SMALL_LINES, FOLLOWUP_MAX_LINES = 200, FOLLOWUP_MAX_ROUNDS = 2
 // Fixed patterns, not a model's choice, decide what is not counted: tests, fixtures, snapshots, lockfiles, generated files.
 const SKIP = ['test', 'tests', '__tests__', 'testdata', 'fixtures', '__snapshots__', 'generated'].map((d) => `**/${d}/**`).concat(
   ['*_test.*', '*.test.*', '*.spec.*', 'test_*.py', '*Test.*', '*Tests.*', '*.snap', '*.lock', '*.lockb', 'package-lock.json', 'pnpm-lock.yaml', 'go.sum', '*.pb.go', '*_pb2.py', '*.gen.*', '*.generated.*', '*_generated.*', '*.min.js'].map((f) => `**/${f}`))
@@ -93,19 +94,20 @@ function acquire(file) {
 
 const o = { _: [] }
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
-  if (['--since', '--pr', '--wait', '--now', '--done', '--approach-timeout', '--prior-blockers', '--models', '--profile'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
+  if (['--since', '--pr', '--wait', '--now', '--done', '--non-goals', '--approach-timeout', '--prior-blockers', '--models', '--profile'].includes(a[i])) o[a[i]] = a[++i] ?? die(2, `${a[i - 1]} needs a value`)
   else if (a[i] === '--approach') o.approach = true
   else if (a[i] === '--opus-first') o.opusFirst = true
   else if (a[i] === '--last') o.last = true
   else o._.push(a[i])
 }
-if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--profile <name>] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--wait <sec>]')
+if (o._.length !== 1) die(2, 'usage: codex-review <base> [--approach --done <brief> [--approach-timeout <sec>] | --opus-first] [--profile <name>] [--models <list>] [--since <sha>] [--pr <n> [--last]] [--non-goals <text>] [--wait <sec>]')
 const rawWait = '--wait' in o ? (String(o['--wait']).trim() ? Number(o['--wait']) : NaN) : 540
 if (!Number.isFinite(rawWait) || rawWait < 0) die(2, `invalid --wait: ${o['--wait']}`)
 if ('--pr' in o) prApiTarget(o['--pr'])
 if ('--prior-blockers' in o && !o['--now']) die(2, '--prior-blockers is internal')
 
 const done = (o['--done'] || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+const nonGoals = (o['--non-goals'] || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
 const approachTimeout = Number(o['--approach-timeout'] ?? 300)
 if ('--approach-timeout' in o && (!o.approach || !Number.isInteger(approachTimeout) || approachTimeout < 1 || approachTimeout > 10800)) {
   die(2, '--approach-timeout requires --approach and a whole number of seconds from 1 to 10800')
@@ -232,8 +234,8 @@ if (o['--now']) {
   }
 }
 const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
-const request = (done.length || promptPriorBlockers.length)
-  ? require('node:crypto').createHash('sha256').update(JSON.stringify([done, promptPriorBlockers])).digest('hex')
+const request = (done.length || nonGoals.length || promptPriorBlockers.length)
+  ? require('node:crypto').createHash('sha256').update(JSON.stringify(nonGoals.length ? [done, promptPriorBlockers, nonGoals] : [done, promptPriorBlockers])).digest('hex')
   : ''
 const scopeTag = [
   allowed.active ? allowed.canonical : '',
@@ -247,10 +249,39 @@ const dir = path.join(common, scopeHash ? `${dirBase}-${scopeHash}` : dirBase, [
 const at = (f) => path.join(dir, f)
 
 const str = { type: 'string' }
-const FINDING = { type: 'object', additionalProperties: false, required: ['correctness', 'severity', 'file', 'line', 'title', 'scenario'], properties: { correctness: { type: 'boolean' }, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: { type: 'number' }, title: str, scenario: str } }
+const FINDING = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['correctness', 'severity', 'file', 'line', 'title', 'scenario'],
+  properties: {
+    correctness: { type: 'boolean' },
+    severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
+    file: str,
+    line: { type: 'number' },
+    title: str,
+    scenario: str,
+    origin: { type: 'string', enum: ['introduced', 'newly-reached', 'breaks-outcome', 'unrelated-pre-existing'] },
+    faults: { type: 'number' },
+    evidence_rung: { type: 'number' },
+    contradicts_non_goal: { type: 'boolean' },
+    adds: str,
+  },
+}
 const REVIEW = o.approach
   ? { type: 'object', additionalProperties: false, required: ['head', 'approach'], properties: { head: str, approach: str } }
-  : { type: 'object', additionalProperties: false, required: ['head', 'risky', 'risk', 'findings'], properties: { head: str, risky: { type: 'boolean' }, risk: str, findings: { type: 'array', items: FINDING } } }
+  : {
+      type: 'object',
+      additionalProperties: false,
+      required: ['head', 'risky', 'risk', 'findings'],
+      properties: {
+        head: str,
+        risky: { type: 'boolean' },
+        risk: str,
+        design_verdict: { type: 'string', enum: ['keep', 'redesign'] },
+        design_reason: str,
+        findings: { type: 'array', items: FINDING },
+      },
+    }
 
 if (!o.approach && done.length) {
   REVIEW.required.push('evidence')
@@ -310,14 +341,26 @@ ${since ? `${followUp.merged && followUp.diffs.length ? `This verifies follow-up
 ${followUp.diffs.map((d) => `git diff ${d.from} ${d.to}${d.merge ? `  # conflict resolution in merge ${d.to.slice(0, 12)}: from Git's automatic merge, conflict markers included, to what was committed; conflicted files: ${d.conflicted.join(', ') || 'none listed'}` : '  # commits on the branch'}`).join('\n')}
 For each resolution, check that the changes from both sides survive and still work together. A conflicted file missing from its diff was committed as Git left it, such as a file one side deleted; compare it with both parents of the merge.` : `This verifies fixes. Read git diff ${since}..HEAD, with git diff ${base}...HEAD for context, and report only what ${since}..HEAD broke or left wrong.`}${promptPriorBlockers.length ? `\nEarlier follow-up review(s) since ${since} reported unresolved blocking findings: ${JSON.stringify(promptPriorBlockers)}\nVerify each one against ${head}; if any remains unfixed or regressed, report it as a correctness finding.` : ''}` : `Read git diff ${base}...HEAD and the code around it.`}
 ${done.length ? `Current requested outcomes, in order: ${JSON.stringify(done)}
-Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as correctness findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
+Return exactly ${done.length} short public evidence strings (no private data or logs), one per line in order, citing code or checks at this head. Report missing or contradicted outcomes as findings. An intentional behavior change requested here is not a regression. Check that tests, fixtures and snapshots still enforce it. A changed expectation alone proves nothing. Keep optional simplifications advisory (P3).` : ''}
+${nonGoals.length ? `Explicit non-goals (out of scope for this change): ${JSON.stringify(nonGoals)}` : ''}
 Follow this repository's AGENTS.md or CLAUDE.md where it says how to judge a change.
-A finding needs a realistic trigger (who or what hits it) and a material effect, with evidence; trace it to its end (callers, the other side of a contract) before reporting it. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug, correctness defect or security gap; P2 a concrete test or design improvement; P3 a nit. No findings is a valid answer.
-Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
-For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
-Return head: the full HEAD SHA you reviewed. findings: severity, file relative to the repository root, line (0 if none), title, and scenario: who hits it, the trigger and the effect. risky: true only if the whole change (git diff ${base}...HEAD) changes concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a runtime dependency, or re-derives data another component already serves; false for ordinary edits; risk: which, in a few words, or "none".`
+Blocking bar (proof-first): grade P0 (crash, data loss, security/privacy breach, protocol/anticheat violation) or P1 (wrong behavior normal users/callers hit) ONLY if ALL four hold:
+1. origin is "introduced" (new bug or missing normal-lifecycle hook such as death/teardown/reset/clear), "newly-reached", or "breaks-outcome" (an existing defect on the touched path that directly breaks one of THIS change's stated outcomes). Unrelated pre-existing defects are "unrelated-pre-existing" and P3 at most.
+2. faults is 0 (normal operation, including normal user actions, server batches, lifecycle transitions, or account/size limits) or 1 (single realistic failure). Compound multi-fault chains (e.g. crash mid-operation + corrupt disk, or concurrent I/O error + restart + manual edit) MUST be labeled faults >= 2 and graded P2 at most.
+3. evidence_rung is at least 3 (concrete step-by-step trace through real code lines or missing hook compared with sibling handlers on the same path) or 4 (test/repro). Unproved invariants or hypothetical future callers without a real trigger are dropped or P3 (rung <= 2).
+4. It does NOT contradict any listed non-goal (if it does, set contradicts_non_goal: true and grade P3).
+Proportionality (design_verdict): return "keep" (proportionate to the outcomes) or "redesign" (disproportionately adds a heavy new state-machine/presenter layer or abstraction when targeted fixes on existing owners would meet the outcomes), with a brief design_reason. A focused diff with a real bug is "keep" with that bug as P1.
+For each finding, set adds to the smallest fix mechanism (e.g. "5-line branch fix", "new persisted file", "new mutex") and correctness to true only for genuine behavior defects (false for style/unrelated pre-existing). Fit the caller, trigger and effect in a public title of at most 120 characters. No findings is a valid answer.
+Return head: the full HEAD SHA you reviewed. findings: severity, file relative to the repository root, line (0 if none), title, scenario (who hits it, trigger, effect, trace), correctness, origin, faults, evidence_rung, contradicts_non_goal, and adds. risky: true only if the whole change (git diff ${base}...HEAD) changes concurrency, persistence, a protocol, security, data ownership or a public contract (an API, schema, CLI, config key or file format others rely on), adds or changes a runtime dependency, or re-derives data another component already serves; false for ordinary edits; risk: which, in a few words, or "none".`
+  const strictSchema = (v) => {
+    if (!v || typeof v !== 'object') return v
+    if (v.type === 'array') return { ...v, items: strictSchema(v.items) }
+    if (v.type !== 'object') return v
+    const properties = Object.fromEntries(Object.entries(v.properties || {}).map(([k, val]) => [k, strictSchema(val)]))
+    return { ...v, additionalProperties: false, properties, required: Object.keys(properties) }
+  }
   fs.writeFileSync(at('prompt.md'), prompt)
-  fs.writeFileSync(at('schema.json'), JSON.stringify(REVIEW))
+  fs.writeFileSync(at('schema.json'), JSON.stringify(strictSchema(REVIEW)))
   // An empty, prose or wrong-commit answer is no review.
   const usable = (v) => {
     if (v?.head !== head) return null
@@ -726,13 +769,13 @@ if (o['--pr']) {
   const revoke = used >= 2 && prev === head && (cleanBefore || changedDiff)
   if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; run converge-pr for another round' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = countLines(`${base}...${head}`)
-  const needsClosure = v.findings.some((f) => f.correctness)
-  const small = n <= SMALL_LINES && !v.risky && !needsClosure
-  // The re-review ends the small path: what is left is listed as remaining, and P0, P1 or any correctness risk keeps the head unclean.
-  const blocks = o.last || revoke ? v.findings.some((f) => f.severity <= 'P1' || f.correctness) : v.counted > 0
+  const needsClosure = v.findings.some((f) => f.correctness && policy.isBlockingFinding(f))
+  const small = n <= SMALL_LINES && !v.risky && !needsClosure && v.design_verdict !== 'redesign'
+  // The re-review ends the small path: only policy-blocking P0/P1 findings keep the head unclean.
+  const blocks = o.last || revoke ? v.findings.some((f) => policy.isBlockingFinding(f)) : v.counted > 0
   if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; run converge-pr for another round')
   // A PR that leaves the small path keeps its count, so converge-pr continues from it instead of starting over.
-  const why = v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
+  const why = v.design_verdict === 'redesign' ? `design_verdict=redesign (${String(v.design_reason || '').replace(/\s+/g, ' ').trim()})` : v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
   const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): it needs converge-pr.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 2.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)
   const approved = !blocks && !since && small
   const active = [START, '### Review', '', report, ...size, `Clean head: ${approved ? head : 'none yet'} from ${mergeBase}`]

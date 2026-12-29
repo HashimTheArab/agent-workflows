@@ -100,6 +100,7 @@ async function agent(prompt, { label, agentType, schema, model }) {
     return { head: git('rev-parse HEAD'), preserved: S.preserved, evidence: S.preserved ? ['checked'] : ['original still works', 'the help hint regressed'], results: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, closed: true, reason: 'ok' })) }
   }
   if (/^arbiter/.test(label)) return (S.arbiters || {})[label] ?? S.arbiter ?? { verdict: 'rejection-valid', reason: 'ok' }
+  if (/^judge/.test(label)) return S.judge ?? { case_action: 'proceed', verdicts: [...new Set([...prompt.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]))].map((id) => ({ id, verdict: 'fix', reason: 'ok' })) }
   throw new Error(`unexpected agent ${label}`)
 }
 const parallel = (fns) => Promise.all(fns.map((f) => f()))
@@ -289,7 +290,7 @@ class ConvergeBotsTest(unittest.TestCase):
                      contexts: list | None = None, older: list | None = None, preserved: bool = True,
                      nulls: list | None = None, moves: list | None = None, body: str = "", risk: dict | None = None,
                      codex_fail: list | None = None, codex_fail_once: list | None = None, closures: dict | None = None,
-                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", advance: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", shell_suffix: dict | None = None, shell_replace: dict | None = None, **args) -> dict:
+                     arbiters: dict | None = None, gated_head: dict | None = None, retarget: str = "", rebase: str = "", advance: str = "", aliases: str = "", zsh: bool = False, reviewer: str = "Codex", arbiter: dict | None = None, judge: dict | None = None, more_contexts: bool = False, deep_head: str = "", allowed: str = "", env_profile: str = "", shell_suffix: dict | None = None, shell_replace: dict | None = None, **args) -> dict:
         (self.fake / "body.md").write_text(body)
         (self.fake / "views").unlink(missing_ok=True)
         deep_opt = args.pop("deepReview", bool(deep))
@@ -301,7 +302,7 @@ class ConvergeBotsTest(unittest.TestCase):
             "threads": threads[0] if threads else [], "fixers": fixers or {}, "deep": deep or {}, "fake": str(self.fake), "garble": garble,
             "codex": codex or {}, "contexts": [CODERABBIT] if contexts is None else contexts, "moreContexts": more_contexts,
             "older": older or [], "preserved": preserved, "resume": "Resume: " in body, "nulls": nulls or [], "moves": moves or [], "risk": risk,
-            "retarget": retarget, "rebase": rebase, "advance": advance, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home), "shellSuffix": shell_suffix or {}, "shellReplace": shell_replace or {},
+            "retarget": retarget, "rebase": rebase, "advance": advance, "codexFail": codex_fail or [], "codexFailOnce": codex_fail_once or [], "closures": closures or {}, "arbiters": arbiters or {}, "gatedHead": gated_head or {}, "reviewer": reviewer, "arbiter": arbiter, "judge": judge, "aliases": aliases, "zsh": zsh, "deepHead": deep_head, "home": str(self.home), "shellSuffix": shell_suffix or {}, "shellReplace": shell_replace or {},
             "path": path or f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         }
         (self.tmp / "scen.json").write_text(json.dumps(scen))
@@ -342,13 +343,19 @@ if "risky" in props:
     assert arg("--sandbox") == "read-only"
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
     role = "review"
-    answer = dict(head=head, risky=True, risk="state", evidence=["checked"], findings=[])
+    answer = dict(head=head, risky=True, risk="state", design_verdict="keep", design_reason="ok", evidence=["checked"], findings=[])
 else:
     prompt = sys.stdin.read()
     assert "240000 ms" not in prompt, "Claude-specific wait rule leaked to Codex host"
     assert "original outcome" in prompt
-    if "dispositions" in props:
-        assert model == "@PRIMARY.id@" and arg("-c") == 'model_reasoning_effort="@PRIMARY.effort@"'
+    if "case_action" in props:
+        assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
+        role = "judge"
+        assert arg("--sandbox") == "read-only"
+        ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', prompt)))
+        answer = dict(case_action="proceed", verdicts=[dict(id=i, verdict="fix", reason="ok") for i in ids])
+    elif "dispositions" in props:
+        assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
         role = "fixer"
         assert arg("--sandbox") == "danger-full-access"
         wt = Path(arg("-C"))
@@ -367,9 +374,9 @@ else:
         first = not Path(os.environ["FAKE"], "deep-seen").exists()
         Path(os.environ["FAKE"], "deep-seen").write_text("1")
         head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
-        answer = dict(head=head, findings=[
-            dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", causedBy=""),
-            dict(correctness=True, severity="P1", file="a.go", line=2, title="fixme", scenario="s", causedBy=""),
+        answer = dict(head=head, design_verdict="keep", design_reason="ok", findings=[
+            dict(correctness=True, severity="P1", file="a.go", line=1, title="disputed", scenario="s", origin="introduced", faults=0, evidence_rung=3, contradicts_non_goal=False, adds="fix"),
+            dict(correctness=True, severity="P1", file="a.go", line=2, title="fixme", scenario="s", origin="introduced", faults=0, evidence_rung=3, contradicts_non_goal=False, adds="fix"),
         ] if first else [])
     elif "results" in props:
         assert model == "@HOST_JUDGE.id@" and arg("-c") == 'model_reasoning_effort="@HOST_JUDGE.effort@"'
@@ -414,7 +421,7 @@ Path(arg("-o")).write_text(json.dumps(answer))
         run = subprocess.run(["converge-pr"], input=json.dumps(args), text=True,
                              env=env, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
-        self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"review", "deep", "fixer", "closure", "arbiter"})
+        self.assertEqual(set((self.fake / "roles").read_text().splitlines()), {"review", "deep", "judge", "fixer", "closure", "arbiter"})
         self.assertTrue(json.loads(run.stdout)["ready"])
         final_head = subprocess.check_output(["git", "-C", self.wt, "rev-parse", "HEAD"], text=True).strip()
         body = (self.fake / "body.md").read_text()
@@ -930,7 +937,7 @@ signal.pause()
             r = self.run_workflow([[]], body="Intro\n")["result"]
             self.assertFalse(r["ready"], r)
             self.assertIn("save the returned review", r["handBack"])
-            self.assertIn("Rounds used: 1 of 3. Handed back:", r["review"])
+            self.assertIn("Rounds used: 1 of 2. Handed back:", r["review"])
             self.assertIn("Clean head: none yet", r["review"])
             self.assertEqual((self.fake / "body.md").read_text(), "Intro\n")
             (self.fake / fail).unlink()
@@ -966,41 +973,38 @@ signal.pause()
             self.assertEqual("Outro" in text, "Outro" in before)
             self.assertIn(r["review"], text)
             for want in ("Codex 0, Opus 3, 1 to fix: D1.1 P1", "Verified " + self.head()[:12],
-                         "Rounds used: 1 of 3. Ready.\nClean head: " + self.head(), "- D1.1 P1 a.go:3: bug (test: t)",
+                         "Rounds used: 1 of 2. Ready.\nClean head: " + self.head(), "- D1.1 P1 a.go:3: bug (test: t)",
                          "- D1.3 P3 a.go: nit", "- D1.2 P2 a.go: b"):
                 self.assertIn(want, text)
         # A count pasted after the section, and a body GitHub saved with CRLF, do not override the section's.
-        text = (text.replace("Rounds used: 1 of 3", "Rounds used: 3 of 3") + "Rounds used: 0 of 3\n").replace("\n", "\r\n")
+        text = (text.replace("Rounds used: 1 of 2", "Rounds used: 2 of 2") + "Rounds used: 0 of 2\n").replace("\n", "\r\n")
         out = self.run_workflow([[]], body=text)
         self.assertEqual(body.read_bytes(), text.encode())
-        self.assertIn("already used 3", out["result"]["handBack"])
+        self.assertIn("already used 2", out["result"]["handBack"])
         self.assertFalse(any(c.startswith(("codex r", "deep review", "write PR body")) for c in out["calls"]))
         # A legacy count outside a marked section that holds none still stops the run.
-        out = self.run_workflow([[]], body="Rounds used: 3 of 3\n\n<!-- converge-pr:review:start -->\npending\n<!-- converge-pr:review:end -->\n")
-        self.assertIn("already used 3", out["result"].get("handBack", ""))
+        out = self.run_workflow([[]], body="Rounds used: 2 of 2\n\n<!-- converge-pr:review:start -->\npending\n<!-- converge-pr:review:end -->\n")
+        self.assertIn("already used 2", out["result"].get("handBack", ""))
         self.assertFalse(any(c.startswith(("codex r", "deep review")) for c in out["calls"]))
 
     def test_open_findings_get_up_to_three_rounds_without_the_owner(self) -> None:
         body = self.fake / "body.md"
         bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 3, "title": "bug", "scenario": "s"}
         blocked = {"fixer r1": {"outcome": "blocked", "reason": "cannot reproduce", "dispositions": []}}
-        for used in (1, 2):
-            out = self.run_workflow([[]], codex={"1": [bug]}, fixers=blocked, body=body.read_text() if used > 1 else "Intro\n")
-            self.assertFalse(out["result"]["ready"], out["result"])
-            self.assertEqual(out["result"]["roundsUsed"], used)
-            self.assertIn(f"Rounds used: {used} of 3. Handed back:", body.read_text())
-        # The second round got another opinion because the first left a P1 open.
-        self.assertIn("deep review r1", out["calls"])
+        out = self.run_workflow([[]], codex={"1": [bug]}, fixers=blocked, body="Intro\n")
+        self.assertFalse(out["result"]["ready"], out["result"])
+        self.assertEqual(out["result"]["roundsUsed"], 1)
+        self.assertIn("Rounds used: 1 of 2. Handed back:", body.read_text())
         # A round that fails before its review keeps the count and the open finding.
         saved = body.read_text()
         failed = self.run_workflow([[]], gate="false", body=saved)
         self.assertFalse(failed["result"]["ready"], failed["result"])
-        self.assertEqual(failed["result"]["roundsUsed"], 2)
+        self.assertEqual(failed["result"]["roundsUsed"], 1)
         self.assertEqual(body.read_text(), saved)
         last = self.run_workflow([[]], codex={"1": [bug]}, fixers=blocked, body=saved)
-        self.assertEqual(last["result"]["roundsUsed"], 3)
+        self.assertEqual(last["result"]["roundsUsed"], 2)
         spent = self.run_workflow([[]], body=body.read_text())
-        self.assertIn("already used 3", spent["result"]["handBack"])
+        self.assertIn("already used 2", spent["result"]["handBack"])
         self.assertEqual(spent["calls"], ["fetch base"])
 
     def test_a_failed_later_round_keeps_the_clean_head(self) -> None:
@@ -1044,9 +1048,9 @@ signal.pause()
         body = self.fake / "body.md"
         start, end = "<!-- converge-pr:review:start -->", "<!-- converge-pr:review:end -->"
         checkpoint = Path(subprocess.check_output(["git", "-C", self.wt, "rev-parse", "--absolute-git-dir"], text=True).strip()) / "converge-interrupted.json"
-        for prior, legacy in ((0, False), (0, True), (1, False), (2, False)):
+        for prior, legacy in ((0, False), (0, True), (1, False)):
             with self.subTest(prior=prior, legacy=legacy):
-                before = f"{start}\nRounds used: {prior} of 3. Handed back: x\nClean head: none yet\n{end}\n" if prior else "Intro\n"
+                before = f"{start}\nRounds used: {prior} of 2. Handed back: x\nClean head: none yet\n{end}\n" if prior else "Intro\n"
                 out = self.run_workflow([[]], base="base", nulls=["deep review r1"], deepReview=True, sync=True, body=before)
                 self.assertIn("the draft moved before review", out["result"]["handBack"])
                 self.assertEqual(out["result"]["roundsUsed"], prior + 1)
@@ -1057,12 +1061,12 @@ signal.pause()
                     state["roundsUsed"] = 0
                     checkpoint.write_text(json.dumps(state))
                     token = subprocess.check_output(["git", "hash-object", checkpoint], text=True).strip()
-                    text = text.replace(out["result"]["resume"], token).replace("Rounds used: 1 of 3", "Rounds used: 0 of 1")
+                    text = text.replace(out["result"]["resume"], token).replace("Rounds used: 1 of 2", "Rounds used: 0 of 1")
                 resumed = self.run_workflow([[]], base="base", body=text, deepReview=True)
                 self.assertTrue(resumed["result"]["ready"], resumed["result"])
                 self.assertNotIn("codex r1", resumed["calls"])
                 self.assertEqual(resumed["result"]["roundsUsed"], prior + 1)
-                self.assertIn(f"Rounds used: {prior + 1} of 3. Ready.", body.read_text())
+                self.assertIn(f"Rounds used: {prior + 1} of 2. Ready.", body.read_text())
         spent = self.run_workflow([[]], base="base", body=body.read_text())
         self.assertIn("the owner decides", spent["result"]["handBack"])
         self.assertEqual(spent["calls"], ["fetch base"])
@@ -1099,12 +1103,12 @@ signal.pause()
             followed = clean.replace(end, f"\nFollow-ups used: 2 of 2.\n{blocks}{end}")
             out = self.run_workflow([[]], body=followed, fixers={"fixer r1": {"outcome": "blocked", "reason": "still broken"}})
             self.assertEqual(out["result"]["ready"], not still_open, out["result"])
-            self.assertEqual("deep review r1" in out["calls"], still_open)
+            self.assertNotIn("deep review r1", out["calls"])
             text = body.read_text()
             self.assertEqual("- R1 P1 prior review: [correctness] follow-up bug (a.go:3)" in text, still_open)
             self.assertEqual("A1 P2 prior review: [correctness] note (a.go:4)" in text, still_open)
             self.assertNotIn("settled bug", text)
-            self.assertRegex(text, r"(?m)^Rounds used: 2 of 3\..*\nFollow-ups used: 2 of 2\.\nClean head: ")
+            self.assertRegex(text, r"(?m)^Rounds used: 2 of 2\..*\nFollow-ups used: 2 of 2\.\nClean head: ")
 
     def test_interrupted_bot_triage_does_not_republish_a_verified_fix(self) -> None:
         self.size_repo()
@@ -1917,14 +1921,14 @@ exec {shutil.which("git")} "$@"
                           "<!-- converge-pr:review:end -->\n")
         carried_plain = self.run_workflow([[]], body=prior_p1_plain, risk={"risky": False, "reason": "none"},
                                           fixers={"fixer r1": {"dispositions": [disp("R1", "rejected")]}})
-        self.assertIn("deep review r1", carried_plain["calls"])
+        self.assertNotIn("deep review r1", carried_plain["calls"])
         self.assertIn("arbiter R1", carried_plain["calls"])
         prior = ("<!-- converge-pr:review:start -->\n### Review\n"
                  "- [P1] [correctness] Shared records overlap (a.go:3)\nClean head: none yet\n"
                  "<!-- converge-pr:review:end -->\n")
         carried = self.run_workflow([[]], body=prior, risk={"risky": False, "reason": "none"},
                                     fixers={"fixer r1": {"dispositions": [disp("R1", "rejected")]}})
-        self.assertIn("deep review r1", carried["calls"])
+        self.assertNotIn("deep review r1", carried["calls"])
 
     def test_preflight_blocks_uncommitted_unpushed_and_missing_reviewer(self) -> None:
         saved = "Intro\n"
@@ -2002,13 +2006,15 @@ def arg(flag):
     return sys.argv[sys.argv.index(flag) + 1]
 model = arg("-m")
 props = json.loads(Path(arg("--output-schema")).read_text())["properties"]
-assert model == "@PRIMARY.id@"
 if "risky" in props:
     head = subprocess.check_output(["git", "-C", arg("-C"), "rev-parse", "HEAD"], text=True).strip()
     Path(arg("-o")).write_text(json.dumps({
-        "head": head, "risky": False, "risk": "none", "evidence": ["checked"],
-        "findings": [{"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}],
+        "head": head, "risky": False, "risk": "none", "design_verdict": "keep", "design_reason": "ok", "evidence": ["checked"],
+        "findings": [{"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s", "origin": "introduced", "faults": 0, "evidence_rung": 3, "contradicts_non_goal": False, "adds": "fix"}],
     }))
+    sys.exit(0)
+if "case_action" in props:
+    Path(arg("-o")).write_text(json.dumps({"case_action": "proceed", "verdicts": [{"id": "C1.1", "verdict": "fix", "reason": "ok"}]}))
     sys.exit(0)
 assert arg("--sandbox") == "danger-full-access"
 with Path(os.environ["FAKE"], "fixer-calls").open("a") as f:
@@ -2472,7 +2478,7 @@ printf 'HTTP/2.0 200 OK\\r\\nEtag: "v1"\\r\\n\\r\\n{}'
         cp = Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "converge-interrupted.json"
         state = json.loads(cp.read_text())
         ident = json.loads(state["identity"])
-        self.assertEqual(ident[0], 7)
+        self.assertEqual(ident[0], 8)
         ident[0] = 2
         state["identity"] = json.dumps(ident)
         cp.write_text(json.dumps(state))
@@ -2867,13 +2873,16 @@ exec {shutil.which("git")} "$@"
         self.assertFalse(bad["result"]["ready"])
         self.assertEqual(bad["calls"], ["fetch base"])
         self.assertIn("unknown profile", bad["result"]["handBack"])
-        # 2) neon-opus with deep omitted (auto dual review) refuses cleanly in native mode because native cannot run Astra for deep review.
-        dual_refused = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None)
+        # 2) neon-opus with deep omitted stays single-review (no automatic dual review); explicit deep: true refuses in native mode.
+        single_auto = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        self.assertTrue(single_auto["result"]["ready"], single_auto["result"])
+        self.assertNotIn("deep review r1", single_auto["calls"])
+        dual_refused = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=True)
         self.assertFalse(dual_refused["result"]["ready"])
         self.assertEqual(dual_refused["calls"], ["fetch base"])
         self.assertIn("use the Codex/T3 launcher", dual_refused["result"]["handBack"])
-        # Same when set via AGENT_WORKFLOWS_PROFILE env var.
-        env_refused = self.run_workflow([[]], base="base", env_profile="neon-opus", deepReview=None)
+        # Same when set via AGENT_WORKFLOWS_PROFILE env var with explicit deep: true.
+        env_refused = self.run_workflow([[]], base="base", env_profile="neon-opus", deepReview=True)
         self.assertFalse(env_refused["result"]["ready"])
         self.assertEqual(env_refused["calls"], ["fetch base"])
         self.assertIn("use the Codex/T3 launcher", env_refused["result"]["handBack"])
@@ -2881,8 +2890,8 @@ exec {shutil.which("git")} "$@"
         single = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=False, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
         self.assertTrue(single["result"]["ready"], single["result"])
         self.assertTrue(all("--profile neon-opus" in r for r in self.reviews()), self.reviews())
-        # 4) neon-opus + models: ["opus"] (single-model lock) runs dual fresh Opus reviews cleanly in native mode.
-        locked = self.run_workflow([[]], base="base", profile="neon-opus", models=["opus"], deepReview=None, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
+        # 4) neon-opus + models: ["opus"] (single-model lock) + deep: true runs dual fresh Opus reviews cleanly in native mode.
+        locked = self.run_workflow([[]], base="base", profile="neon-opus", models=["opus"], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
         self.assertTrue(locked["result"]["ready"], locked["result"])
         self.assertIn("deep review r1", locked["calls"])
         self.assertIn(f"Model lock ({RISKY['label']})", (self.fake / "body.md").read_text())
@@ -2892,10 +2901,10 @@ exec {shutil.which("git")} "$@"
         self.assertTrue(lead["result"]["ready"], lead["result"])
         self.assertNotIn("deep review r1", lead["calls"])
         self.assertTrue(all("--profile neon-lead" in r for r in self.reviews()), self.reviews())
-        # 6) neon-opus with mixed allowlist (opus+sol via arg or env) refuses before spending a round.
+        # 6) neon-opus with mixed allowlist + deep: true refuses before spending a round.
         for kw in ({"models": ["opus", "sol"]}, {"allowed": "sol,opus"}):
             with self.subTest(kw=kw):
-                mixed = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None, **kw)
+                mixed = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=True, **kw)
                 self.assertFalse(mixed["result"]["ready"])
                 self.assertEqual(mixed["result"]["roundsUsed"], 0)
                 self.assertEqual(mixed["calls"], ["fetch base"])
@@ -2911,7 +2920,7 @@ exec {shutil.which("git")} "$@"
                 "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
                 f"Rounds used: 0 of 1.\nClean head: none yet\n\n**Remaining, not fixed here:**\n{long_prior}\n<!-- converge-pr:review:end -->\n"
             )
-            trunc_refused = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None, body=long_body)
+            trunc_refused = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=True, body=long_body)
             self.assertFalse(trunc_refused["result"]["ready"])
             self.assertEqual(trunc_refused["calls"], ["fetch base"])
             self.assertIn(expected_msg, trunc_refused["result"]["handBack"])
@@ -3118,6 +3127,51 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         res = json.loads(run.stdout)
         self.assertTrue(res["ready"], res)
         self.assertIn(f"Clean head: {self.head()} from ", (self.fake / "body.md").read_text())
+
+    def test_pre_fix_judge_descopes_rejects_and_triggers_redesign(self) -> None:
+        bug1 = {"severity": "P1", "correctness": True, "file": "a.go", "line": 1, "title": "real edge", "scenario": "s"}
+        bug2 = {"severity": "P1", "correctness": True, "file": "a.go", "line": 2, "title": "speculative", "scenario": "s"}
+        # Judge descopes C1.1 and rejects C1.2 -> zero items reach fixer, PR is ready with no churn!
+        settled = self.run_workflow(
+            [[]], codex={"1": [bug1, bug2]},
+            judge={"case_action": "proceed", "verdicts": [
+                {"id": "C1.1", "verdict": "descope", "reason": "rare edge for follow-up"},
+                {"id": "C1.2", "verdict": "not-real", "reason": "contradicts non-goal"},
+            ]},
+        )
+        self.assertTrue(settled["result"]["ready"], settled["result"])
+        self.assertNotIn("fixer r1", settled["calls"])
+        self.assertTrue(any("C1.1" in f for f in settled["result"]["followUps"]))
+        self.assertTrue(any("C1.2" in r for r in settled["result"]["rejected"]))
+
+        # Judge calls redesign -> stops immediately without launching fixer!
+        redesign = self.run_workflow(
+            [[]], codex={"1": [bug1]},
+            judge={"case_action": "redesign", "verdicts": [{"id": "C1.1", "verdict": "redesign", "reason": "over-abstracted"}]},
+        )
+        self.assertFalse(redesign["result"]["ready"])
+        self.assertIn("redesign", redesign["result"]["handBack"])
+        self.assertNotIn("fixer r1", redesign["calls"])
+
+    def test_draft_size_stop_pauses_before_review(self) -> None:
+        # Draft exceeding 800 gross & 300 net stops BEFORE spending a review!
+        big_base = self.size_repo(extra=850)
+        stopped_draft = self.run_workflow([[]], base=big_base)
+        self.assertFalse(stopped_draft["result"]["ready"])
+        self.assertIn("size stop:", stopped_draft["result"]["handBack"])
+        self.assertNotIn("codex r1", stopped_draft["calls"])
+
+    def test_fixer_growth_stop_pauses_before_publishing(self) -> None:
+        # Fixer growing diff by >+200 gross (with net > 250) pauses BEFORE publishing!
+        small_base = self.size_repo(extra=100)
+        bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
+        stopped_growth = self.run_workflow(
+            [[]], base=small_base, codex={"1": [bug]},
+            fixers={"fixer r1": {"commit": True, "grow": 260, "dispositions": [disp("C1.1", "fixed", test="t")]}},
+        )
+        self.assertFalse(stopped_growth["result"]["ready"])
+        self.assertIn("growth stop:", stopped_growth["result"]["handBack"])
+        self.assertNotIn("publish 1", stopped_growth["calls"])
 
 
 if __name__ == "__main__":

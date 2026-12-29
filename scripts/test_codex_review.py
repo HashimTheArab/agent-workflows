@@ -346,7 +346,7 @@ echo "$c"'''))
         self.assertEqual(self.review().returncode, 0)
         checkout = self.tmp / "checkout"
         (checkout / "scripts").mkdir(parents=True)
-        for f in ("codex-review.js", "t3-delegate.js"):
+        for f in ("codex-review.js", "t3-delegate.js", "policy.js"):
             shutil.copy(SCRIPT.parent / f, checkout / "scripts")
         manifest = json.loads((SCRIPT.parents[1] / "models.json").read_text())
         roles = manifest["roles"]
@@ -923,10 +923,10 @@ exec {real} "$@"
     def test_leaving_the_small_path_keeps_the_rounds_used(self) -> None:
         self.answer([P2])
         self.review("--pr", "1")
-        (self.wt / "a.go").write_text("a\n" * 51)
+        (self.wt / "a.go").write_text("a\n" * 151)
         self.commit("grow")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ",
+        self.assertIn("Not small (151 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ",
                       (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n")
         self.commit("trim")
@@ -935,20 +935,20 @@ exec {real} "$@"
     def test_lines_outside_the_working_directory_count(self) -> None:
         (self.wt / "sub").mkdir()
         (self.wt / "sub" / "s.go").write_text("s\n")
-        (self.wt / "b.go").write_text("b\n" * 60)
+        (self.wt / "b.go").write_text("b\n" * 160)
         self.commit("outside")
         self.assertEqual(self.review("--pr", "1", cwd=self.wt / "sub").returncode, 0)
-        self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet from ", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (162 non-test lines): it needs converge-pr.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_correctness_requires_closure_instead_of_a_fresh_small_review(self) -> None:
-        self.answer([{**P3, "correctness": True, "title": "Reusing storage overwrites retained output"}, P3])
+        self.answer([{**P2, "severity": "P1", "correctness": True, "title": "Reusing storage overwrites retained output"}, P3])
         result = self.review("--pr", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["counted"], 1)
         self.assertFalse(payload["risky"])
         body = (self.fake / "body.md").read_text()
-        self.assertIn("[P3] [correctness] Reusing storage overwrites retained output", body)
+        self.assertIn("[P1] [correctness] Reusing storage overwrites retained output", body)
         self.assertIn("it needs converge-pr", body)
         self.assertNotIn("Rounds used:", body)
         self.assertIn("Clean head: none yet", body)
@@ -959,15 +959,15 @@ exec {real} "$@"
         # A zero-round converge-pr handoff with a workflow-formatted correctness finding also blocks standalone review.
         wf_body = (
             "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
-            "Rounds used: 0 of 3. Handed back: failed: codex r1 after rewrite\nClean head: none yet\n\n"
-            "**Remaining, not fixed here:**\n- C1a.1 P3 a.go:2: [correctness] overlap\n"
+            "Rounds used: 0 of 2. Handed back: failed: codex r1 after rewrite\nClean head: none yet\n\n"
+            "**Remaining, not fixed here:**\n- C1a.1 P1 a.go:2: [correctness] overlap\n"
             "<!-- converge-pr:review:end -->\n"
         )
         (self.fake / "body.md").write_text(wf_body)
         self.answer([])
         refused = self.review("--pr", "1")
         self.assertEqual(refused.returncode, 2)
-        self.assertIn("C1a.1 P3 a.go:2: &#91;correctness&#93; overlap | Open |", json.loads(refused.stdout)["handoff"])
+        self.assertIn("C1a.1 P1 a.go:2: &#91;correctness&#93; overlap | Open |", json.loads(refused.stdout)["handoff"])
         self.assertEqual((self.fake / "body.md").read_text(), wf_body)
 
     def test_correctness_still_blocks_on_the_last_small_review(self) -> None:
@@ -975,7 +975,8 @@ exec {real} "$@"
         self.review("--pr", "1")
         (self.wt / "a.go").write_text("fixed\n")
         self.commit("fix")
-        self.answer([{**P3, "correctness": True}])
+        # Advisory P3 does not block even with correctness=true; blocking P1 does.
+        self.answer([{**P2, "severity": "P1", "correctness": True}])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
 
@@ -1005,17 +1006,17 @@ exec {real} "$@"
         self.assertIn(f"Not small (1 non-test lines; concurrency Clean head: owner-accepted {head}): it needs converge-pr.\nClean head: none yet from ", body)
         self.assertFalse(check(body, head, [self.base], str(self.wt))[0])
         self.assertNotIn("Rounds used", body)
-        # Tests are not counted; 51 other lines are.
+        # Tests are not counted; 151 other lines are.
         (self.wt / "test_a.py").write_text("t\n" * 200)
-        (self.wt / "a.go").write_text("a\n" * 50)
+        (self.wt / "a.go").write_text("a\n" * 150)
         head = self.commit("small with tests")
         self.answer([])
         self.review("--pr", "1")
         self.assertIn(f"Clean head: {head} from ", (self.fake / "body.md").read_text())
-        (self.wt / "a.go").write_text("a\n" * 51)
+        (self.wt / "a.go").write_text("a\n" * 151)
         self.commit("large")
         self.review("--pr", "1")
-        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (151 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
         # A local base with an unpublished commit that is part of the PR would hide it from the review.

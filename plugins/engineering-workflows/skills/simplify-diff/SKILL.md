@@ -17,7 +17,7 @@ places that only repeat what another place already owns.
 - Each piece of state, type, lock, layer, option or parameter stays only if a done line fails without it in a case
   someone realistically hits. Fail-loud checks, input validation, idempotency and bounded reads stay.
 - Return the verdict (size justified or not), the estimate, the main weight drivers and what the smaller version
-  gives up. Treat the estimate as advice. Never trigger a rewrite from size alone.
+  gives up. Never trigger an automatic rewrite from line count alone; pause and hand back to the owner.
 
 ## Method
 
