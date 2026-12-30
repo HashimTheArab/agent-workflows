@@ -1674,10 +1674,10 @@ console.log(JSON.stringify({{
         self.assertEqual(out["none"]["roles"]["execute"], "opus")
         self.assertTrue(out["neonOpus"]["active"])
         self.assertEqual(out["neonOpus"]["error"], "")
-        self.assertEqual(out["neonOpus"]["roles"]["execute"], "sol")
+        self.assertEqual(out["neonOpus"]["roles"]["execute"], "opus")
         self.assertEqual(out["neonOpus"]["roles"]["reviewPrimary"], "opus")
         self.assertEqual(out["neonOpus"]["roles"]["reviewRisky"], "astra")
-        self.assertEqual(out["neonOpus"]["roles"]["judge"], "opus")
+        self.assertEqual(out["neonOpus"]["roles"]["judge"], "astra")
         self.assertEqual(out["fromEnv"]["name"], "neon-opus")
         self.assertEqual(out["overrideEnv"]["name"], "neon-lead")
         self.assertEqual(out["overrideEnv"]["roles"]["execute"], "opus")
@@ -1724,9 +1724,10 @@ console.log(JSON.stringify({{
         self.assertEqual(len(primary_calls), 1, calls1)
         self.assertEqual(primary_calls[0]["target"]["model"], RISKY["id"])
         self.assertEqual(by_title1["converge-pr: deep review r1"], ("codexProxy", LAST["id"], "review"))
-        self.assertEqual(by_title1["converge-pr: fixer r1"], ("codexProxy", PRIMARY["id"], "implementation"))
-        self.assertEqual(by_title1["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
-        self.assertEqual(by_title1["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))
+        self.assertEqual(by_title1["converge-pr: judge r1"], ("codexProxy", LAST["id"], "review"))
+        self.assertEqual(by_title1["converge-pr: fixer r1"], ("claudeProxy", RISKY["id"], "implementation"))
+        self.assertEqual(by_title1["converge-pr: closure r1"], ("codexProxy", LAST["id"], "review"))
+        self.assertEqual(by_title1["converge-pr: arbiter C1.2"], ("codexProxy", LAST["id"], "review"))
 
         # 2) Explicit deep: false under neon-opus runs only primary Opus review (no deep review).
         (self.fake / "body.md").write_text("Intro\n")
@@ -1811,7 +1812,7 @@ console.log(JSON.stringify({{
         self.assertIn("unknown profile", r7.stderr)
         self.assertEqual(self.t3_calls(), [])
 
-        # 7) Under neon-opus, execute runs Codex Sol (cross-family from Opus primary); verify fallback and host-mode policy filtering.
+        # 7) Under neon-opus, execute runs Opus while judge/closure run Astra (cross-family from Opus primary); verify host-mode policy filtering.
         (self.fake / "body.md").write_text("Intro\n")
         (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
         (self.fake / "seq").unlink(missing_ok=True)
@@ -1821,7 +1822,7 @@ console.log(JSON.stringify({{
         ]
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "fix").touch()
-        # task-1 primary (Opus), task-2 judge (Opus), task-3 fixer (Sol, cross-family!), task-4 closure (Opus).
+        # task-1 primary (Opus), task-2 judge (Astra, cross-family!), task-3 fixer (Opus), task-4 closure (Astra).
         (self.fake / "answer-task-2.json").write_text(json.dumps({
             "case_action": "proceed", "verdicts": [{"id": "C1.1", "verdict": "fix", "reason": "ok"}],
         }))
@@ -1844,7 +1845,9 @@ console.log(JSON.stringify({{
         # C1.2 (faults: 2) must be preserved through host.readJson and filtered out as follow-up before judge/fixer!
         self.assertTrue(any("C1.2" in f for f in out8["followUps"]), out8["followUps"])
         fixer_models = [c["target"]["model"] for c in self.t3_calls() if c["title"] == "converge-pr: fixer r1"]
-        self.assertEqual(fixer_models, [PRIMARY["id"]])
+        self.assertEqual(fixer_models, [RISKY["id"]])
+        judge_models = [c["target"]["model"] for c in self.t3_calls() if c["title"] == "converge-pr: judge r1"]
+        self.assertEqual(judge_models, [LAST["id"]])
 
         # 8) Checkpoint identity includes profile: resuming an interrupted neon-opus run without neon-opus fails closed.
         (self.fake / "body.md").write_text("Intro\n")

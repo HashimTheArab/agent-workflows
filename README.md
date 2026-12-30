@@ -40,22 +40,22 @@ The commands work without a marketplace install.
 
 Investigations stay solo. Code changes follow four steps:
 
-1. **Cut:** Pick the component that already owns the data, then write at most five outcome-based done lines (and an optional size budget) before editing. Only the owner settles product decisions; a PR under review takes no new behavior.
-2. **Build:** Implement the smallest change that meets the done lines, with a test that fails on the old code and passes on the new.
-3. **Review:** Run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) for one independent review against the requested outcomes, with up to three rounds per PR when findings stay open. Explicit `deep: true` or unresolved prior P0/P1 findings add a second opinion.
-4. **Verify and record:** P0/P1 findings get up to two locally verified fix attempts before pushing, with automatic recovery for transient reviewer or push failures; P2/P3 findings stay advisory follow-ups. The workflow reads review bots once on the final head (settling open findings with independent verification or arbitration for P0/P1), checks required CI, and writes the findings and `Clean head:` record into the PR body.
+1. **Cut:** Pick the component that already owns the data, then freeze a Problem Contract (at most five outcome-based done lines, explicit `nonGoals`, and owned files) before editing. Only the owner settles product decisions; a PR under review takes no new behavior.
+2. **Build:** Implement the smallest change that meets the contract, with a regression test that fails on the old code and passes on the new.
+3. **Review & Judge:** Non-risky changes of at most 150 non-test lines use `codex-review --pr` (one review plus optional `--last` fix verify). Larger or risky changes run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) (up to two rounds per PR; pass `deep: true` on risky changes), with deterministic proof-first filtering, a single cross-family pre-fix judge, and mechanical size stops (`>800` gross / `>300` net draft, `>+200` gross / `>250` net review-fix growth).
+4. **Verify and record:** Judge-approved P0/P1 findings get up to two locally verified fix attempts before pushing, with automatic recovery for transient reviewer or push failures; P2/P3 findings stay advisory follow-ups. The workflow reads review bots once on the final head, checks required CI, and writes the findings and `Clean head:` record into the PR body.
 
 Both hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex runs [`scripts/converge-pr.js`](scripts/converge-pr.js) via the installed command below or `node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js`.
 
 | Role | Claude Code | Codex / T3 Code |
 | --- | --- | --- |
-| Fixes (`execute`) | Opus (`judge`) | Sol (`execute`) |
-| Extra review, closure, arbitration (`reviewRisky`, `judge`) | Opus (`judge`) | Opus via T3 (`judge`), Astra fallback outside T3 / on Claude usage limit |
+| Fixes (`execute`) | Opus (`judge`) | Opus via T3 (`execute`), Astra fallback outside T3 / on Claude usage limit |
+| Extra review, judge, closure, arbitration (`reviewRisky`, `judge`) | Opus (`judge`) | Opus via T3 (`judge`), Astra fallback outside T3 / on Claude usage limit |
 | Shell steps | Sonnet (`shell`) | Direct bash (Node) |
 | Independent review | Sol (`reviewPrimary`) | Sol (`reviewPrimary`) |
 | Independent review (usage-limit fallback) | Opus, then Astra if Opus also runs out (`reviewFallback`) | Opus, then Astra if Opus also runs out (`reviewFallback`) |
 
-[`models.json`](models.json) is the single source for model IDs, efforts, labels and roles. To upgrade a model, edit its entry there; the scripts and review records follow, and [`scripts/test_models.py`](scripts/test_models.py) fails if a model version appears in any other shipped file or a role uses a `banned` model. Claude Code's native workflow cannot read files, so it passes each model's `claudeAlias` and the test checks those against the manifest. The scripts read the review and execution roles (`execute` routes fixers to Sol while keeping `opus` and `neon` available for ops, browser, and CI tasks where Sol declines); `plan`, `panel` and `coordinatorDefault` guide agents that choose models themselves. The coordinator defaults to whichever host runs the work. Opt-in profiles in `models.json` (`neon-lead` for Gemini Neon coordination with Sol execution; `neon-opus` for Gemini Neon coordination, Opus builders/judges, and automatic parallel blind Opus + Astra PR reviews) can be selected with `"profile": "neon-opus"`, `--profile neon-opus`, or `AGENT_WORKFLOWS_PROFILE=neon-opus` (an explicit argument overrides the env var).
+[`models.json`](models.json) is the single source for model IDs, efforts, labels and roles. To upgrade a model, edit its entry there; the scripts and review records follow, and [`scripts/test_models.py`](scripts/test_models.py) fails if a model version appears in any other shipped file, a role uses a `banned` model, or `reviewRisky`/`judge` shares a family with `reviewPrimary`. Claude Code's native workflow cannot read files, so it passes each model's `claudeAlias` and the test checks those against the manifest. The coordinator defaults to whichever host runs the work. Opt-in profiles in `models.json` (`neon-lead` for Gemini Neon coordination; `neon-opus` for Gemini Neon coordination, Opus primary review & fixes, and Astra pre-fix judge & deep review via the Codex/T3 launcher) can be selected with `"profile": "neon-opus"`, `--profile neon-opus`, or `AGENT_WORKFLOWS_PROFILE=neon-opus` (an explicit argument overrides the env var).
 
 In Codex, pass the workflow arguments as JSON on stdin from a clean, pushed PR worktree with a trusted gate command (replace the sample values for your change):
 
@@ -69,7 +69,7 @@ When the extra review should use Opus if available, run the Codex launcher with 
 
 To restrict a run to specific `models.json` keys or IDs, pass `"models": ["opus"]` (or `"sol,opus"`) or export `AGENT_WORKFLOWS_ALLOWED_MODELS=opus`. When both are set, their intersection applies so a workflow call can narrow a session lock but never widen it. Allowlists always take precedence over any active `profile`: roles reroute within the allowlist, refuse every other model (in T3 Code, on standalone CLIs, and on reported `executedModel`), and never fall back outside it; when locked to one model, `deep: true` runs a second fresh context on that model. Non-Codex models in the Codex launcher require T3 Code; native Claude Code requires Opus (use the Codex/T3 launcher for `neon-opus` dual review or non-Opus locks) and cannot read env before its first step, so pass `models` and `profile` there.
 
-See [`delivery-loop/SKILL.md#review`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#review) for arguments, review selection, finding dispositions, and publication rules.
+See [`delivery-loop/SKILL.md`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md#3-review--judge-single-discovery--delta-verify) for arguments, review selection, finding dispositions, and publication rules.
 
 ## Skills
 
@@ -78,6 +78,7 @@ Skills stay short and avoid restating what the host already does well.
 | Skill | What it does | Evals |
 | --- | --- | --- |
 | [`delivery-loop`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md) | Cut, build, independently review, and verify a code PR against requested outcomes. | [Solo vs loop (6 Click tasks)](evals/solo-vs-loop/README.md), [18 merged PRs](evals/delivery-loop/README.md) (earlier multi-round workflow) |
+| [`blast-radius`](plugins/engineering-workflows/skills/blast-radius/SKILL.md) | Map the one safety fact and apply the 5-rung proof ladder before risky edits or reviews. | — |
 | [`advisory-panel`](plugins/engineering-workflows/skills/advisory-panel/SKILL.md) | Consult a read-only 3-model advisory panel before architecture, design, sequencing, or non-obvious coding decisions, with evidence-based coordinator synthesis and blind PR review handoff. | — |
 | [`simplify-diff`](plugins/engineering-workflows/skills/simplify-diff/SKILL.md) | Find the smallest correct version of an overgrown diff on request. | [12 paired Claude Code edits](evals/simplify-diff/README.md) |
 | [`best-practice-research`](plugins/engineering-workflows/skills/best-practice-research/SKILL.md) | Answer version-sensitive questions from primary sources, or run a multi-model panel on industry practice and settle on one recommendation. | — |

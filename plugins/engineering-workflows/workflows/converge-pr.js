@@ -1194,10 +1194,19 @@ Return case_action and exactly one verdict per candidate finding ID.`, 'judge r1
       history.push(`Pre-fix judge requested redesign: ${redesignReason || jv.verdicts.find((v) => v.verdict === 'redesign')?.reason || 'disproportionate design'}`)
       return finish(await result({ handBack: 'pre-fix judge requested redesign: simplify or rescope with the owner' }))
     }
+    const descopedP0 = carried.filter((f) => f.severity === 'P0' && vMap.get(f.id)?.verdict === 'descope')
+    if (descopedP0.length) {
+      for (const f of descopedP0) {
+        const reason = vMap.get(f.id).reason
+        history.push(`Pre-fix judge descoped P0 ${f.id}: ${reason}`)
+        record(f, 'Open', `Pre-fix judge recommended descoping P0 (owner decision required): ${reason}`)
+      }
+      return finish(await result({ handBack: `pre-fix judge descoped P0 finding(s) (${descopedP0.map((f) => f.id).join(', ')}): owner decision required before fixing or shipping` }))
+    }
     const kept = []
     for (const f of carried) {
       const v = vMap.get(f.id)
-      if (v.verdict === 'fix' || (v.verdict === 'descope' && f.severity === 'P0')) {
+      if (v.verdict === 'fix') {
         kept.push(f)
       } else if (v.verdict === 'descope') {
         followUps.push(`${brief(f)}: ${v.reason}`)

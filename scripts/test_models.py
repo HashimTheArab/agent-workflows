@@ -79,23 +79,17 @@ class ModelsManifestTest(unittest.TestCase):
             self.assertIsNotNone(found, const)
             self.assertEqual(found.groups(), (m["claudeAlias"], m["effort"]), const)
 
-    def test_default_fixer_and_primary_reviewer_use_distinct_families(self) -> None:
-        exec_model = MANIFEST["models"][MANIFEST["roles"]["execute"]]
-        rev_model = MANIFEST["models"][MANIFEST["roles"]["reviewPrimary"]]
-        self.assertNotEqual(exec_model["driver"], rev_model["driver"])
-        for name, profile in MANIFEST.get("profiles", {}).items():
-            eff_exec = MANIFEST["models"][profile.get("execute", MANIFEST["roles"]["execute"])]
-            eff_rev = MANIFEST["models"][profile.get("reviewPrimary", MANIFEST["roles"]["reviewPrimary"])]
-            self.assertNotEqual(eff_exec["driver"], eff_rev["driver"], f"profile {name} shares fixer/reviewer family")
-
-    def test_neon_opus_profile_defines_distinct_dual_review_roles(self) -> None:
-        profile = MANIFEST["profiles"]["neon-opus"]
-        self.assertEqual(profile["coordinator"], "neon")
-        self.assertEqual(profile["execute"], "sol")
-        self.assertEqual(profile["reviewPrimary"], "opus")
-        self.assertEqual(profile["reviewRisky"], "astra")
-        self.assertEqual(profile["judge"], "opus")
-        self.assertNotEqual(profile["reviewPrimary"], profile["reviewRisky"])
+    def test_judge_and_deep_reviewer_differ_from_primary_reviewer_family(self) -> None:
+        configs = {"default": MANIFEST["roles"], **{
+            f"profiles.{name}": {**MANIFEST["roles"], **profile}
+            for name, profile in MANIFEST.get("profiles", {}).items()
+        }}
+        for label, roles in configs.items():
+            primary_driver = MANIFEST["models"][roles["reviewPrimary"]]["driver"]
+            risky_driver = MANIFEST["models"][roles["reviewRisky"]]["driver"]
+            judge_driver = MANIFEST["models"][roles["judge"]]["driver"]
+            self.assertNotEqual(primary_driver, risky_driver, f"{label}: deep review shares family with primary review")
+            self.assertNotEqual(primary_driver, judge_driver, f"{label}: pre-fix judge shares family with primary review")
 
 
 if __name__ == "__main__":

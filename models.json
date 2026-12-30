@@ -21,10 +21,10 @@
     "neon-lead": { "coordinator": "neon", "backfillEfficiency": "neon" },
     "neon-opus": {
       "coordinator": "neon",
-      "execute": "sol",
+      "execute": "opus",
       "reviewPrimary": "opus",
       "reviewRisky": "astra",
-      "judge": "opus"
+      "judge": "astra"
     }
   },
   "banned": ["fable", "haiku"]
