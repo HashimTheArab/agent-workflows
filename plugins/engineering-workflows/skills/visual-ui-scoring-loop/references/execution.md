@@ -86,8 +86,9 @@ request ref for the same reason. Exclude any tracked scoreboards, review notes o
     grep -Ei '#[0-9a-f]{3,8}([^0-9a-z_-]|$)|(rgb|hsl|hwb|lab|lch|oklab|oklch)a?\(|(margin|padding|gap|inset|top|right|bottom|left)[a-z-]*["'"'"']?:([^;}]*[^a-z0-9_-])?-?[0-9.]+(px|r?em)|-\[-?[0-9.]+(px|r?em)\]'
   ```
 
-- `models.json` sits at the root of the marketplace checkout: `~/.claude/plugins/marketplaces/hashim-workflows` or
-  `~/.codex/.tmp/marketplaces/hashim-workflows`. Without it, use Opus, Astra and Gemini Neon.
+- `models.json` sits at the root of the marketplace checkout: `~/.claude/plugins/marketplaces/hashim-workflows` in
+  Claude Code, `~/.codex/.tmp/marketplaces/hashim-workflows` in Codex, `~/.omp/plugins/cache/marketplaces/hashim-workflows`
+  in omp, or the checkout in OpenCode. Without it, use Opus, Astra and Gemini Neon.
 
 ## Native apps
 

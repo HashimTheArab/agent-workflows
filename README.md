@@ -1,6 +1,6 @@
 # Agent Workflows
 
-A capped delivery loop and eight specialist skills for coding agents, packaged as one plugin (`engineering-workflows`) for Claude Code and Codex. It keeps changes small, runs an independent review against the requested outcomes, and publishes only locally verified commits.
+A capped delivery loop and eight specialist skills for coding agents, packaged as one plugin (`engineering-workflows`) for Claude Code, Codex, oh-my-pi (`omp`), and OpenCode. It keeps changes small, runs an independent review against the requested outcomes, and publishes only locally verified commits.
 
 The plugin is content only: no hooks, MCP servers, daemons, or injected `AGENTS.md`/`CLAUDE.md`.
 
@@ -21,6 +21,35 @@ codex plugin add engineering-workflows@hashim-workflows
 ```
 
 Start a new session (or run `/reload-plugins` in Claude Code) after installing.
+
+### oh-my-pi (omp)
+
+```bash
+omp plugin marketplace add HashimTheArab/agent-workflows
+omp plugin install engineering-workflows@hashim-workflows
+```
+
+omp reads this repository's Claude Code marketplace catalog and plugin manifest. Start a new session or run `/reload` after installing.
+
+### OpenCode
+
+From a checkout, link the plugin's skills into OpenCode's global skills directory:
+
+```sh
+git clone https://github.com/HashimTheArab/agent-workflows
+cd agent-workflows
+./install.sh --opencode
+```
+
+Keep the checkout. Run `./install.sh --opencode --uninstall` from the same checkout to remove only its links. Alternatively, point OpenCode at the skills directory in `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "skills": ["/absolute/path/to/agent-workflows/plugins/engineering-workflows/skills"]
+}
+```
+
+Start a new session after installing.
 
 ### Standalone commands
 
@@ -45,7 +74,7 @@ Investigations stay solo. Code changes follow four steps:
 3. **Review & Judge:** Non-risky changes of at most 150 non-test lines use `codex-review --pr` (one review plus optional `--last` fix verify). Larger or risky changes run [`converge-pr`](plugins/engineering-workflows/workflows/converge-pr.js) (up to two rounds per PR; pass `deep: true` on risky changes), with deterministic proof-first filtering, a single cross-family pre-fix judge, and mechanical size stops (`>800` gross / `>300` net draft, `>+200` gross / `>250` net review-fix growth).
 4. **Verify and record:** Judge-approved P0/P1 findings get up to two locally verified fix attempts before pushing, with automatic recovery for transient reviewer or push failures; P2/P3 findings stay advisory follow-ups. The workflow reads review bots once on the final head, checks required CI, and writes the findings and `Clean head:` record into the PR body.
 
-Both hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex runs [`scripts/converge-pr.js`](scripts/converge-pr.js) via the installed command below or `node ~/.codex/.tmp/marketplaces/hashim-workflows/scripts/converge-pr.js`.
+All hosts run [the same workflow](plugins/engineering-workflows/workflows/converge-pr.js). Claude Code runs `converge-pr` natively; Codex, omp, and OpenCode run [`scripts/converge-pr.js`](scripts/converge-pr.js) via the installed command or `node <marketplace>/scripts/converge-pr.js` (`~/.codex/.tmp/marketplaces/hashim-workflows` in Codex, `~/.omp/plugins/cache/marketplaces/hashim-workflows` in omp, or the checkout in OpenCode).
 
 | Role | Claude Code | Codex / T3 Code |
 | --- | --- | --- |
@@ -55,9 +84,11 @@ Both hosts run [the same workflow](plugins/engineering-workflows/workflows/conve
 | Independent review | Sol (`reviewPrimary`) | Sol (`reviewPrimary`) |
 | Independent review (usage-limit fallback) | Opus, then Astra if Opus also runs out (`reviewFallback`) | Opus, then Astra if Opus also runs out (`reviewFallback`) |
 
+omp and OpenCode use the standalone script path (Codex CLI, with T3 Code when available).
+
 [`models.json`](models.json) is the single source for model IDs, efforts, labels and roles. To upgrade a model, edit its entry there; the scripts and review records follow, and [`scripts/test_models.py`](scripts/test_models.py) fails if a model version appears in any other shipped file, a role uses a `banned` model, or `reviewRisky`/`judge` shares a family with `reviewPrimary`. Claude Code's native workflow cannot read files, so it passes each model's `claudeAlias` and the test checks those against the manifest. The coordinator defaults to whichever host runs the work. Opt-in profiles in `models.json` (`neon-lead` for Gemini Neon coordination; `neon-opus` for Gemini Neon coordination, Opus primary review & fixes, and Astra pre-fix judge & deep review via the Codex/T3 launcher) can be selected with `"profile": "neon-opus"`, `--profile neon-opus`, or `AGENT_WORKFLOWS_PROFILE=neon-opus` (an explicit argument overrides the env var).
 
-In Codex, pass the workflow arguments as JSON on stdin from a clean, pushed PR worktree with a trusted gate command (replace the sample values for your change):
+In Codex, omp, and OpenCode, pass the workflow arguments as JSON on stdin from a clean, pushed PR worktree with a trusted gate command (replace the sample values for your change):
 
 ```bash
 jq -n --arg wt "$PWD" \
@@ -157,7 +188,7 @@ Keep these logs private and remove them when no longer needed.
 - [`scripts/codex-review.js`](scripts/codex-review.js) accepts `--done "..."` and requires it with `--pr <n>`.
 - After a PR already has a `Clean head: <sha> from <base>` and a small CI, lint or bot fix or a merge of the default branch into a PR that targets it moves `HEAD`, run `node scripts/codex-review.js <base> --since <clean head> --pr <n> --done "<outcomes>"`. For a base merge it reviews and counts only what the conflict resolution changed from Git's automatic merge; a plain merge needs no review. Clean deltas (`<=200` cumulative non-test lines from the original clean head, no P0/P1 blockers) advance `Clean head:` in place without spending the 2-blocker repair budget, including terminal verification of a fix after two blocker follow-ups. Unchanged trees after a blocker, larger cumulative deltas, rebases, merges into stacked PRs or of anything not on the base, retargets or a 3rd blocker-bearing follow-up leave `Clean head:` unadvanced.
 - For a design or approach check, start with `node scripts/codex-review.js <base> --approach --done "<brief>"` on a clean checkout when the host permits standalone reviewers. Include a proposed design in the brief or commit the change locally. The `reviewRisky` model (Opus) runs first. Only a structured Opus error reporting a usage limit sends the same brief to Astra. Each reviewer has five minutes by default, configurable with `--approach-timeout <seconds>`. A timeout, generic HTTP 429, log output or an unknown error leaves the check incomplete. Name the returned `reviewer` and summarize the `approach` outside the PR's review section. Keep any example review markers quoted. The independent review is still required.
-- Both hosts run `reviewPrimary` (Sol) first; `--opus-first` remains available for explicit Opus-first CLI runs (with Astra fallback on usage limit), and `--profile <name>` (or `AGENT_WORKFLOWS_PROFILE`) applies a `models.json` profile such as `neon-opus`. `--models <list>` (and `AGENT_WORKFLOWS_ALLOWED_MODELS`) restricts and reroutes reviews to the listed models with no fallback outside them, alone or with `--approach` or `--profile`.
+- Every host runs `reviewPrimary` (Sol) first; `--opus-first` remains available for explicit Opus-first CLI runs (with Astra fallback on usage limit), and `--profile <name>` (or `AGENT_WORKFLOWS_PROFILE`) applies a `models.json` profile such as `neon-opus`. `--models <list>` (and `AGENT_WORKFLOWS_ALLOWED_MODELS`) restricts and reroutes reviews to the listed models with no fallback outside them, alone or with `--approach` or `--profile`.
 - Exit `75` means the detached worker is still active. Repeat the same command to collect its output. The cache includes the outcomes.
 - Use `converge-pr` for delivery, including small PRs.
 

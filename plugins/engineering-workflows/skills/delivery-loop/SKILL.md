@@ -41,7 +41,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 
 ## 3. Review & Judge (Single Discovery + Delta Verify)
 
-Use the installed commands or `node <marketplace>/scripts/<command>.js` (`~/.codex/.tmp/marketplaces/hashim-workflows` in Codex, `~/.claude/plugins/marketplaces/hashim-workflows` in Claude Code). Its `models.json` alone sets every model, effort, and role.
+Use the installed commands or `node <marketplace>/scripts/<command>.js` (`~/.codex/.tmp/marketplaces/hashim-workflows` in Codex, `~/.claude/plugins/marketplaces/hashim-workflows` in Claude Code, `~/.omp/plugins/cache/marketplaces/hashim-workflows` in omp, or the checkout in OpenCode). Its `models.json` alone sets every model, effort, and role.
 
 - **Fast path (`<=150` non-test lines, non-risky):** run `codex-review <base> --pr <n> --done "<outcomes>" --non-goals "<nonGoals>"`. If clean, done. If blocking non-correctness findings exist, fix once and re-run with `--last --pr <n> --done "<outcomes>"` (correctness P0/P1 findings needing independent closure route to `converge-pr`).
 - **Full path (`>150` lines or risky):** run `converge-pr` (pass `nonGoals` alongside `done`, and `deep: true` on risky changes).
