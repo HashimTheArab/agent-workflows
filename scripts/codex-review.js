@@ -548,7 +548,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   if (o.approach) {
     const approach = r.approach.replace(/\r\n?/g, '\n').replace(/^[ \t]*(?:Clean head:|Rounds used:|Follow-ups used:|Resume:|<!-- (?:converge-pr:review|codex-review:history):)/gm, '> $&')
     console.log(JSON.stringify({ head, base, reviewer: label, approach }))
-  } else console.log(JSON.stringify({ head, base, since, model: review.model || activeModel.id, evidence: r.evidence, reviewer: label, risky: r.risky, risk: r.risk, counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
+  } else console.log(JSON.stringify({ head, base, since, model: review.model || activeModel.id, evidence: r.evidence, reviewer: label, risky: r.risky, risk: r.risk, design_verdict: r.design_verdict || 'keep', design_reason: r.design_reason || '', counted: r.findings.filter((f) => f.correctness || f.severity !== 'P3').length, findings: r.findings }))
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {
@@ -585,7 +585,7 @@ if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   if (running()) die(2, `another review is running in ${dir}`)
   for (const f of ['exit', 'exit.tmp', 'timed_out', 't3.active', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
-  const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(profile.active ? ['--profile', profile.name] : []), ...('--models' in o ? ['--models', o['--models']] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })
+  const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(nonGoals.length ? ['--non-goals', nonGoals.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(profile.active ? ['--profile', profile.name] : []), ...('--models' in o ? ['--models', o['--models']] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
   c.unref()
 }
@@ -695,7 +695,7 @@ if (o['--pr']) {
     // verification of a fix can still advance Clean head even after 2 prior blocker follow-ups.
     if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
     if (cleanLines.length > 1) die(2, 'ambiguous Clean head lines in the PR review section')
-    const blocks = v.findings.some((f) => f.severity === 'P0' || f.severity === 'P1')
+    const blocks = v.findings.some((f) => policy.isBlockingFinding(f))
     const capNotice = '\n> Blocker budget exhausted.'
     const capError = `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews and ${head.slice(0, 12)} still has blocking findings; the owner decides what runs next`
     if (old.includes(followUpBlock + capNotice)) die(2, capError)
@@ -767,13 +767,13 @@ if (o['--pr']) {
   const cleanBefore = prior?.[1] === head
   const changedDiff = prev === head && !since && prior?.[2] && prior[2] !== mergeBase
   const revoke = used >= 2 && prev === head && (cleanBefore || changedDiff)
-  if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; run converge-pr for another round' : '--last re-reviews a fixed head once, after this script\'s first review')
+  if ((used >= 2 && !revoke) || (o.last && !revoke && (used !== 1 || !prev || prev === head))) die(2, used >= 2 ? 'this PR used both small-change reviews; hand back to the owner' : '--last re-reviews a fixed head once, after this script\'s first review')
   const n = countLines(`${base}...${head}`)
   const needsClosure = v.findings.some((f) => f.correctness && policy.isBlockingFinding(f))
   const small = n <= SMALL_LINES && !v.risky && !needsClosure && v.design_verdict !== 'redesign'
-  // The re-review ends the small path: only policy-blocking P0/P1 findings keep the head unclean.
-  const blocks = o.last || revoke ? v.findings.some((f) => policy.isBlockingFinding(f)) : v.counted > 0
-  if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; run converge-pr for another round')
+  // Only policy-blocking P0/P1 findings keep the head unclean; P2/P3 and demoted risks remain advisory.
+  const blocks = v.findings.some((f) => policy.isBlockingFinding(f))
+  if (revoke && !(blocks || !small || changedDiff)) die(2, 'this PR used both small-change reviews; hand back to the owner')
   // A PR that leaves the small path keeps its count, so converge-pr continues from it instead of starting over.
   const why = v.design_verdict === 'redesign' ? `design_verdict=redesign (${String(v.design_reason || '').replace(/\s+/g, ' ').trim()})` : v.risky ? String(v.risk || '').replace(/\s+/g, ' ').trim() : needsClosure ? 'correctness needs independent verification' : ''
   const size = [!small && `Not small (${n} non-test lines${why ? `; ${why}` : ''}): it needs converge-pr.`, (small || used) && `Rounds used: ${again || revoke ? used : used + 1} of 2.`, usedFollowUps && `Follow-ups used: ${usedFollowUps} of ${FOLLOWUP_MAX_ROUNDS}.`].filter(Boolean)

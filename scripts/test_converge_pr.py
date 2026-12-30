@@ -3103,7 +3103,7 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         with_p1 = [*seven[:5], {"severity": "P1", "correctness": True, "file": "bad.go", "line": 9, "title": "real bug", "scenario": "s"}, seven[6]]
         damaged = self.run_workflow(
             [[]], base="base", codex={"1": with_p1},
-            shell_replace={"read codex r1 findings 2": ['"title":"real bug"}', '"title":"real bug"']},
+            shell_replace={"read codex r1 findings 2": ['"detail":"s"}', '"detail":"s"']},
         )
         self.assertFalse(damaged["result"]["ready"])
         self.assertIn("out of sequence", damaged["result"]["handBack"])
@@ -3172,6 +3172,31 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         self.assertFalse(stopped_growth["result"]["ready"])
         self.assertIn("growth stop:", stopped_growth["result"]["handBack"])
         self.assertNotIn("publish 1", stopped_growth["calls"])
+
+    def test_draft_size_stop_preserves_prior_open_risks(self) -> None:
+        # Pre-review size stop must NOT overwrite prior unresolved P1 findings in PR body.
+        big_base = self.size_repo(extra=850)
+        prior_body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            "Rounds used: 1 of 2. Handed back: findings still open\n"
+            "Clean head: none yet\n\n**Remaining, not fixed here:**\n"
+            "- C1.1 P1 a.go:1: [correctness] existing blocker\n"
+            "<!-- converge-pr:review:end -->\n"
+        )
+        stopped = self.run_workflow([[]], base=big_base, body=prior_body)
+        self.assertFalse(stopped["result"]["ready"])
+        self.assertFalse(stopped["result"].get("bodyWritten"))
+        self.assertIn("existing blocker", (self.fake / "body.md").read_text())
+
+    def test_judge_rejects_invalid_verdicts(self) -> None:
+        # Unknown judge verdict must fail closed, never silently approve as not-real.
+        bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
+        bad_judge = self.run_workflow(
+            [[]], codex={"1": [bug]},
+            judge={"case_action": "proceed", "verdicts": [{"id": "C1.1", "verdict": "bogus", "reason": "nope"}]},
+        )
+        self.assertFalse(bad_judge["result"]["ready"])
+        self.assertIn("invalid verdict", bad_judge["result"]["handBack"])
 
 
 if __name__ == "__main__":

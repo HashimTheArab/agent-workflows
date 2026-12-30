@@ -706,13 +706,22 @@ exec {real} "$@"
         self.assertEqual(json.loads(retry.stdout)["handoff"], handoff)
         self.assertEqual((self.fake / "body.md").read_text(), saved)
 
-    def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
+    def test_pr_body_records_a_clean_head_only_when_nothing_blocks(self) -> None:
+        # Advisory P2 does not block readiness; blocking P1 does.
         self.answer([P2])
         head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet from ", body)
+        self.assertIn(f"Clean head: {head} from ", body)
+        # Blocking P1 keeps the head unclean; fixing it restores Clean head.
+        (self.wt / "a.go").write_text("p1\n")
+        head = self.commit("p1")
+        (self.fake / "body.md").write_text("Intro\n")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        body = (self.fake / "body.md").read_text()
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet from ", body)
         # The fix's review replaces the section; a P3 alone leaves the head clean.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -720,24 +729,26 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertEqual(body.count("<!-- converge-pr:review:start -->"), 1, body)
-        self.assertNotIn("[P2]", body)
+        self.assertNotIn("[P1]", body)
         self.assertIn(f"Clean head: {head} from ", body)
 
     def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:
-        self.answer([P2])
+        p1 = {**P2, "severity": "P1"}
+        self.answer([p1])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
-        # The re-review needs a fixed head: on the reviewed one it would turn the same P2 into a clean head.
+        # The re-review needs a fixed head: on the reviewed one it cannot run --last.
         first = (self.fake / "body.md").read_text()
         refused = self.review("--pr", "1", "--last")
         self.assertEqual(refused.returncode, 2)
-        self.assertEqual(json.loads(refused.stdout)["handoff"].count("P2 bug"), 1)
+        self.assertEqual(json.loads(refused.stdout)["handoff"].count("P1 bug"), 1)
         self.assertEqual((self.fake / "body.md").read_text(), first)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
+        self.answer([P2])
         last = self.review("--pr", "1", "--last")
         self.assertEqual(last.returncode, 0, last.stderr)
         handoff = json.loads(last.stdout)["handoff"]
-        self.assertIn("| Prior 1 P2 bug (a.go:3) |", handoff)
+        self.assertIn("| Prior 1 P1 bug (a.go:3) |", handoff)
         self.assertIn("| 1 P2 bug |", handoff)
         retry = self.review("--pr", "1")
         self.assertEqual(retry.returncode, 2)
@@ -803,7 +814,7 @@ exec {real} "$@"
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_late_blocker_can_revoke_a_clean_last_review(self) -> None:
-        self.answer([P2])
+        self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -846,7 +857,7 @@ exec {real} "$@"
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
-        self.answer([P2])
+        self.answer([{**P2, "severity": "P1"}])
         first = self.review("--pr", "1")
         self.assertEqual(first.returncode, 0, first.stderr)
         again = self.review("--pr", "1")
@@ -921,7 +932,7 @@ exec {real} "$@"
         self.assertEqual(handoff.count("| Open |"), 2)
 
     def test_leaving_the_small_path_keeps_the_rounds_used(self) -> None:
-        self.answer([P2])
+        self.answer([{**P2, "severity": "P1"}])
         self.review("--pr", "1")
         (self.wt / "a.go").write_text("a\n" * 151)
         self.commit("grow")
@@ -1650,6 +1661,34 @@ exec {real} "$@"
             self.assertTrue(any("api --hostname github.com repos/{owner}/{repo}/pulls/1" in c for c in ssh443_calls), ssh443_calls)
         finally:
             self.git("remote", "set-url", "origin", orig_url)
+
+    def test_non_goals_forwarded_to_detached_worker_and_redesign_blocks_small_clean_head(self) -> None:
+        # 1) --non-goals must reach the detached worker prompt and share one request directory.
+        self.answer([])
+        r = self.review("--non-goals", "NONGOAL-MARKER-42")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt_text = (self.fake / "prompt.txt").read_text() if (self.fake / "prompt.txt").exists() else ""
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        dirs = list((common / "codex-review").iterdir())
+        self.assertEqual(len(dirs), 1, f"parent and worker diverged into multiple dirs: {dirs}")
+        # Verify worker prompt file inside the single review dir includes the non-goal.
+        prompt_files = list(dirs[0].glob("*prompt*")) + ([self.fake / "prompt.txt"] if (self.fake / "prompt.txt").exists() else [])
+        combined = prompt_text + "\n".join(p.read_text() for p in prompt_files if p.exists())
+        self.assertIn("NONGOAL-MARKER-42", combined)
+
+        # 2) design_verdict=redesign with 0 findings must NOT write Clean head on --pr.
+        ans = json.loads((self.fake / "answer.json").read_text())
+        ans["design_verdict"] = "redesign"
+        ans["design_reason"] = "heavy state machine"
+        (self.fake / "answer.json").write_text(json.dumps(ans))
+        r2 = self.review("--pr", "1", "--done", "redesign check")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        v2 = json.loads(r2.stdout)
+        self.assertEqual(v2["design_verdict"], "redesign")
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("Not small", body)
+        self.assertIn("design_verdict=redesign", body)
+        self.assertIn("Clean head: none yet", body)
 
 
 if __name__ == "__main__":

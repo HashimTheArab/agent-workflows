@@ -21,7 +21,7 @@
     "neon-lead": { "coordinator": "neon", "backfillEfficiency": "neon" },
     "neon-opus": {
       "coordinator": "neon",
-      "execute": "opus",
+      "execute": "sol",
       "reviewPrimary": "opus",
       "reviewRisky": "astra",
       "judge": "opus"

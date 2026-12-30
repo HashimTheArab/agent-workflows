@@ -83,11 +83,15 @@ class ModelsManifestTest(unittest.TestCase):
         exec_model = MANIFEST["models"][MANIFEST["roles"]["execute"]]
         rev_model = MANIFEST["models"][MANIFEST["roles"]["reviewPrimary"]]
         self.assertNotEqual(exec_model["driver"], rev_model["driver"])
+        for name, profile in MANIFEST.get("profiles", {}).items():
+            eff_exec = MANIFEST["models"][profile.get("execute", MANIFEST["roles"]["execute"])]
+            eff_rev = MANIFEST["models"][profile.get("reviewPrimary", MANIFEST["roles"]["reviewPrimary"])]
+            self.assertNotEqual(eff_exec["driver"], eff_rev["driver"], f"profile {name} shares fixer/reviewer family")
 
     def test_neon_opus_profile_defines_distinct_dual_review_roles(self) -> None:
         profile = MANIFEST["profiles"]["neon-opus"]
         self.assertEqual(profile["coordinator"], "neon")
-        self.assertEqual(profile["execute"], "opus")
+        self.assertEqual(profile["execute"], "sol")
         self.assertEqual(profile["reviewPrimary"], "opus")
         self.assertEqual(profile["reviewRisky"], "astra")
         self.assertEqual(profile["judge"], "opus")

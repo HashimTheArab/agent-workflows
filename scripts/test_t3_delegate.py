@@ -1674,7 +1674,7 @@ console.log(JSON.stringify({{
         self.assertEqual(out["none"]["roles"]["execute"], "opus")
         self.assertTrue(out["neonOpus"]["active"])
         self.assertEqual(out["neonOpus"]["error"], "")
-        self.assertEqual(out["neonOpus"]["roles"]["execute"], "opus")
+        self.assertEqual(out["neonOpus"]["roles"]["execute"], "sol")
         self.assertEqual(out["neonOpus"]["roles"]["reviewPrimary"], "opus")
         self.assertEqual(out["neonOpus"]["roles"]["reviewRisky"], "astra")
         self.assertEqual(out["neonOpus"]["roles"]["judge"], "opus")
@@ -1724,7 +1724,7 @@ console.log(JSON.stringify({{
         self.assertEqual(len(primary_calls), 1, calls1)
         self.assertEqual(primary_calls[0]["target"]["model"], RISKY["id"])
         self.assertEqual(by_title1["converge-pr: deep review r1"], ("codexProxy", LAST["id"], "review"))
-        self.assertEqual(by_title1["converge-pr: fixer r1"], ("claudeProxy", RISKY["id"], "implementation"))
+        self.assertEqual(by_title1["converge-pr: fixer r1"], ("codexProxy", PRIMARY["id"], "implementation"))
         self.assertEqual(by_title1["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
         self.assertEqual(by_title1["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))
 
@@ -1811,35 +1811,40 @@ console.log(JSON.stringify({{
         self.assertIn("unknown profile", r7.stderr)
         self.assertEqual(self.t3_calls(), [])
 
-        # 7) Strict Claude usage limit on Opus execute (fixer) under neon-opus falls back cleanly to Astra.
+        # 7) Under neon-opus, execute runs Codex Sol (cross-family from Opus primary); verify fallback and host-mode policy filtering.
         (self.fake / "body.md").write_text("Intro\n")
         (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
         (self.fake / "seq").unlink(missing_ok=True)
-        answer["findings"] = [{"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"}]
+        answer["findings"] = [
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"},
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 2, "title": "compound fault", "scenario": "s", "faults": 2},
+        ]
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "fix").touch()
-        (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
-        # Because limit-RISKY is active, primary falls back to Astra (task-2), judge falls back to Astra (task-4), fixer falls back to Astra (task-6), closure falls back to Astra (task-8).
-        (self.fake / "answer-task-4.json").write_text(json.dumps({
+        # task-1 primary (Opus), task-2 judge (Opus), task-3 fixer (Sol, cross-family!), task-4 closure (Opus).
+        (self.fake / "answer-task-2.json").write_text(json.dumps({
             "case_action": "proceed", "verdicts": [{"id": "C1.1", "verdict": "fix", "reason": "ok"}],
         }))
-        (self.fake / "answer-task-6.json").write_text(json.dumps({
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
             "outcome": "done", "reason": "fixed", "head": "HEAD_SHA",
             "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""}],
         }))
-        (self.fake / "answer-task-8.json").write_text(json.dumps({
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
             "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
             "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
         }))
         r8 = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "profile": "neon-opus", "deep": False, "done": "neon opus fixer fallback"}),
+            input=json.dumps({**args, "profile": "neon-opus", "deep": False, "done": "neon opus cross family"}),
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
-        (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
         self.assertEqual(r8.returncode, 0, r8.stderr + r8.stdout)
+        out8 = json.loads(r8.stdout)
+        self.assertTrue(out8["ready"], out8)
+        # C1.2 (faults: 2) must be preserved through host.readJson and filtered out as follow-up before judge/fixer!
+        self.assertTrue(any("C1.2" in f for f in out8["followUps"]), out8["followUps"])
         fixer_models = [c["target"]["model"] for c in self.t3_calls() if c["title"] == "converge-pr: fixer r1"]
-        self.assertEqual(fixer_models, [RISKY["id"], LAST["id"]])
+        self.assertEqual(fixer_models, [PRIMARY["id"]])
 
         # 8) Checkpoint identity includes profile: resuming an interrupted neon-opus run without neon-opus fails closed.
         (self.fake / "body.md").write_text("Intro\n")
