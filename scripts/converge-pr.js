@@ -97,6 +97,7 @@ async function main() {
     if (res.ok) t3Caps = res.data
   }
   const executedModels = new Map()
+  const quotaFallbacks = []
   const resolveModelTarget = (m) => {
     if (!t3Caps || !m) return null
     const claude = m.driver === 'claudeAgent'
@@ -183,6 +184,7 @@ async function main() {
     primaryPreflight,
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
+    quotaFallbacks: () => [...quotaFallbacks],
     readJson,
     sh: runShell,
   }
@@ -308,6 +310,7 @@ async function main() {
             const untouched = initial !== null && wtState() === initial
             if (error.claudeLimited && hasFallback && !signaled && error.settled !== false && untouched) {
               console.error(`${label}: ${m.label} hit usage limit; falling back to ${entries[idx + 1].model.label}`)
+              quotaFallbacks.push(`${label}: ${m.label} -> ${entries[idx + 1].model.label} (usage limit)`)
               lastError = error
               fellBack = true
               break

@@ -319,6 +319,7 @@ const renderHandoff = (out, meta = {}) => {
   if (primaryReview) status.push(`Primary review: ${cell(primaryReview.reviewer)} at \`${primaryReview.head}\`, ${primaryReview.count} finding(s).`)
   else status.push('No independent review completed in this run.')
   if (extraRequested) status.push(deepReviewCount == null ? `Extra review: ${cell(deepReviewer)} did not complete.` : `Extra review: ${cell(deepReviewer)} at \`${primaryReview.head}\`, ${deepReviewCount} finding(s).`)
+  for (const fb of host?.quotaFallbacks?.() || []) status.push(`Quota fallback: ${cell(fb)}.`)
   for (const c of publishedCommits) status.push(`Published ${c.what}: \`${c.head}\` (verified by ${c.verifier}).`)
   if (candidate) status.push(candidate.uncertain ? `Local candidate: \`${candidate.head}\` (publication could not be confirmed; check local and remote heads).` : `Local unpushed candidate: \`${candidate.head}\` (not published to the PR).`)
   const head = meta.sha || out.reviewedHead
@@ -1167,7 +1168,7 @@ Candidate blocking findings: ${JSON.stringify(judgeInput)}
 Decide case_action ("redesign" if the diff disproportionately adds a heavy layer/state machine when targeted fixes on existing owners suffice, else "proceed").
 For each finding ID, assign ONE verdict with NO default bias:
 - "fix": real normal-operation defect (faults <= 1) breaking an outcome or causing real harm, fixable inside existing owners without adding a new file/persisted format/lock/layer.
-- "descope": real edge-case/rare-precondition/concurrency/new-architecture issue (non-P0) better handled in a follow-up PR or owner decision.
+- "descope": real edge-case/rare-precondition/concurrency/new-architecture issue (including an over-graded or non-goal P0, which pauses for an owner decision) better handled in a follow-up PR or owner decision.
 - "not-real": contradicts a non-goal, unrelated pre-existing, unreached, or unproven.
 - "redesign": requires redesigning the change rather than patching.
 Return case_action and exactly one verdict per candidate finding ID.`, 'judge r1', JUDGE_VERDICTS, 'Review', 'judge')
