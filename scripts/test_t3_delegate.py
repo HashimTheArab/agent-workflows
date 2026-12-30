@@ -1585,7 +1585,12 @@ t3.runTaskAsync({{
         }))
         r1 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
-        by_title = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in self.t3_calls()}
+        calls = self.t3_calls()
+        self.assertCountEqual(
+            [c["title"] for c in calls[3:]],
+            ["converge-pr: closure r1", "converge-pr: arbiter C1.2"],
+        )
+        by_title = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in calls}
         self.assertEqual(by_title["converge-pr: fixer r1"], ("claudeProxy", RISKY["id"], "implementation"))
         self.assertEqual(by_title["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
         self.assertEqual(by_title["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))
