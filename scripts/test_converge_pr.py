@@ -3162,11 +3162,17 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         self.assertNotIn("codex r1", stopped_draft["calls"])
 
     def test_fixer_growth_stop_pauses_before_publishing(self) -> None:
-        # Fixer growing diff by >+200 gross (with net > 250) pauses BEFORE publishing!
+        # Fixer growing diff by >+200 gross (with net > 250) pauses BEFORE publishing,
+        # even when a stale prior Draft line had a larger count!
         small_base = self.size_repo(extra=100)
         bug = {"severity": "P1", "correctness": True, "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
+        stale_body = (
+            "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
+            "Draft: 900 non-test lines (900 added, 0 deleted, 0 moved; 1 files).\n"
+            "Rounds used: 0 of 2.\nClean head: none yet\n<!-- converge-pr:review:end -->\n"
+        )
         stopped_growth = self.run_workflow(
-            [[]], base=small_base, codex={"1": [bug]},
+            [[]], base=small_base, body=stale_body, codex={"1": [bug]},
             fixers={"fixer r1": {"commit": True, "grow": 260, "dispositions": [disp("C1.1", "fixed", test="t")]}},
         )
         self.assertFalse(stopped_growth["result"]["ready"])

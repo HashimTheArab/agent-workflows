@@ -695,7 +695,7 @@ if (o['--pr']) {
     // verification of a fix can still advance Clean head even after 2 prior blocker follow-ups.
     if (!old) die(2, 'post-clean --since --pr requires an existing Clean head with a recorded merge base (from <sha>)')
     if (cleanLines.length > 1) die(2, 'ambiguous Clean head lines in the PR review section')
-    const blocks = v.findings.some((f) => policy.isBlockingFinding(f))
+    const blocks = v.design_verdict === 'redesign' || v.findings.some((f) => policy.isBlockingFinding(f))
     const capNotice = '\n> Blocker budget exhausted.'
     const capError = `this PR used all ${FOLLOWUP_MAX_ROUNDS} post-clean follow-up reviews and ${head.slice(0, 12)} still has blocking findings; the owner decides what runs next`
     if (old.includes(followUpBlock + capNotice)) die(2, capError)

@@ -109,8 +109,8 @@ const SIZE_LIMITS = {
   minNetForGrowth: positiveInt(A.minNetForGrowth, 250),
 }
 let ownerAccepted = false
-const checkSizeStop = (draftGross, finalGross, finalNet) => {
-  if (ownerAccepted) return ''
+const checkSizeStop = (draftGross, finalGross, finalNet, allowOwnerOverride = false) => {
+  if (allowOwnerOverride && ownerAccepted) return ''
   const { maxTotalGross: maxGross, maxTotalNet: maxNet, maxGrowthGross: maxGrowth, minNetForGrowth: minNetGrowth } = SIZE_LIMITS
   if (finalGross > maxGross && finalNet > maxNet) {
     return `size stop: non-test additions reached +${finalGross} (net ${finalNet >= 0 ? '+' : ''}${finalNet}), exceeding +${maxGross} gross / +${maxNet} net without owner-accepted`
@@ -485,7 +485,7 @@ const effectiveProfile = host ? host.profile : (PROFILE_ARG || nativeProfileName
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
 ownerAccepted = /^OWNER_ACCEPTED=1$/m.test(fetched.output)
 const initDraftMatch = fetched.output.match(/^INIT_DRAFT_ADDED=(\d+)$/m)
-const baselineDraftAdded = initDraftMatch ? Number(initDraftMatch[1]) : first.added
+let baselineDraftAdded = initDraftMatch ? Math.min(Number(initDraftMatch[1]), first.added) : first.added
 const spentFollowUps = fetched.output.match(/^FOLLOW_UPS=(.*\S)/m)?.[1]
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
 let round = prior + 1
@@ -515,7 +515,7 @@ const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test
 const remote = `p="$(gh api ${PR_API} --jq '[.head.sha, .base.ref] | join(" ")')" && m="$(gh api "${REPO_API}/compare/${encodeURIComponent(target)}...\${p%% *}?per_page=1" --jq .merge_base_commit.sha)" && echo "$p $m"`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save(count = roundsUsed) {
-  const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed: count, interrupted })
+  const data = JSON.stringify({ identity, saved, first, baselineDraftAdded, risks, priorAdvisory, roundsUsed: count, interrupted })
   // Bound each shell argument even after quoting. Keep partial writes outside the live checkpoint.
   const tmp = await sh('start checkpoint', `${checkpoint} && mktemp "$f.XXXXXXXX"`, 'Review')
   if (tmp.exitCode || !tmp.output.trim()) return
@@ -541,6 +541,9 @@ if (resume) {
     const state = JSON.parse(json)
     if (state.identity !== identity || state.roundsUsed !== prior) throw new Error()
     ;({ saved, first, risks } = state)
+    if (typeof state.baselineDraftAdded === 'number' && Number.isFinite(state.baselineDraftAdded)) {
+      baselineDraftAdded = Math.min(state.baselineDraftAdded, first.added)
+    }
     if (saved.primary) round = prior || 1 // already counted, except in a first round saved before 0.17 after the draft moved
     priorAdvisory = Array.isArray(state.priorAdvisory) ? state.priorAdvisory : []
     seedRisks()
@@ -660,7 +663,7 @@ Set design_verdict to "redesign" only if the diff disproportionately adds a heav
   }
 
   phase('Review')
-  const draftSizeStop = checkSizeStop(baselineDraftAdded, first.added, first.added - first.deleted)
+  const draftSizeStop = checkSizeStop(baselineDraftAdded, first.added, first.added - first.deleted, true)
   if (draftSizeStop) {
     history.push(`Draft: ${said(first)} — stopped before review (${draftSizeStop})`)
     return finish(await result({ handBack: draftSizeStop }))
@@ -1084,7 +1087,7 @@ Repair these defects without weakening checks, adding P2 complexity (state, time
         return { handBack: `failed: could not count candidate diff lines before publishing (${afterCount.output.slice(-300).trim() || `exit ${afterCount.exitCode}`})` }
       }
       const after = counted(afterCount.output, 'count candidate')
-      const growStop = checkSizeStop(baselineDraftAdded, after.added, after.added - after.deleted)
+      const growStop = checkSizeStop(baselineDraftAdded, after.added, after.added - after.deleted, false)
       if (growStop) {
         history.push(`Candidate ${head.slice(0, 12)}: ${said(after)} — stopped before publish (${growStop})`)
         return { handBack: growStop }
