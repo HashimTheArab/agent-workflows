@@ -85,9 +85,11 @@ const writePrBodyRest = (ref, bodyFile) => {
   })
 }
 const { setTimeout: sleep } = require('node:timers/promises')
-function acquire(file) {
+function acquire(file, mode = 'exclusive') {
   const lock = fs.openSync(file, 'a')
-  const held = spawnSync('perl', ['-MFcntl=:flock', '-e', 'flock(STDIN, LOCK_EX) or die "flock: $!\\n"'], { stdio: [lock, 'ignore', 'inherit'] })
+  const flags = mode === 'shared' ? 'LOCK_SH' : mode === 'tryExclusive' ? 'LOCK_EX | LOCK_NB' : 'LOCK_EX'
+  const held = spawnSync('perl', ['-MFcntl=:flock', '-e', `flock(STDIN, ${flags}) or do { exit 75 if $!{EWOULDBLOCK}; die "flock: $!\\n" }`], { stdio: [lock, 'ignore', 'inherit'] })
+  if (mode === 'tryExclusive' && held.status === 75) { fs.closeSync(lock); return null }
   if (held.status !== 0) die(2, `could not lock ${file}${held.error ? `: ${held.error.message}` : ''}`)
   return lock
 }
@@ -552,10 +554,11 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {
-;(async () => {
+;(async function collect(until = Date.now() + rawWait * 1000) {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
 const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify(chain.map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}${allowed.active ? ` allowed=${allowed.canonical}` : ''}${profile.active ? ` profile=${profile.name}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
+const stillRunning = () => die(75, `still running; run the same command again to keep waiting (log: ${at('log')})`)
 // One caller at a time decides whether to start the worker, so two never share its checkout and files. flock, held on
 // this process's descriptor after perl exits, is dropped by the kernel when the caller dies, so no lock goes stale.
 fs.mkdirSync(dir, { recursive: true })
@@ -581,15 +584,32 @@ if (fs.existsSync(at('unsettled'))) {
   if (!settled) die(2, `previous T3 review task ${pendingId || 'unknown'} in ${dir} has unconfirmed cancellation; retry once it settles`)
   fs.rmSync(at('unsettled'), { force: true })
 }
+let wakePoll
 if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
   if (running()) die(2, `another review is running in ${dir}`)
+  // A retry must not replace the result while an attached caller is still collecting it.
+  // The launch lock prevents new readers joining until we have started the next attempt.
+  if (read(at('pid'))) {
+    const previous = acquire(at('readers'), 'tryExclusive')
+    if (previous === null) {
+      fs.closeSync(lock)
+      const remaining = until - Date.now()
+      if (remaining <= 0) stillRunning()
+      await sleep(Math.min(100, remaining))
+      return collect(until)
+    }
+    fs.closeSync(previous)
+  }
   for (const f of ['exit', 'exit.tmp', 'timed_out', 't3.active', 'seen', 'out']) fs.rmSync(at(f), { force: true })
   fs.writeFileSync(at('key'), key)
   const c = spawn('sh', ['-c', 'd=$1; shift; trap ":" INT TERM; "$@" > "$d/out" 2> "$d/log"; echo $? > "$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"', 'sh', dir, process.execPath, __filename, base, '--now', head, ...(done.length ? ['--done', done.join('\n')] : []), ...(nonGoals.length ? ['--non-goals', nonGoals.join('\n')] : []), ...(o.approach ? ['--approach', '--approach-timeout', String(approachTimeout)] : o.opusFirst ? ['--opus-first'] : []), ...(profile.active ? ['--profile', profile.name] : []), ...('--models' in o ? ['--models', o['--models']] : []), ...(since ? ['--since', since] : []), ...(promptPriorBlockers.length ? ['--prior-blockers', JSON.stringify(promptPriorBlockers)] : [])], { cwd: root, detached: true, stdio: 'ignore' })
   fs.writeFileSync(at('pid'), String(c.pid))
+  // The shell publishes the exit file before exiting. Other callers still find it by polling.
+  c.once('exit', () => wakePoll?.())
   c.unref()
 }
 const worker = Number(read(at('pid')))
+const reader = acquire(at('readers'), 'shared')
 fs.closeSync(lock)
 if (t3.isAvailable() && worker > 1) {
   for (const sig of ['SIGINT', 'SIGTERM']) {
@@ -600,23 +620,30 @@ if (t3.isAvailable() && worker > 1) {
   }
 }
 const pollSteps = [250, 500, 1000, 2000]
-for (let poll = 0, until = Date.now() + rawWait * 1000; !read(at('exit')); poll++) {
+for (let poll = 0; !read(at('exit')); poll++) {
   if (poll > 0) {
     const rem = until - Date.now()
-    if (rem > 0) await sleep(Math.min(pollSteps[Math.min(poll - 1, pollSteps.length - 1)], rem))
+    if (rem > 0) await new Promise(resolve => {
+      const timer = setTimeout(resolve, Math.min(pollSteps[Math.min(poll - 1, pollSteps.length - 1)], rem))
+      wakePoll = () => { clearTimeout(timer); resolve() }
+    })
   }
   if (read(at('timed_out')) === '3') {
     fs.writeFileSync(at('seen'), 'yes')
     fs.rmSync(at('timed_out'), { force: true })
     die(3, read(at('log')).trim())
   }
-  if (!alive()) await sleep(1000) // the exit file lands just after the process ends
-  if (!alive() && !read(at('exit'))) fs.writeFileSync(at('exit'), '70')
-  else if (!read(at('exit')) && Date.now() > until) die(75, `still running; run the same command again to keep waiting (log: ${at('log')})`)
+  if (!alive()) {
+    if (read(at('exit'))) break
+    await sleep(1000) // allow a late exit file before reporting a crash
+    if (!alive() && !read(at('exit'))) fs.writeFileSync(at('exit'), '70')
+  }
+  if (Date.now() > until && !read(at('exit'))) stillRunning()
 }
 const code = Number(read(at('exit')))
 if (code !== 0) { fs.writeFileSync(at('seen'), 'yes'); die(code, `${read(at('out')).slice(-1500)}\n${read(at('log')).slice(-2500)}`) }
 const v = JSON.parse(read(at('out')))
+fs.closeSync(reader)
 if (!o.approach) v.model ??= models.get(v.reviewer)
 const out = JSON.stringify(v)
 if (o['--pr']) {
