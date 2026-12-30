@@ -2873,45 +2873,34 @@ exec {shutil.which("git")} "$@"
         self.assertFalse(bad["result"]["ready"])
         self.assertEqual(bad["calls"], ["fetch base"])
         self.assertIn("unknown profile", bad["result"]["handBack"])
-        # 2) neon-opus with deep omitted stays single-review (no automatic dual review); explicit deep: true refuses in native mode.
-        single_auto = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=None, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
-        self.assertTrue(single_auto["result"]["ready"], single_auto["result"])
-        self.assertNotIn("deep review r1", single_auto["calls"])
-        dual_refused = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=True)
-        self.assertFalse(dual_refused["result"]["ready"])
-        self.assertEqual(dual_refused["calls"], ["fetch base"])
-        self.assertIn("use the Codex/T3 launcher", dual_refused["result"]["handBack"])
-        # Same when set via AGENT_WORKFLOWS_PROFILE env var with explicit deep: true.
-        env_refused = self.run_workflow([[]], base="base", env_profile="neon-opus", deepReview=True)
-        self.assertFalse(env_refused["result"]["ready"])
-        self.assertEqual(env_refused["calls"], ["fetch base"])
-        self.assertIn("use the Codex/T3 launcher", env_refused["result"]["handBack"])
-        # 3) neon-opus with deep: false passes --profile neon-opus to codex-review and converges on Opus.
-        single = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=False, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
-        self.assertTrue(single["result"]["ready"], single["result"])
-        self.assertTrue(all("--profile neon-opus" in r for r in self.reviews()), self.reviews())
-        # 4) neon-opus + models: ["opus"] (single-model lock) + deep: true runs dual fresh Opus reviews cleanly in native mode.
+        # 2) neon-opus uses Astra for judge, so native Claude Code refuses before spending a round unless locked to Opus.
+        for kw in ({"profile": "neon-opus", "deepReview": None}, {"profile": "neon-opus", "deepReview": True}, {"env_profile": "neon-opus", "deepReview": True}, {"profile": "neon-opus", "deepReview": False}):
+            with self.subTest(kw=kw):
+                refused = self.run_workflow([[]], base="base", **kw)
+                self.assertFalse(refused["result"]["ready"])
+                self.assertEqual(refused["calls"], ["fetch base"])
+                self.assertIn("use the Codex/T3 launcher", refused["result"]["handBack"])
+        # 3) neon-opus + models: ["opus"] (single-model lock) + deep: true runs dual fresh Opus reviews cleanly in native mode.
         locked = self.run_workflow([[]], base="base", profile="neon-opus", models=["opus"], deepReview=True, reviewer=f"{RISKY['label']} ({RISKY['effort']})")
         self.assertTrue(locked["result"]["ready"], locked["result"])
         self.assertIn("deep review r1", locked["calls"])
         self.assertIn(f"Model lock ({RISKY['label']})", (self.fake / "body.md").read_text())
-        # 5) neon-lead keeps single-review default and passes --profile neon-lead.
+        # 4) neon-lead keeps single-review default and passes --profile neon-lead.
         (self.fake / "codex.log").unlink(missing_ok=True)
         lead = self.run_workflow([[]], base="base", profile="neon-lead", deepReview=None)
         self.assertTrue(lead["result"]["ready"], lead["result"])
         self.assertNotIn("deep review r1", lead["calls"])
         self.assertTrue(all("--profile neon-lead" in r for r in self.reviews()), self.reviews())
-        # 6) neon-opus with mixed allowlist + deep: true refuses before spending a round.
+        # 5) neon-opus with mixed allowlist + deep: true refuses before spending a round.
         for kw in ({"models": ["opus", "sol"]}, {"allowed": "sol,opus"}):
             with self.subTest(kw=kw):
                 mixed = self.run_workflow([[]], base="base", profile="neon-opus", deepReview=True, **kw)
                 self.assertFalse(mixed["result"]["ready"])
                 self.assertEqual(mixed["result"]["roundsUsed"], 0)
                 self.assertEqual(mixed["calls"], ["fetch base"])
-                self.assertIn("distinct second reviewer", mixed["result"]["handBack"])
-        # 7) Large prior P2 correctness rows never drop preflight profile markers silently:
-        # within the 6000-char tail they still trigger the profile refusal, and beyond it fetch base fails closed.
-        for count, expected_msg in ((28, "use the Codex/T3 launcher"), (35, "fetch base failed")):
+                self.assertIn("use the Codex/T3 launcher", mixed["result"]["handBack"])
+        # 6) Large prior P2 correctness rows never drop preflight profile markers silently.
+        for count, expected_msg in ((28, "use the Codex/T3 launcher"), (35, "use the Codex/T3 launcher")):
             long_prior = "\n".join(
                 f"- [P2] [correctness] Prior advisory {i:02d}: " + ("x" * 145)
                 for i in range(count)
@@ -2924,19 +2913,17 @@ exec {shutil.which("git")} "$@"
             self.assertFalse(trunc_refused["result"]["ready"])
             self.assertEqual(trunc_refused["calls"], ["fetch base"])
             self.assertIn(expected_msg, trunc_refused["result"]["handBack"])
-        # 8) Interrupted single-review neon-opus (deep: false) with open P1 resumes cleanly without triggering extra-review refusal.
+        # 7) Interrupted single-review neon-lead with open P1 resumes cleanly without triggering extra-review refusal.
         bug = {"correctness": True, "severity": "P1", "file": "a.go", "line": 1, "title": "bug", "scenario": "s"}
         interrupted = self.run_workflow(
-            [[]], base="base", profile="neon-opus", deepReview=False,
-            reviewer=f"{RISKY['label']} ({RISKY['effort']})",
+            [[]], base="base", profile="neon-lead", deepReview=False,
             codex={"1": [bug]}, nulls=["fixer r1"],
         )
         self.assertFalse(interrupted["result"]["ready"])
         self.assertTrue(interrupted["result"].get("resume"), interrupted["result"])
         resumed = self.run_workflow(
-            [[]], base="base", profile="neon-opus", deepReview=False,
+            [[]], base="base", profile="neon-lead", deepReview=False,
             body=(self.fake / "body.md").read_text(),
-            reviewer=f"{RISKY['label']} ({RISKY['effort']})",
             codex={"1": [bug]},
             fixers={"fixer r1": {"commit": True, "dispositions": [disp("C1.1", "fixed", test="t")]}},
         )
@@ -3203,6 +3190,16 @@ Path(arg("-o")).write_text(json.dumps({"head": head, "risky": False, "risk": "no
         )
         self.assertFalse(bad_judge["result"]["ready"])
         self.assertIn("invalid verdict", bad_judge["result"]["handBack"])
+
+    def test_p0_descope_hands_back_to_owner_without_running_fixer(self) -> None:
+        p0 = {"severity": "P0", "correctness": True, "file": "a.go", "line": 1, "title": "needs new journal format", "scenario": "s"}
+        handed = self.run_workflow(
+            [[]], codex={"1": [p0]},
+            judge={"case_action": "proceed", "verdicts": [{"id": "C1.1", "verdict": "descope", "reason": "requires new persisted format (non-goal)"}]},
+        )
+        self.assertFalse(handed["result"]["ready"])
+        self.assertIn("descoped P0", handed["result"]["handBack"])
+        self.assertNotIn("fixer r1", handed["calls"])
 
 
 if __name__ == "__main__":

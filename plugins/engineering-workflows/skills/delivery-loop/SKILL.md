@@ -18,7 +18,7 @@ These lines are synced into repo `AGENTS.md` files by `scripts/agents_block.py`.
 - Hard mechanical stops (pause and hand back to the owner; never auto-rewrite): gross non-test additions grow `>+200` after draft (with net `>250`), total gross non-test additions exceed `800` (with net `>300`) without `owner-accepted`, or a judge flags `redesign`.
 - Findings use the fact-grounded schema (`origin`, `faults`, `evidence_rung`, `contradicts_non_goal`, `adds`). Code blocks only `P0/P1` findings that are `introduced`, `newly-reached`, or `breaks-outcome`, need `<=1` fault, reach rung `>=3` (real trace or run), and do not contradict `nonGoals` (`nonGoals` scope out unrequested/pre-existing behavior, never an introduced defect). P2/P3 findings are advisory follow-ups; optional P2 fixes add no new state, timers, flags, or layers.
 - Attack the premise: at most 2 review rounds per PR. If a fix causes a new P0/P1, revert the fix instead of stacking patches, and escalate for redesign. Never weaken tests or undo frozen outcomes to satisfy review.
-- One role map on every host: fixer family must differ from reviewer family. Second-family review runs only on explicit `deep: true` (required for risky changes), never blindly from a profile. Never swap reviewer family mid-PR on quota; stop and report.
+- Cross model families where judgment counts: deep review (`deep: true`, required on risky changes) and the pre-fix judge use a different model family from the primary reviewer; fresh context suffices for fixers and closure. Report any quota fallback in the handoff and stop when no permitted route remains.
 - Only review tooling writes `Clean head`; only the owner writes `owner-accepted` or authorizes merges, force-pushes, deploys, and spending. Read advisory bots once on the final head without auto-editing code.
 - Before handoff, report **Independent reviewer status** (reviewer, SHA, blocking/dropped counts, judge decisions, CI, and Review record) and end the PR body with `Built by`.
 <!-- agents-block:end -->
@@ -47,9 +47,9 @@ Use the installed commands or `node <marketplace>/scripts/<command>.js` (`~/.cod
 - **Full path (`>150` lines or risky):** run `converge-pr` (pass `nonGoals` alongside `done`, and `deep: true` on risky changes).
   1. **Discovery:** Independent blind reviewer(s) inspect the diff against the frozen contract (2nd family when `deep: true`).
   2. **Deterministic filter (`scripts/policy.js`):** Drop/demote findings with `unrelated-pre-existing`, `faults >= 2`, `evidence_rung < 3`, or `contradicts_non_goal: true`.
-  3. **Neutral pre-fix judge (1 cross-family call):** Rules on all remaining blocking findings at once with no default bias: `fix`, `descope` (non-P0), `not-real`, or `redesign`. Any `redesign` verdict stops the run cleanly for the owner.
+  3. **Neutral pre-fix judge (1 cross-family call):** Rules on all remaining blocking findings at once with no default bias: `fix`, `descope`, `not-real`, or `redesign`. Any `redesign` verdict or descoped `P0` stops the run cleanly for the owner.
   4. **Repair:** Fixer addresses only `fix` verdicts and verifies each locally. If gross growth `>+200` (with net `>250`) or total gross `>800` (with net `>300`) without `owner-accepted`, stop and hand back without pushing.
-  5. **Delta verify:** After a `Clean head`, small fixes (`<=200` cumulative non-test lines) verify with `codex-review <base> --since <clean head> --pr <n> --done "<outcomes>"`.
+  5. **Delta verify:** After a `Clean head`, small fixes (`<=200` cumulative non-test lines) verify with `codex-review <base> --since <clean head> --pr <n> --done "<outcomes>" --non-goals "<nonGoals>"`, then confirm required CI checks and Review record are green before readiness.
 - **No silent contract drift:** Changing `outcomes` mid-PR requires recorded owner steering.
 
 ## 4. Handoff

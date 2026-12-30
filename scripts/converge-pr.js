@@ -7,10 +7,10 @@ const { once } = require('node:events')
 const t3 = require(path.join(__dirname, 't3-delegate.js'))
 
 // Semantic role routing backed by models.json (and optional profile overrides via args.profile or AGENT_WORKFLOWS_PROFILE):
-// - execute (fixers) uses the active profile's execute role (default: Codex Sol; e.g. Claude Opus under neon-opus,
-//   falling back to Astra on strict Claude usage limits or outside T3 when execute is non-Codex).
-// - reviewRisky / judge / arbiter / closure follow the active profile's reviewRisky/judge roles with fallback along
-//   reviewFallback / Codex judge on strict Claude usage limits or outside T3.
+// - execute (fixers) uses the active profile's execute role (default: Claude Opus via T3, falling back to Astra on strict
+//   Claude usage limits or outside T3).
+// - reviewRisky / judge / arbiter / closure follow the active profile's reviewRisky/judge roles (default: Opus; Astra under
+//   neon-opus) with fallback along reviewFallback / Codex judge on strict Claude usage limits or outside T3.
 const uniqueChain = (xs) => xs.filter((m, i) => m && xs.findIndex((o) => o?.id === m.id && o?.driver === m.driver) === i)
 const workflow = path.join(__dirname, '../plugins/engineering-workflows/workflows/converge-pr.js')
 const LIMIT = /usage limit|rate.?limit|too many requests|\b429\b|hit your .*limit/i
@@ -97,6 +97,7 @@ async function main() {
     if (res.ok) t3Caps = res.data
   }
   const executedModels = new Map()
+  const quotaFallbacks = []
   const resolveModelTarget = (m) => {
     if (!t3Caps || !m) return null
     const claude = m.driver === 'claudeAgent'
@@ -183,6 +184,7 @@ async function main() {
     primaryPreflight,
     roleConfig,
     actualModel: (label) => executedModels.get(label) || '',
+    quotaFallbacks: () => [...quotaFallbacks],
     readJson,
     sh: runShell,
   }
@@ -308,6 +310,7 @@ async function main() {
             const untouched = initial !== null && wtState() === initial
             if (error.claudeLimited && hasFallback && !signaled && error.settled !== false && untouched) {
               console.error(`${label}: ${m.label} hit usage limit; falling back to ${entries[idx + 1].model.label}`)
+              quotaFallbacks.push(`${label}: ${m.label} -> ${entries[idx + 1].model.label} (usage limit)`)
               lastError = error
               fellBack = true
               break
