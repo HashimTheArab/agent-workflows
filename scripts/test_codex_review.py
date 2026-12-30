@@ -346,7 +346,7 @@ echo "$c"'''))
         self.assertEqual(self.review().returncode, 0)
         checkout = self.tmp / "checkout"
         (checkout / "scripts").mkdir(parents=True)
-        for f in ("codex-review.js", "t3-delegate.js"):
+        for f in ("codex-review.js", "t3-delegate.js", "policy.js"):
             shutil.copy(SCRIPT.parent / f, checkout / "scripts")
         manifest = json.loads((SCRIPT.parents[1] / "models.json").read_text())
         roles = manifest["roles"]
@@ -706,13 +706,22 @@ exec {real} "$@"
         self.assertEqual(json.loads(retry.stdout)["handoff"], handoff)
         self.assertEqual((self.fake / "body.md").read_text(), saved)
 
-    def test_pr_body_records_a_clean_head_only_when_nothing_counts(self) -> None:
+    def test_pr_body_records_a_clean_head_only_when_nothing_blocks(self) -> None:
+        # Advisory P2 does not block readiness; blocking P1 does.
         self.answer([P2])
         head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertTrue(body.startswith("Intro\n"), body)
-        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P2] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet from ", body)
+        self.assertIn(f"Clean head: {head} from ", body)
+        # Blocking P1 keeps the head unclean; fixing it restores Clean head.
+        (self.wt / "a.go").write_text("p1\n")
+        head = self.commit("p1")
+        (self.fake / "body.md").write_text("Intro\n")
+        self.answer([{**P2, "severity": "P1"}])
+        self.assertEqual(self.review("--pr", "1").returncode, 0)
+        body = (self.fake / "body.md").read_text()
+        self.assertIn(f"reviewed {head} against {self.base}: 1 findings, 1 counted.\nOutcome 1: checked a.go\n- [P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet from ", body)
         # The fix's review replaces the section; a P3 alone leaves the head clean.
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -720,24 +729,26 @@ exec {real} "$@"
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         body = (self.fake / "body.md").read_text()
         self.assertEqual(body.count("<!-- converge-pr:review:start -->"), 1, body)
-        self.assertNotIn("[P2]", body)
+        self.assertNotIn("[P1]", body)
         self.assertIn(f"Clean head: {head} from ", body)
 
     def test_the_re_review_lists_what_remains_and_only_p0_or_p1_blocks(self) -> None:
-        self.answer([P2])
+        p1 = {**P2, "severity": "P1"}
+        self.answer([p1])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
-        # The re-review needs a fixed head: on the reviewed one it would turn the same P2 into a clean head.
+        # The re-review needs a fixed head: on the reviewed one it cannot run --last.
         first = (self.fake / "body.md").read_text()
         refused = self.review("--pr", "1", "--last")
         self.assertEqual(refused.returncode, 2)
-        self.assertEqual(json.loads(refused.stdout)["handoff"].count("P2 bug"), 1)
+        self.assertEqual(json.loads(refused.stdout)["handoff"].count("P1 bug"), 1)
         self.assertEqual((self.fake / "body.md").read_text(), first)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
+        self.answer([P2])
         last = self.review("--pr", "1", "--last")
         self.assertEqual(last.returncode, 0, last.stderr)
         handoff = json.loads(last.stdout)["handoff"]
-        self.assertIn("| Prior 1 P2 bug (a.go:3) |", handoff)
+        self.assertIn("| Prior 1 P1 bug (a.go:3) |", handoff)
         self.assertIn("| 1 P2 bug |", handoff)
         retry = self.review("--pr", "1")
         self.assertEqual(retry.returncode, 2)
@@ -803,7 +814,7 @@ exec {real} "$@"
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_late_blocker_can_revoke_a_clean_last_review(self) -> None:
-        self.answer([P2])
+        self.answer([{**P2, "severity": "P1"}])
         self.assertEqual(self.review("--pr", "1").returncode, 0)
         (self.wt / "a.go").write_text("fixed\n")
         head = self.commit("fix")
@@ -846,7 +857,7 @@ exec {real} "$@"
         self.assertIn("[P1] bug (a.go:3)\nRounds used: 1 of 2.\nClean head: none yet", (self.fake / "body.md").read_text())
 
     def test_printing_the_first_review_again_does_not_use_the_re_review(self) -> None:
-        self.answer([P2])
+        self.answer([{**P2, "severity": "P1"}])
         first = self.review("--pr", "1")
         self.assertEqual(first.returncode, 0, first.stderr)
         again = self.review("--pr", "1")
@@ -921,12 +932,12 @@ exec {real} "$@"
         self.assertEqual(handoff.count("| Open |"), 2)
 
     def test_leaving_the_small_path_keeps_the_rounds_used(self) -> None:
-        self.answer([P2])
+        self.answer([{**P2, "severity": "P1"}])
         self.review("--pr", "1")
-        (self.wt / "a.go").write_text("a\n" * 51)
+        (self.wt / "a.go").write_text("a\n" * 151)
         self.commit("grow")
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
-        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ",
+        self.assertIn("Not small (151 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ",
                       (self.fake / "body.md").read_text())
         (self.wt / "a.go").write_text("a\n")
         self.commit("trim")
@@ -935,20 +946,20 @@ exec {real} "$@"
     def test_lines_outside_the_working_directory_count(self) -> None:
         (self.wt / "sub").mkdir()
         (self.wt / "sub" / "s.go").write_text("s\n")
-        (self.wt / "b.go").write_text("b\n" * 60)
+        (self.wt / "b.go").write_text("b\n" * 160)
         self.commit("outside")
         self.assertEqual(self.review("--pr", "1", cwd=self.wt / "sub").returncode, 0)
-        self.assertIn("Not small (62 non-test lines): it needs converge-pr.\nClean head: none yet from ", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (162 non-test lines): it needs converge-pr.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_correctness_requires_closure_instead_of_a_fresh_small_review(self) -> None:
-        self.answer([{**P3, "correctness": True, "title": "Reusing storage overwrites retained output"}, P3])
+        self.answer([{**P2, "severity": "P1", "correctness": True, "title": "Reusing storage overwrites retained output"}, P3])
         result = self.review("--pr", "1")
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["counted"], 1)
         self.assertFalse(payload["risky"])
         body = (self.fake / "body.md").read_text()
-        self.assertIn("[P3] [correctness] Reusing storage overwrites retained output", body)
+        self.assertIn("[P1] [correctness] Reusing storage overwrites retained output", body)
         self.assertIn("it needs converge-pr", body)
         self.assertNotIn("Rounds used:", body)
         self.assertIn("Clean head: none yet", body)
@@ -959,15 +970,15 @@ exec {real} "$@"
         # A zero-round converge-pr handoff with a workflow-formatted correctness finding also blocks standalone review.
         wf_body = (
             "Intro\n\n<!-- converge-pr:review:start -->\n### Review\n\n"
-            "Rounds used: 0 of 3. Handed back: failed: codex r1 after rewrite\nClean head: none yet\n\n"
-            "**Remaining, not fixed here:**\n- C1a.1 P3 a.go:2: [correctness] overlap\n"
+            "Rounds used: 0 of 2. Handed back: failed: codex r1 after rewrite\nClean head: none yet\n\n"
+            "**Remaining, not fixed here:**\n- C1a.1 P1 a.go:2: [correctness] overlap\n"
             "<!-- converge-pr:review:end -->\n"
         )
         (self.fake / "body.md").write_text(wf_body)
         self.answer([])
         refused = self.review("--pr", "1")
         self.assertEqual(refused.returncode, 2)
-        self.assertIn("C1a.1 P3 a.go:2: &#91;correctness&#93; overlap | Open |", json.loads(refused.stdout)["handoff"])
+        self.assertIn("C1a.1 P1 a.go:2: &#91;correctness&#93; overlap | Open |", json.loads(refused.stdout)["handoff"])
         self.assertEqual((self.fake / "body.md").read_text(), wf_body)
 
     def test_correctness_still_blocks_on_the_last_small_review(self) -> None:
@@ -975,7 +986,8 @@ exec {real} "$@"
         self.review("--pr", "1")
         (self.wt / "a.go").write_text("fixed\n")
         self.commit("fix")
-        self.answer([{**P3, "correctness": True}])
+        # Advisory P3 does not block even with correctness=true; blocking P1 does.
+        self.answer([{**P2, "severity": "P1", "correctness": True}])
         self.assertEqual(self.review("--pr", "1", "--last").returncode, 0)
         self.assertIn("Clean head: none yet", (self.fake / "body.md").read_text())
 
@@ -1005,17 +1017,17 @@ exec {real} "$@"
         self.assertIn(f"Not small (1 non-test lines; concurrency Clean head: owner-accepted {head}): it needs converge-pr.\nClean head: none yet from ", body)
         self.assertFalse(check(body, head, [self.base], str(self.wt))[0])
         self.assertNotIn("Rounds used", body)
-        # Tests are not counted; 51 other lines are.
+        # Tests are not counted; 151 other lines are.
         (self.wt / "test_a.py").write_text("t\n" * 200)
-        (self.wt / "a.go").write_text("a\n" * 50)
+        (self.wt / "a.go").write_text("a\n" * 150)
         head = self.commit("small with tests")
         self.answer([])
         self.review("--pr", "1")
         self.assertIn(f"Clean head: {head} from ", (self.fake / "body.md").read_text())
-        (self.wt / "a.go").write_text("a\n" * 51)
+        (self.wt / "a.go").write_text("a\n" * 151)
         self.commit("large")
         self.review("--pr", "1")
-        self.assertIn("Not small (51 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
+        self.assertIn("Not small (151 non-test lines): it needs converge-pr.\nRounds used: 2 of 2.\nClean head: none yet from ", (self.fake / "body.md").read_text())
 
     def test_a_base_that_is_not_the_prs_is_refused(self) -> None:
         # A local base with an unpublished commit that is part of the PR would hide it from the review.
@@ -1649,6 +1661,34 @@ exec {real} "$@"
             self.assertTrue(any("api --hostname github.com repos/{owner}/{repo}/pulls/1" in c for c in ssh443_calls), ssh443_calls)
         finally:
             self.git("remote", "set-url", "origin", orig_url)
+
+    def test_non_goals_forwarded_to_detached_worker_and_redesign_blocks_small_clean_head(self) -> None:
+        # 1) --non-goals must reach the detached worker prompt and share one request directory.
+        self.answer([])
+        r = self.review("--non-goals", "NONGOAL-MARKER-42")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt_text = (self.fake / "prompt.txt").read_text() if (self.fake / "prompt.txt").exists() else ""
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        dirs = list((common / "codex-review").iterdir())
+        self.assertEqual(len(dirs), 1, f"parent and worker diverged into multiple dirs: {dirs}")
+        # Verify worker prompt file inside the single review dir includes the non-goal.
+        prompt_files = list(dirs[0].glob("*prompt*")) + ([self.fake / "prompt.txt"] if (self.fake / "prompt.txt").exists() else [])
+        combined = prompt_text + "\n".join(p.read_text() for p in prompt_files if p.exists())
+        self.assertIn("NONGOAL-MARKER-42", combined)
+
+        # 2) design_verdict=redesign with 0 findings must NOT write Clean head on --pr.
+        ans = json.loads((self.fake / "answer.json").read_text())
+        ans["design_verdict"] = "redesign"
+        ans["design_reason"] = "heavy state machine"
+        (self.fake / "answer.json").write_text(json.dumps(ans))
+        r2 = self.review("--pr", "1", "--done", "redesign check")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        v2 = json.loads(r2.stdout)
+        self.assertEqual(v2["design_verdict"], "redesign")
+        body = (self.fake / "body.md").read_text()
+        self.assertIn("Not small", body)
+        self.assertIn("design_verdict=redesign", body)
+        self.assertIn("Clean head: none yet", body)
 
 
 if __name__ == "__main__":

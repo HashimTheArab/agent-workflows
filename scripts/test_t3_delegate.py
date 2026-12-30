@@ -144,6 +144,9 @@ if tool == "task_status":
     head = subprocess.check_output(["git", "-C", cwd, "rev-parse", "HEAD"], text=True).strip()
     if (fake / f"answer-{tid}.json").exists():
         body = (fake / f"answer-{tid}.json").read_text().replace("HEAD_SHA", head)
+    elif req.get("title") == "converge-pr: judge r1":
+        ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', req["task"])))
+        body = json.dumps({"case_action": "proceed", "verdicts": [{"id": i, "verdict": "fix", "reason": "ok"} for i in ids]})
     elif req.get("title") == "converge-pr: deep review r1" and (fake / "answer-deep.json").exists():
         body = (fake / "answer-deep.json").read_text().replace("HEAD_SHA", head)
     elif (fake / f"answer-{model}.json").exists():
@@ -618,22 +621,24 @@ esac
     def test_closure_can_use_a_throwaway_worktree(self) -> None:
         args = self.require_fix()
         (self.fake / "fix").touch()
-        (self.fake / "answer-task-2.json").write_text(json.dumps({
+        # task-1 is primary review, task-2 is pre-fix judge r1.
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
             "outcome": "done", "reason": "", "head": "HEAD_SHA",
             "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed"}],
         }))
-        (self.fake / "answer-task-3.json").write_text(json.dumps({
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
             "head": "HEAD_SHA", "preserved": False, "evidence": ["stop before publishing"], "results": [],
         }))
-        (self.fake / "answer-task-4.json").write_text(json.dumps({
+        (self.fake / "answer-task-5.json").write_text(json.dumps({
             "outcome": "done", "reason": "", "head": "HEAD_SHA",
             "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed"}],
         }))
         r = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertIn("stop before publishing", r.stdout, r.stderr)
-        review, fixer, closure, repair = self.t3_calls()
-        self.assertEqual((fixer["target"]["providerInstanceId"], fixer["target"]["model"]), ("codexProxy", PRIMARY["id"]))
-        self.assertEqual((repair["target"]["providerInstanceId"], repair["target"]["model"]), ("codexProxy", PRIMARY["id"]))
+        review, judge, fixer, closure, repair = self.t3_calls()
+        self.assertEqual((judge["target"]["providerInstanceId"], judge["target"]["model"]), ("claudeProxy", RISKY["id"]))
+        self.assertEqual((fixer["target"]["providerInstanceId"], fixer["target"]["model"]), ("claudeProxy", RISKY["id"]))
+        self.assertEqual((repair["target"]["providerInstanceId"], repair["target"]["model"]), ("claudeProxy", RISKY["id"]))
         self.assertEqual((closure["target"]["providerInstanceId"], closure["target"]["model"]), ("claudeProxy", RISKY["id"]))
         self.assertIn("Work ONLY in", review["task"])
         self.assertIn("Work ONLY in", fixer["task"])
@@ -718,7 +723,7 @@ printf '{"head":"%s","findings":[]}\n' "$(git -C "$PWD" rev-parse HEAD)" > "$2"
         (self.fake / "slow-start").touch()
         self.interrupt_workflow(args, group=True)
         self.assertEqual(self.t3_calls()[-1]["title"], "converge-pr: fixer r1")
-        self.assertEqual(self.t3_cancels(), [{"taskId": "task-2", "reason": "interrupted by SIGTERM"}])
+        self.assertEqual(self.t3_cancels(), [{"taskId": "task-3", "reason": "interrupted by SIGTERM"}])
 
     def test_converge_pr_routes_agent_steps_through_t3_and_cancels_on_sigterm(self) -> None:
         args = self.prepare_workflow()
@@ -818,12 +823,12 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
         (self.fake / "fix").touch()
-        # The two reviews take task-1 and task-2.
-        (self.fake / "answer-task-3.json").write_text(json.dumps({"outcome": "done", "reason": "", "head": "HEAD_SHA", "dispositions": [
+        # The two reviews take task-1 and task-2; pre-fix judge takes task-3.
+        (self.fake / "answer-task-4.json").write_text(json.dumps({"outcome": "done", "reason": "", "head": "HEAD_SHA", "dispositions": [
             {"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""},
             {"id": "C1.2", "action": "rejected", "correctness": False, "test": "", "reason": "not real", "causedBy": ""}]}))
         # Closure and arbiter start together in either order, so one answer serves both.
-        for task in (4, 5):
+        for task in (5, 6):
             (self.fake / f"answer-task-{task}.json").write_text(json.dumps({
                 "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"], "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
                 "verdict": "rejection-valid", "reason": "ok"}))
@@ -1341,11 +1346,12 @@ t3.runTaskAsync({{
         # Once the stuck fixer settles without mutating HEAD, resuming clears converge-unsettled.json and completes cleanly.
         (self.fake / "status-rate-limit-impl").unlink()
         (self.fake / "fail-cancel").unlink()
-        (self.fake / "answer-task-3.json").write_text(json.dumps({
+        # task-1 review, task-2 judge r1, task-3 rate-limited fixer r1, task-4 resumed fixer r1, task-5 arbiter.
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
             "outcome": "done", "reason": "not a bug", "head": "HEAD_SHA",
             "dispositions": [{"id": "C1.1", "correctness": False, "action": "rejected", "reason": "false positive", "test": "", "causedBy": ""}],
         }))
-        (self.fake / "answer-task-4.json").write_text(json.dumps({
+        (self.fake / "answer-task-5.json").write_text(json.dumps({
             "verdict": "rejection-valid", "reason": "confirmed",
         }))
         r5 = subprocess.run(
@@ -1533,7 +1539,7 @@ t3.runTaskAsync({{
         self.assertIn("distinct second model", json.loads(r_sub.stdout)["handBack"])
 
     def test_b2_semantic_roles_fallback_closure_immutability_and_checkpoint_identity(self) -> None:
-        # 1) Fixer runs Sol (execute), closure runs Opus (claudeProxy), and arbiter falls back Opus -> Astra on strict usage limit.
+        # 1) Fixer runs Opus (execute, cross-family from primary Codex review), closure and arbiter run Opus (claudeProxy).
         args = self.require_fix()
         self.without_clis()
         answer = json.loads((self.fake / "answer.json").read_text())
@@ -1543,24 +1549,23 @@ t3.runTaskAsync({{
         ]
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "fix").touch()
-        (self.fake / "answer-task-2.json").write_text(json.dumps({
+        # task-1 is primary review, task-2 is judge r1.
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
             "outcome": "done", "reason": "settled", "head": "HEAD_SHA",
             "dispositions": [
                 {"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""},
                 {"id": "C1.2", "action": "rejected", "correctness": False, "test": "", "reason": "not real", "causedBy": ""},
             ],
         }))
-        (self.fake / "answer-task-3.json").write_text(json.dumps({
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
             "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
             "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
         }))
-        # Put a strict Claude usage limit on arbiter (after closure starts or via answer-task-4? Use limit-RISKY only on arbiter?
-        # Simpler: test arbiter fallback directly on a single rejected finding, and closure Opus in the same test!).
-        (self.fake / "answer-task-4.json").write_text(json.dumps({"verdict": "rejection-valid", "reason": "ok"}))
+        (self.fake / "answer-task-5.json").write_text(json.dumps({"verdict": "rejection-valid", "reason": "ok"}))
         r1 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
         by_title = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in self.t3_calls()}
-        self.assertEqual(by_title["converge-pr: fixer r1"], ("codexProxy", PRIMARY["id"], "implementation"))
+        self.assertEqual(by_title["converge-pr: fixer r1"], ("claudeProxy", RISKY["id"], "implementation"))
         self.assertEqual(by_title["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
         self.assertEqual(by_title["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))
 
@@ -1610,11 +1615,11 @@ t3.runTaskAsync({{
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "fix").touch()
         (self.fake / "mutate-wt-on-closure").touch()
-        (self.fake / "answer-task-2.json").write_text(json.dumps({
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
             "outcome": "done", "reason": "fixed", "head": "HEAD_SHA",
             "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""}],
         }))
-        (self.fake / "answer-task-3.json").write_text(json.dumps({
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
             "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
             "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
         }))
@@ -1666,16 +1671,16 @@ console.log(JSON.stringify({{
         out = json.loads(r.stdout)
         self.assertFalse(out["none"]["active"])
         self.assertFalse(out["emptyEnv"]["active"])
-        self.assertEqual(out["none"]["roles"]["execute"], "sol")
+        self.assertEqual(out["none"]["roles"]["execute"], "opus")
         self.assertTrue(out["neonOpus"]["active"])
         self.assertEqual(out["neonOpus"]["error"], "")
-        self.assertEqual(out["neonOpus"]["roles"]["execute"], "opus")
+        self.assertEqual(out["neonOpus"]["roles"]["execute"], "sol")
         self.assertEqual(out["neonOpus"]["roles"]["reviewPrimary"], "opus")
         self.assertEqual(out["neonOpus"]["roles"]["reviewRisky"], "astra")
         self.assertEqual(out["neonOpus"]["roles"]["judge"], "opus")
         self.assertEqual(out["fromEnv"]["name"], "neon-opus")
         self.assertEqual(out["overrideEnv"]["name"], "neon-lead")
-        self.assertEqual(out["overrideEnv"]["roles"]["execute"], "sol")
+        self.assertEqual(out["overrideEnv"]["roles"]["execute"], "opus")
         for bad_key in ("blankArg", "blankEnv", "unknown", "nonString"):
             self.assertTrue(out[bad_key]["active"], bad_key)
             self.assertTrue(out[bad_key]["error"], bad_key)
@@ -1684,7 +1689,7 @@ console.log(JSON.stringify({{
         args = self.require_fix()
         args.pop("deep", None)
         self.without_clis()
-        # 1) profile: "neon-opus" (deep omitted) runs parallel blind Opus + Astra reviews, Opus fixer, Opus closure, Opus arbiter.
+        # 1) profile: "neon-opus" with explicit deep: true runs parallel blind Opus + Astra reviews, judge, Opus fixer, Opus closure, Opus arbiter.
         answer = json.loads((self.fake / "answer.json").read_text())
         answer["findings"] = [
             {"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "real bug", "scenario": "s"},
@@ -1693,7 +1698,7 @@ console.log(JSON.stringify({{
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "answer-deep.json").write_text(json.dumps({"head": "HEAD_SHA", "findings": []}))
         (self.fake / "fix").touch()
-        (self.fake / "answer-task-3.json").write_text(json.dumps({
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
             "outcome": "done", "reason": "settled", "head": "HEAD_SHA",
             "dispositions": [
                 {"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""},
@@ -1701,7 +1706,7 @@ console.log(JSON.stringify({{
             ],
         }))
         # Closure and arbiter start together in either order, so one combined answer serves both.
-        for task in (4, 5):
+        for task in (5, 6):
             (self.fake / f"answer-task-{task}.json").write_text(json.dumps({
                 "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
                 "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
@@ -1709,7 +1714,7 @@ console.log(JSON.stringify({{
             }))
         r1 = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus full"}),
+            input=json.dumps({**args, "profile": "neon-opus", "deep": True, "done": "neon opus full"}),
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
@@ -1719,7 +1724,7 @@ console.log(JSON.stringify({{
         self.assertEqual(len(primary_calls), 1, calls1)
         self.assertEqual(primary_calls[0]["target"]["model"], RISKY["id"])
         self.assertEqual(by_title1["converge-pr: deep review r1"], ("codexProxy", LAST["id"], "review"))
-        self.assertEqual(by_title1["converge-pr: fixer r1"], ("claudeProxy", RISKY["id"], "implementation"))
+        self.assertEqual(by_title1["converge-pr: fixer r1"], ("codexProxy", PRIMARY["id"], "implementation"))
         self.assertEqual(by_title1["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
         self.assertEqual(by_title1["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))
 
@@ -1742,13 +1747,13 @@ console.log(JSON.stringify({{
         self.assertEqual(len(calls2), 1, calls2)
         self.assertEqual(calls2[0]["target"]["model"], RISKY["id"])
 
-        # 3) AGENT_WORKFLOWS_PROFILE=neon-opus enables dual review; explicit args.profile="neon-lead" overrides it.
+        # 3) AGENT_WORKFLOWS_PROFILE=neon-opus stays single-review by default; explicit deep: true runs dual review; args.profile="neon-lead" overrides it.
         (self.fake / "body.md").write_text("Intro\n")
         (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
         (self.fake / "seq").unlink(missing_ok=True)
         r3 = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "done": "neon opus env"}),
+            input=json.dumps({**args, "deep": True, "done": "neon opus env"}),
             cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_PROFILE": "neon-opus"}, capture_output=True, text=True,
         )
         self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
@@ -1774,7 +1779,7 @@ console.log(JSON.stringify({{
         (self.fake / "seq").unlink(missing_ok=True)
         r5 = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "profile": "neon-opus", "done": "allowlist beats profile"}),
+            input=json.dumps({**args, "profile": "neon-opus", "deep": True, "done": "allowlist beats profile"}),
             cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_ALLOWED_MODELS": "sol,astra"}, capture_output=True, text=True,
         )
         self.assertEqual(r5.returncode, 0, r5.stderr + r5.stdout)
@@ -1806,32 +1811,40 @@ console.log(JSON.stringify({{
         self.assertIn("unknown profile", r7.stderr)
         self.assertEqual(self.t3_calls(), [])
 
-        # 7) Strict Claude usage limit on Opus execute (fixer) under neon-opus falls back cleanly to Astra.
+        # 7) Under neon-opus, execute runs Codex Sol (cross-family from Opus primary); verify fallback and host-mode policy filtering.
         (self.fake / "body.md").write_text("Intro\n")
         (self.fake / "t3-calls.jsonl").unlink(missing_ok=True)
         (self.fake / "seq").unlink(missing_ok=True)
-        answer["findings"] = [{"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"}]
+        answer["findings"] = [
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 1, "title": "bug", "scenario": "s"},
+            {"severity": "P1", "correctness": True, "file": "b.go", "line": 2, "title": "compound fault", "scenario": "s", "faults": 2},
+        ]
         (self.fake / "answer.json").write_text(json.dumps(answer))
         (self.fake / "fix").touch()
-        (self.fake / f"limit-{RISKY['id']}").write_text("You've hit your limit · resets 7pm (UTC)")
-        # Because limit-RISKY is active, primary falls back to Astra (task-2), fixer falls back to Astra (task-4), closure falls back to Astra (task-6).
-        (self.fake / "answer-task-4.json").write_text(json.dumps({
+        # task-1 primary (Opus), task-2 judge (Opus), task-3 fixer (Sol, cross-family!), task-4 closure (Opus).
+        (self.fake / "answer-task-2.json").write_text(json.dumps({
+            "case_action": "proceed", "verdicts": [{"id": "C1.1", "verdict": "fix", "reason": "ok"}],
+        }))
+        (self.fake / "answer-task-3.json").write_text(json.dumps({
             "outcome": "done", "reason": "fixed", "head": "HEAD_SHA",
             "dispositions": [{"id": "C1.1", "action": "fixed", "correctness": True, "test": "true", "reason": "fixed", "causedBy": ""}],
         }))
-        (self.fake / "answer-task-6.json").write_text(json.dumps({
+        (self.fake / "answer-task-4.json").write_text(json.dumps({
             "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
             "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
         }))
         r8 = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "profile": "neon-opus", "deep": False, "done": "neon opus fixer fallback"}),
+            input=json.dumps({**args, "profile": "neon-opus", "deep": False, "done": "neon opus cross family"}),
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
-        (self.fake / f"limit-{RISKY['id']}").unlink(missing_ok=True)
         self.assertEqual(r8.returncode, 0, r8.stderr + r8.stdout)
+        out8 = json.loads(r8.stdout)
+        self.assertTrue(out8["ready"], out8)
+        # C1.2 (faults: 2) must be preserved through host.readJson and filtered out as follow-up before judge/fixer!
+        self.assertTrue(any("C1.2" in f for f in out8["followUps"]), out8["followUps"])
         fixer_models = [c["target"]["model"] for c in self.t3_calls() if c["title"] == "converge-pr: fixer r1"]
-        self.assertEqual(fixer_models, [RISKY["id"], LAST["id"]])
+        self.assertEqual(fixer_models, [PRIMARY["id"]])
 
         # 8) Checkpoint identity includes profile: resuming an interrupted neon-opus run without neon-opus fails closed.
         (self.fake / "body.md").write_text("Intro\n")
@@ -1845,7 +1858,7 @@ console.log(JSON.stringify({{
         (self.fake / f"limit-{LAST['id']}").write_text("internal server error")
         r_int = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus checkpoint"}),
+            input=json.dumps({**args, "profile": "neon-opus", "deep": True, "done": "neon opus checkpoint"}),
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         (self.fake / f"limit-{LAST['id']}").unlink(missing_ok=True)
@@ -1853,7 +1866,7 @@ console.log(JSON.stringify({{
         self.assertTrue(json.loads(r_int.stdout).get("resume"))
         r_mismatch = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "profile": "neon-lead", "done": "neon opus checkpoint"}),
+            input=json.dumps({**args, "profile": "neon-lead", "deep": True, "done": "neon opus checkpoint"}),
             cwd=self.wt, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(r_mismatch.returncode, 1, r_mismatch.stderr + r_mismatch.stdout)
@@ -1861,7 +1874,7 @@ console.log(JSON.stringify({{
         # Resuming with explicit profile="neon-opus" succeeds even if an overridden AGENT_WORKFLOWS_PROFILE differs across shells.
         r_override_int = subprocess.run(
             ["node", str(CONVERGE_PR)],
-            input=json.dumps({**args, "profile": "neon-opus", "done": "neon opus checkpoint"}),
+            input=json.dumps({**args, "profile": "neon-opus", "deep": True, "done": "neon opus checkpoint"}),
             cwd=self.wt, env={**self.env, "AGENT_WORKFLOWS_PROFILE": "neon-lead"}, capture_output=True, text=True,
         )
         self.assertEqual(r_override_int.returncode, 0, r_override_int.stderr + r_override_int.stdout)
@@ -1876,7 +1889,7 @@ console.log(JSON.stringify({{
         try:
             r_no_astra = subprocess.run(
                 ["node", str(CONVERGE_PR)],
-                input=json.dumps({**args, "profile": "neon-opus", "done": "missing astra"}),
+                input=json.dumps({**args, "profile": "neon-opus", "deep": True, "done": "missing astra"}),
                 cwd=self.wt, env=self.env, capture_output=True, text=True,
             )
         finally:

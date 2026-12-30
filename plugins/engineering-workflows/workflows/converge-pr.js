@@ -25,10 +25,11 @@ const protectedPaths = A.protectedPaths || []
 if (!Array.isArray(protectedPaths) || protectedPaths.some(p => typeof p !== 'string' || !p.trim() || p.startsWith('/') || p.split('/').includes('..'))) throw new Error('invalid protectedPaths')
 const outcomes = DONE.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
 if (!outcomes.length) throw new Error('missing outcomes')
-const contract = `Current requested outcomes in order: ${JSON.stringify(outcomes)}
+const nonGoals = String(A.nonGoals || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+const contract = `Current requested outcomes in order: ${JSON.stringify(outcomes)}${nonGoals.length ? `\nExplicit non-goals (out of scope for this change): ${JSON.stringify(nonGoals)}` : ''}
 Preserve every outcome. Treat prior preferences as superseded where the request changed. Do not reverse requested behavior to satisfy a finding. Reject any weakened check, snapshot or expectation unless the request itself requires the change. Check the original evidence independently.${protectedPaths.length ? ` Frozen acceptance paths: ${JSON.stringify(protectedPaths)}.` : ''}`
 const USED = A.roundsUsed || 0
-const MAX_ROUNDS = 3
+const MAX_ROUNDS = 2
 const usedUp = (n) => ({ ready: false, roundsUsed: n, handBack: `this PR already used ${n} review round(s); the owner decides what runs next` })
 const START = '<!-- converge-pr:review:start -->', END = '<!-- converge-pr:review:end -->'
 // The detached reviewer ships beside the plugin in the marketplace checkout.
@@ -73,18 +74,54 @@ const ops = `node ${scripts}/converge-ops.js`
 const str = { type: 'string' }, num = { type: 'number' }, bool = { type: 'boolean' }
 const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required })
 const arr = (items) => ({ type: 'array', items })
-const FINDING = obj({ correctness: bool, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: num, title: str, scenario: str }, ['correctness', 'severity', 'file', 'title', 'scenario'])
-const FINDINGS = obj({ head: str, findings: arr(FINDING) })
+const FINDING = obj({ correctness: bool, severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] }, file: str, line: num, title: str, scenario: str, origin: str, faults: num, evidence_rung: num, contradicts_non_goal: bool, adds: str }, ['correctness', 'severity', 'file', 'title', 'scenario'])
+const FINDINGS = obj({ head: str, design_verdict: str, design_reason: str, findings: arr(FINDING) }, ['head', 'findings'])
 const SH = obj({ exitCode: num, output: str })
 const FIXED = obj({
   outcome: { type: 'string', enum: ['done', 'blocked'] }, reason: str, head: str,
   dispositions: arr(obj({ id: str, correctness: bool, action: { type: 'string', enum: ['fixed', 'reverted', 'rejected', 'follow-up'] }, reason: str, test: str, causedBy: str }, ['id', 'correctness', 'action', 'reason'])),
 }, ['outcome', 'reason', 'head', 'dispositions'])
 const VERDICT = obj({ verdict: { type: 'string', enum: ['finding-stands', 'rejection-valid'] }, reason: str })
+const JUDGE_VERDICTS = obj({
+  case_action: { type: 'string', enum: ['proceed', 'redesign'] },
+  verdicts: arr(obj({ id: str, verdict: { type: 'string', enum: ['fix', 'descope', 'not-real', 'redesign'] }, reason: str })),
+})
 const CLOSURE = obj({ head: str, preserved: bool, evidence: arr(str), results: arr(obj({ id: str, closed: bool, reason: str })) })
 
 const isP01 = (sev) => sev === 'P0' || sev === 'P1'
-const mandatory = (f) => Boolean(f.mustFix) || isP01(f.severity)
+const isPolicyBlocking = (f) => {
+  if (!f || !isP01(f.severity)) return false
+  if (f.contradicts_non_goal === true) return false
+  if (f.origin === 'pre-existing' || f.origin === 'unrelated-pre-existing') return false
+  if (typeof f.faults === 'number' && f.faults > 1) return false
+  if (typeof f.evidence_rung === 'number' && f.evidence_rung < 3) return false
+  return true
+}
+const positiveInt = (v, fallback) => {
+  if (v == null) return fallback
+  const n = Number(v)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+const SIZE_LIMITS = {
+  maxTotalGross: positiveInt(A.maxTotalGross, 800),
+  maxTotalNet: positiveInt(A.maxTotalNet, 300),
+  maxGrowthGross: positiveInt(A.maxGrowthGross, 200),
+  minNetForGrowth: positiveInt(A.minNetForGrowth, 250),
+}
+let ownerAccepted = false
+const checkSizeStop = (draftGross, finalGross, finalNet, allowOwnerOverride = false) => {
+  if (allowOwnerOverride && ownerAccepted) return ''
+  const { maxTotalGross: maxGross, maxTotalNet: maxNet, maxGrowthGross: maxGrowth, minNetForGrowth: minNetGrowth } = SIZE_LIMITS
+  if (finalGross > maxGross && finalNet > maxNet) {
+    return `size stop: non-test additions reached +${finalGross} (net ${finalNet >= 0 ? '+' : ''}${finalNet}), exceeding +${maxGross} gross / +${maxNet} net without owner-accepted`
+  }
+  const growth = draftGross > 0 ? finalGross - draftGross : 0
+  if (growth > maxGrowth && finalNet > minNetGrowth) {
+    return `growth stop: review fixes added +${growth} non-test lines (+${draftGross} -> +${finalGross}, net ${finalNet >= 0 ? '+' : ''}${finalNet}), exceeding +${maxGrowth} without owner-accepted`
+  }
+  return ''
+}
+const mandatory = (f) => Boolean(f.mustFix) || isPolicyBlocking(f)
 const brief = (f) => `${f.id} ${f.severity} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.correctness ? '[correctness] ' : ''}${f.title}`
 // A subagent's prompt cache lasts 5 minutes, so a longer foreground wait pays for the whole context again.
 const WAITS = 'Limit each foreground wait to 4 minutes (Bash timeout 240000 ms for foreground calls only). Start anything that may take longer, such as the gate, once in the background without a 4-minute cap, then check on that same job in bounded 3–4 minute intervals (no rapid polling or sleep loops) until it finishes. Confirm its final exit status, never restart it merely because a wait expired, and never return while a job you still need is running.'
@@ -156,7 +193,11 @@ async function readAll(label, file, list, firstLines, n, fields, phase) {
     const raw = host.readJson(file)
     const items = list === '.findings' ? (raw?.findings || []) : (Array.isArray(raw) ? raw : [])
     const xs = list === '.findings'
-      ? items.map((f) => ({ severity: f.severity, correctness: f.correctness, file: f.file, line: f.line, title: clipStr(f.title, 120) }))
+      ? items.map((f) => ({
+          severity: f.severity, correctness: f.correctness, file: f.file, line: f.line, title: clipStr(f.title, 120),
+          origin: f.origin, faults: f.faults, evidence_rung: f.evidence_rung, contradicts_non_goal: f.contradicts_non_goal, adds: f.adds,
+          detail: clipStr(f.scenario, 600),
+        }))
       : items.map((t) => ({ id: t.id, thread: t.thread, hash: t.hash, severity: t.severity, file: t.file, line: t.line, title: clipStr(t.title, 80) }))
     if (xs.length !== n) throw new Error(`${label}: read ${xs.length} of ${n}`)
     return xs
@@ -178,7 +219,7 @@ const clip = (s, k) => Array.from(String(s || '')).slice(0, k).join('')
 let used = 0, i = start
 for (; i < list.length; i++) {
   const x = list[i]
-  const out = JSON.stringify(isF ? { idx: i, severity: x.severity, correctness: x.correctness, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 120) } : { idx: i, id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 80) })
+  const out = JSON.stringify(isF ? { idx: i, severity: x.severity, correctness: x.correctness, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 120), origin: x.origin, faults: x.faults, evidence_rung: x.evidence_rung, contradicts_non_goal: x.contradicts_non_goal, adds: x.adds, detail: clip(x.scenario, 600) } : { idx: i, id: x.id, thread: x.thread, hash: x.hash, severity: x.severity, file: clip(x.file, 2000), line: x.line, title: clip(x.title, 80) })
   const bytes = Buffer.byteLength(out, 'utf8') + 1
   if (i > start && used + bytes > budget) break
   console.log(out)
@@ -331,9 +372,9 @@ async function writeBody(text, head) {
 const result = async (extra, failedChecks = false) => {
   const r = { ready: false, roundsUsed: roundsUsed || prior, reviewedHead, open: carried.map(({ id, severity, correctness, file, line, title, scenario }) => ({ id, severity, correctness, file, line, title, scenario })), fixed: fixed.map((f) => `${brief(f)} (test: ${f.test})`), rejected, followUps, history, bots, ...extra }
   r.review = section(r)
-  // A run that fails before its review must leave the prior review section intact for the next run,
+  // A run that stops before its review must leave the prior review section intact for the next run,
   // unless a resume checkpoint (which already saves priorAdvisory) needs its Resume marker written to the PR body.
-  if (!roundsUsed && (prior || risks.length || priorAdvisory.length) && !carried.length && !r.resume && String(r.handBack || '').startsWith('failed:')) return { ...r, bodyWritten: false }
+  if (!roundsUsed && (prior || risks.length || priorAdvisory.length) && !carried.length && !r.resume && r.handBack) return { ...r, bodyWritten: false }
   const w = await writeBody(r.review, (r.ready || failedChecks) && r.reviewedHead)
   if (w.moved) {
     Object.assign(r, { ready: false, handBack: `the PR head or base moved to ${w.moved} after the review of ${r.reviewedHead} ${target}` })
@@ -383,7 +424,7 @@ const MODEL_PREFLIGHT = host
     console.log("PROFILE_NAME=" + profile.name)
     const judgeM = t3.filterChain([t3.findModel(profile.roles.judge)], allowed)[0]
     if (!judgeM || judgeM.id !== opusId) { console.error("native Claude Code requires Opus for judge steps; use the Codex/T3 launcher for profile " + profile.name); process.exit(1) }
-    const dual = Boolean(profile.profile && Object.hasOwn(profile.profile, "reviewPrimary") && Object.hasOwn(profile.profile, "reviewRisky") && profile.roles.reviewPrimary !== profile.roles.reviewRisky)
+    const dual = false
     console.log("PROFILE_DUAL=" + (dual ? "1" : "0"))
     const riskyM = t3.filterChain(unique([t3.findModel(profile.roles.reviewRisky), ...(profile.roles.reviewFallback || []).map((k) => t3.findModel(k))]), allowed)[0]
     if (riskyM) console.log("PROFILE_RISKY=" + riskyM.id + "|" + riskyM.label)
@@ -418,7 +459,7 @@ set -o pipefail; cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)" && [ -w "$
 target="$(jq -r .base.ref <<<"$pr")" && test -n "$target" &&
 if [ -n "$h" ]; then test "$B" = "$target"; else test "$x" = "$(jq -r .base.sha <<<"$pr")" || { f="$(git merge-base --all "$x" HEAD)" && test "$f" = "$(gh api "${REPO_API}/compare/$(jq -r '.base.ref | @uri' <<<"$pr")...$(jq -r .head.sha <<<"$pr")?per_page=1" --jq .merge_base_commit.sha)"; }; fi || { echo "could not confirm base $B for PR target $target"; exit 1; }
 draft="$(git rev-parse HEAD)" && echo "DRAFT=$draft" && fork="$(git merge-base --all "$x" "$draft" | paste -sd, -)" && echo "FORK=$fork" &&
-echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && awk 'function settle() { held = blocked ? held block : block; block = ""; blocked = 0 } $0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { settle(); printf "%s", held; held = ""; inside = 0; rem = 0; next } !inside { next } /^Follow-ups used:[ \t]*[0-9]+ of [0-9]+/ { print "FOLLOW_UPS=" $0; next } /^> Follow-up review / { settle(); next } /^> - \\[P[01]\\] / { block = block "PRIOR=" substr($0, 3) "\\n"; blocked = 1; next } /^> - \\[P[23]\\] \\[correctness\\] / { block = block "PRIOR_ADV=" substr($0, 3) "\\n"; next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')} && { [ -z "$mp" ] || printf '%s\\n' "$mp"; }`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
+echo "TARGET=$target" && echo "BASE=$x" && branch="$(git symbolic-ref --quiet HEAD)" && { printf '%s\\n' "$u" "$branch"; git remote get-url --push --all origin; printf %s "\${AGENT_WORKFLOWS_ALLOWED_MODELS:+allowed=$AGENT_WORKFLOWS_ALLOWED_MODELS}"; } | git hash-object --stdin | sed 's/^/CONTEXT=/' && b="$(jq -r '.body // ""' <<<"$pr")" && b="\${b//$'\\r'/}" && if ! grep -q '^Resume: [a-f0-9]' <<<"$b"; then find "$g" -maxdepth 1 -name 'converge-gate-*.ok' -delete; test "$draft" = "$(jq -r .head.sha <<<"$pr")" || { echo 'HEAD does not match the PR head; push first'; exit 1; }; fi && echo "RESUME=$(sed -n 's/^Resume: \\([a-f0-9]*\\)$/\\1/p' <<<"$b" | tail -1)" && echo "USED=$(sed -n 's/^Rounds used: \\([0-9]*\\) of .*/\\1/p' <<<"$b" | sort -n | tail -1)" && { grep -qE "^Clean head:[[:space:]]*owner-accepted[[:space:]]+$draft([[:space:]]|$)" <<<"$b" && echo "OWNER_ACCEPTED=1" || true; } && echo "INIT_DRAFT_ADDED=$(sed -nE 's/^Draft: [0-9]+ non-test lines \\(([0-9]+) added,.*/\\1/p' <<<"$b" | head -1)" && awk 'function settle() { held = blocked ? held block : block; block = ""; blocked = 0 } $0 == "${START}" { inside = 1; rem = 0; next } $0 == "${END}" { settle(); printf "%s", held; held = ""; inside = 0; rem = 0; next } !inside { next } /^Follow-ups used:[ \t]*[0-9]+ of [0-9]+/ { print "FOLLOW_UPS=" $0; next } /^> Follow-up review / { settle(); next } /^> - \\[P[01]\\] / { block = block "PRIOR=" substr($0, 3) "\\n"; blocked = 1; next } /^> - \\[P[23]\\] \\[correctness\\] / { block = block "PRIOR_ADV=" substr($0, 3) "\\n"; next } $0 == "**Remaining, not fixed here:**" { rem = 1; next } /^\\*\\*/ { rem = 0; next } /^- \\[P[01]\\] / || (rem && /^- [^ ]+ P[01] /) { print "PRIOR=" $0; next } /^- \\[P[23]\\] \\[correctness\\] / || (rem && /^- [^ ]+ P[23] .+: \\[correctness\\] /) { print "PRIOR_ADV=" $0 }' <<<"$b" && ${countCmd('"$x"')} && { [ -z "$mp" ] || printf '%s\\n' "$mp"; }`, 'Review').catch((e) => ({ exitCode: 1, output: String(e.message || e) }))
 const DRAFT = fetched.output.match(/^DRAFT=([a-f0-9]{40})$/m)?.[1]
 const FORK = fetched.output.match(/^FORK=([a-f0-9]{40})$/m)?.[1]
 const target = fetched.output.match(/^TARGET=(\S+)$/m)?.[1]
@@ -442,6 +483,9 @@ const defaultDeep = host ? Boolean(host.defaultDeep) : nativeDefaultDeep
 const requestExtra = A.deep === true || opusFirst || (A.deep !== false && defaultDeep)
 const effectiveProfile = host ? host.profile : (PROFILE_ARG || nativeProfileName)
 const prior = Number(fetched.output.match(/USED=(\d+)/)?.[1] || 0)
+ownerAccepted = /^OWNER_ACCEPTED=1$/m.test(fetched.output)
+const initDraftMatch = fetched.output.match(/^INIT_DRAFT_ADDED=(\d+)$/m)
+let baselineDraftAdded = initDraftMatch ? Math.min(Number(initDraftMatch[1]), first.added) : first.added
 const spentFollowUps = fetched.output.match(/^FOLLOW_UPS=(.*\S)/m)?.[1]
 const resume = fetched.output.match(/^RESUME=([a-f0-9]{40})$/m)?.[1]
 let round = prior + 1
@@ -464,14 +508,14 @@ seedRisks()
 
 const context = fetched.output.match(/^CONTEXT=([a-f0-9]{40})$/m)?.[1]
 if (!context) return finish({ ready: false, roundsUsed: prior, handBack: 'cannot identify the checkout and PR' })
-const identity = JSON.stringify([7, context, protectedPaths, PR, FORK, target, BASE_ARG, DONE, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : []), ...(effectiveProfile ? [`profile=${effectiveProfile}`] : [])])
+const identity = JSON.stringify([8, context, protectedPaths, PR, FORK, target, BASE_ARG, DONE, nonGoals, GATE, RULES, NOTES, DEEP, host?.roleConfig || null, A.deep, A.replyBots, ...(A.maxTotalGross != null || A.maxTotalNet != null || A.maxGrowthGross != null || A.minNetForGrowth != null ? [SIZE_LIMITS] : []), ...(opusFirst ? ['opusFirst'] : []), ...(MODELS_ARG ? [`models=${MODELS_ARG}`] : []), ...(effectiveProfile ? [`profile=${effectiveProfile}`] : [])])
 const gitDir = `cd ${WTQ} && g="$(git rev-parse --absolute-git-dir)"`
 const clean = 'changes="$(git status --porcelain --untracked-files=all)" && test -z "$changes"'
 // The PR's head, target and merge base. The target's tip is left out: it moves with every merge, which changes nothing here.
 const remote = `p="$(gh api ${PR_API} --jq '[.head.sha, .base.ref] | join(" ")')" && m="$(gh api "${REPO_API}/compare/${encodeURIComponent(target)}...\${p%% *}?per_page=1" --jq .merge_base_commit.sha)" && echo "$p $m"`
 const checkpoint = `${gitDir} && f="$g/converge-interrupted.json"`
 async function save(count = roundsUsed) {
-  const data = JSON.stringify({ identity, saved, first, risks, priorAdvisory, roundsUsed: count, interrupted })
+  const data = JSON.stringify({ identity, saved, first, baselineDraftAdded, risks, priorAdvisory, roundsUsed: count, interrupted })
   // Bound each shell argument even after quoting. Keep partial writes outside the live checkpoint.
   const tmp = await sh('start checkpoint', `${checkpoint} && mktemp "$f.XXXXXXXX"`, 'Review')
   if (tmp.exitCode || !tmp.output.trim()) return
@@ -497,6 +541,9 @@ if (resume) {
     const state = JSON.parse(json)
     if (state.identity !== identity || state.roundsUsed !== prior) throw new Error()
     ;({ saved, first, risks } = state)
+    if (typeof state.baselineDraftAdded === 'number' && Number.isFinite(state.baselineDraftAdded)) {
+      baselineDraftAdded = Math.min(state.baselineDraftAdded, first.added)
+    }
     if (saved.primary) round = prior || 1 // already counted, except in a first round saved before 0.17 after the draft moved
     priorAdvisory = Array.isArray(state.priorAdvisory) ? state.priorAdvisory : []
     seedRisks()
@@ -514,7 +561,7 @@ if (resume) {
     log(`Resuming ${state.interrupted}`)
   } catch { return finish({ ready: false, roundsUsed: prior, handBack: 'interrupted review needs the same worktree, head, base, request and settings' }) }
 }
-if (!host && (requestExtra || risks.length) && !singleModelLabel) {
+if (!host && requestExtra && !singleModelLabel) {
   if (nativeProfileRisky && !/opus/i.test(nativeProfileRisky.id)) {
     return finish({ ready: false, roundsUsed: prior, handBack: `failed: profile ${effectiveProfile} routes extra review to ${nativeProfileRisky.label}, which native Claude Code cannot run; use the Codex/T3 launcher` })
   }
@@ -522,7 +569,7 @@ if (!host && (requestExtra || risks.length) && !singleModelLabel) {
     return finish({ ready: false, roundsUsed: prior, handBack: `failed: native Claude Code cannot run a distinct second reviewer when primary review is ${nativePrimaryModel.label}; use the Codex/T3 launcher or a single-model Opus lock` })
   }
 }
-if (host && (requestExtra || risks.length) && !host.canRunRoleInT3('reviewRisky')) {
+if (host && requestExtra && !host.canRunRoleInT3('reviewRisky')) {
   if (!host.canRunRole('reviewRisky')) return finish({ ready: false, roundsUsed: prior, handBack: `failed: no runnable provider or CLI for extra review (${DEEP})` })
   const cli = await sh('check deep reviewer', 'command -v codex > /dev/null', 'Review')
   if (cli.exitCode !== 0) return finish({ ready: false, roundsUsed: prior, handBack: `failed: codex is not installed and T3 cannot run ${DEEP}` })
@@ -548,8 +595,8 @@ try {
   // tail kept by the step's output limit always holds.
   const codex = async (label, preferOpus = false) => {
     const f = `"$g/converge-${label.replace(/\W+/g, '-')}-$(printf %s ${q(identity)} | git hash-object --stdin).json"`
-    const fields = '{severity, correctness, file, line, title: .title[:120]}'
-    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${FORK}${preferOpus ? ' --opus-first' : ''}${PROFILE_ARG ? ` --profile ${q(PROFILE_ARG)}` : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
+    const fields = '{severity, correctness, file, line, title: .title[:120], origin, faults, evidence_rung, contradicts_non_goal, adds, detail: (.scenario // "" | .[:600])}'
+    const tail = `w=$((540 - $(date +%s) + t0)) && { [ $w -gt 0 ] || w=0; } && node ${REVIEWER} ${FORK}${preferOpus ? ' --opus-first' : ''}${PROFILE_ARG ? ` --profile ${q(PROFILE_ARG)}` : ''}${MODELS_ARG ? ` --models ${q(MODELS_ARG)}` : ''}${nonGoals.length ? ` --non-goals ${q(nonGoals.join('\n'))}` : ''} --wait $w --done ${q(DONE)} > ${f} && jq -c --arg f ${f} '(.findings[:${PAGE}][] | ${fields}), {head, model, reviewer, risky, design_verdict, design_reason, evidence: [.evidence[] | .[:160]], risk: .risk[:200], out: $f, n: (.findings | length)}' ${f}`
     let out
     try {
       out = await gated(label, tail)
@@ -570,10 +617,9 @@ try {
   }
   const validEvidence = (xs) => Array.isArray(xs) && xs.length === outcomes.length && xs.every(e => typeof e === 'string' && e.trim())
   const deepReview = async (targetHead) => {
-    const res = await opus(`Review PR ${PR} in ${WT}: git diff ${FORK}...${targetHead}. Read-only: never edit, commit or push. Return head: the full 40-char HEAD SHA ${targetHead} you reviewed, and findings. Check the outcomes against the code.
-Set correctness independently of priority. Mark it true for a new or newly reachable behavior risk, including reliance on an unproved invariant. Fit the caller, assumption and effect in a public title of at most 120 characters. False for style and unrelated pre-existing issues.
-For public APIs consider any caller the contract allows. For reused storage check who owns adjacent data, how long results stay valid and whether two live results can overlap. Spare capacity and one current caller do not prove ownership.
-A finding needs a realistic trigger (who or what hits it) and a material effect. A problem the base already has counts only if this diff copies it or newly reaches it; otherwise report it as P3 titled "Pre-existing: ...". Severity: P0/P1 a real bug, correctness defect or security gap; P2 a concrete test or design improvement; P3 a nit. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review', 'reviewRisky')
+    const res = await opus(`Review PR ${PR} in ${WT}: git diff ${FORK}...${targetHead}. Read-only: never edit, commit or push. Return head: the full 40-char HEAD SHA ${targetHead} you reviewed, design_verdict ("keep" or "redesign"), design_reason, and findings. Check the outcomes against the code.
+Blocking bar (proof-first): grade P0/P1 ONLY if (1) origin is "introduced" (new bug or missing normal-lifecycle hook), "newly-reached", or "breaks-outcome" (unrelated pre-existing defects are "unrelated-pre-existing", P3 at most); (2) faults <= 1 (compound multi-fault chains are faults >= 2, P2 at most); (3) evidence_rung >= 3 (concrete code trace or test/repro; unproved invariants or hypothetical callers are dropped or P3); (4) contradicts_non_goal is false.
+Set design_verdict to "redesign" only if the diff disproportionately adds a heavy new state-machine/presenter layer or abstraction when targeted fixes on existing owners suffice. Set adds to the smallest fix mechanism and correctness to true only for genuine behavior defects. An empty list is valid.`, 'deep review r1', FINDINGS, 'Review', 'reviewRisky')
     if (res.head !== targetHead) {
       delete saved['deep review r1']
       throw new Error(`deep review r1 reviewed ${res.head || 'unknown'}, expected ${targetHead}`)
@@ -617,7 +663,12 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   }
 
   phase('Review')
-  const extra = requestExtra || risks.length > 0
+  const draftSizeStop = checkSizeStop(baselineDraftAdded, first.added, first.added - first.deleted, true)
+  if (draftSizeStop) {
+    history.push(`Draft: ${said(first)} — stopped before review (${draftSizeStop})`)
+    return finish(await result({ handBack: draftSizeStop }))
+  }
+  const extra = requestExtra
   extraRequested = extra
   saved.draft ||= DRAFT
   let cx, parallelDeep = null, parallelDeepErr = null
@@ -684,7 +735,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   const c1 = reports(1)
   for (const f of [...priorRisks, ...priorNotes, ...c1]) record(f, mandatory(f) ? 'Open' : 'Follow-up', mandatory(f) ? '' : 'Advisory finding; not required to fix.', { repeat: repeatedIds.has(f.id) })
   if (extra) carried = [...priorRisks.filter(mandatory), ...c1.filter(mandatory)]
-  let dp = []
+  let dp = [], extraDesignVerdict = '', extraDesignReason = ''
   if (extra) {
     if (parallelDeepErr) {
       interrupted = 'deep review r1'
@@ -714,6 +765,8 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
         return finish(await result({ handBack: extraDistinctProblem }))
       }
       deepReviewer = second.reviewer
+      extraDesignVerdict = second.design_verdict || ''
+      extraDesignReason = second.design_reason || ''
       dp = second.findings.map((f, i) => ({ ...f, scenario: `The full finding is .findings[${i}] in ${second.out}` }))
     } else {
       const deepRes = parallelDeep || await deepReview(cx.head)
@@ -725,6 +778,8 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
         history.push(`Round 1 at ${cx.head.slice(0, 12)}: ${cx.reviewer} ${cx.findings.length}; no distinct second reviewer available for extra review`)
         return finish(await result({ handBack: postDistinctProblem }))
       }
+      extraDesignVerdict = deepRes.design_verdict || ''
+      extraDesignReason = deepRes.design_reason || ''
       dp = deepRes.findings
     }
   }
@@ -739,7 +794,7 @@ A finding needs a realistic trigger (who or what hits it) and a material effect.
   const arbiter = (f, reason, phase = 'Review', suffix = '') => opus(`You are an independent arbiter in fresh context, read-only: you may run tests, never edit, commit or push.
 Worktree ${WT} (PR ${PR}). A reviewer raised: ${JSON.stringify(f)}
 The implementer rejected it: ${reason}${NOTES}
-Check the code and every use the public contract allows. A single consumer cannot establish an API guarantee. Default "finding-stands"; return "rejection-valid" only if the code shows the rejection is right.`, `arbiter ${f.id}${suffix}`, VERDICT, phase, 'arbiter')
+Weigh both sides neutrally with no default bias. Return "finding-stands" only if the finding is a real normal-operation defect (faults <= 1) breaking an outcome or causing real harm without contradicting non-goals; otherwise return "rejection-valid".`, `arbiter ${f.id}${suffix}`, VERDICT, phase, 'arbiter')
 
   // Up to two local fix attempts per batch; independent closure checks and arbiters judge the full cumulative diff.
   async function fixer(label, intro, open, phase) {
@@ -1027,6 +1082,16 @@ Repair these defects without weakening checks, adding P2 complexity (state, time
     }
 
     if (claimed && !published) {
+      const afterCount = await sh('count candidate', `set -o pipefail; cd ${WTQ} && ${countCmd(FORK)}`, phase)
+      if (afterCount.exitCode !== 0 || !/^COUNT=/m.test(afterCount.output)) {
+        return { handBack: `failed: could not count candidate diff lines before publishing (${afterCount.output.slice(-300).trim() || `exit ${afterCount.exitCode}`})` }
+      }
+      const after = counted(afterCount.output, 'count candidate')
+      const growStop = checkSizeStop(baselineDraftAdded, after.added, after.added - after.deleted, false)
+      if (growStop) {
+        history.push(`Candidate ${head.slice(0, 12)}: ${said(after)} — stopped before publish (${growStop})`)
+        return { handBack: growStop }
+      }
       candidate = { head, uncertain: true }
       for (const f of open) if (by.get(f.id).action === 'fixed') record(f, 'Open', `Verified locally; publication unconfirmed (${closureReasons.get(f.id) || 'verified'})`)
       // The REST lookup names no host, so the push URL's host (an SSH alias resolved) must be the PR's own.
@@ -1089,6 +1154,61 @@ echo PUBLISHED${r === 'bots' ? ` && echo "$(${remote})"` : ''}`
     return { by }
   }
 
+  const needsRedesignReview = cx.design_verdict === 'redesign' || extraDesignVerdict === 'redesign'
+  if (carried.length || needsRedesignReview) {
+    const judgeInput = carried.map(({ id, severity, correctness, file, line, title, origin, faults, evidence_rung, contradicts_non_goal, adds, detail, scenario }) => ({
+      id, severity, correctness, file, line, title, origin, faults, evidence_rung, contradicts_non_goal, adds,
+      scenario: detail || scenario,
+    }))
+    const redesignReason = cx.design_verdict === 'redesign' ? cx.design_reason : extraDesignReason
+    const jv = await opus(`You are the Neutral Pre-Fix Judge for PR ${PR} in ${WT}. Read-only: never edit, commit or push.
+Draft diff: git diff ${FORK}...${cx.head} (${said(first)}).${needsRedesignReview ? `\nReviewer flagged design_verdict=redesign: ${redesignReason || 'disproportionate abstraction'}` : ''}
+Candidate blocking findings: ${JSON.stringify(judgeInput)}
+Decide case_action ("redesign" if the diff disproportionately adds a heavy layer/state machine when targeted fixes on existing owners suffice, else "proceed").
+For each finding ID, assign ONE verdict with NO default bias:
+- "fix": real normal-operation defect (faults <= 1) breaking an outcome or causing real harm, fixable inside existing owners without adding a new file/persisted format/lock/layer.
+- "descope": real edge-case/rare-precondition/concurrency/new-architecture issue (non-P0) better handled in a follow-up PR or owner decision.
+- "not-real": contradicts a non-goal, unrelated pre-existing, unreached, or unproven.
+- "redesign": requires redesigning the change rather than patching.
+Return case_action and exactly one verdict per candidate finding ID.`, 'judge r1', JUDGE_VERDICTS, 'Review', 'judge')
+    const VALID_ACTIONS = new Set(['proceed', 'redesign'])
+    const VALID_VERDICTS = new Set(['fix', 'descope', 'not-real', 'redesign'])
+    const carriedIds = new Set(carried.map((f) => f.id))
+    if (!jv || !VALID_ACTIONS.has(jv.case_action) || !Array.isArray(jv.verdicts)) {
+      delete saved['judge r1']
+      throw new Error('judge r1 returned invalid response structure')
+    }
+    const vMap = new Map()
+    for (const v of jv.verdicts) {
+      if (!v || typeof v.id !== 'string' || !carriedIds.has(v.id) || vMap.has(v.id) || !VALID_VERDICTS.has(v.verdict) || !oneLine(v.reason)) {
+        delete saved['judge r1']
+        throw new Error(`judge r1 returned invalid verdict entry for ${String(v?.id || 'unknown')}`)
+      }
+      vMap.set(v.id, v)
+    }
+    if (vMap.size !== carriedIds.size) {
+      delete saved['judge r1']
+      throw new Error(`judge r1 covered ${vMap.size} of ${carriedIds.size} findings`)
+    }
+    if (jv.case_action === 'redesign' || jv.verdicts.some((v) => v.verdict === 'redesign')) {
+      history.push(`Pre-fix judge requested redesign: ${redesignReason || jv.verdicts.find((v) => v.verdict === 'redesign')?.reason || 'disproportionate design'}`)
+      return finish(await result({ handBack: 'pre-fix judge requested redesign: simplify or rescope with the owner' }))
+    }
+    const kept = []
+    for (const f of carried) {
+      const v = vMap.get(f.id)
+      if (v.verdict === 'fix' || (v.verdict === 'descope' && f.severity === 'P0')) {
+        kept.push(f)
+      } else if (v.verdict === 'descope') {
+        followUps.push(`${brief(f)}: ${v.reason}`)
+        record(f, 'Follow-up', `Pre-fix judge descoped: ${v.reason}`)
+      } else if (v.verdict === 'not-real') {
+        rejected.push(`${brief(f)}: ${v.reason}`)
+        record(f, 'Rejected', `Pre-fix judge rejected: ${v.reason}`)
+      }
+    }
+    carried = kept
+  }
   if (carried.length) {
     const fx = await settle(1, 'fixer r1', 'Settle these findings:', 'Review')
     if (fx.handBack) return finish(await result(fx))

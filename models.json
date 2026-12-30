@@ -7,7 +7,7 @@
     "neon": { "id": "gemini-4-neon", "driver": "antigravity", "effort": "high", "label": "Gemini 4 Neon" }
   },
   "roles": {
-    "execute": "sol",
+    "execute": "opus",
     "plan": "astra",
     "reviewPrimary": "sol",
     "reviewFallback": ["opus", "astra"],
@@ -21,7 +21,7 @@
     "neon-lead": { "coordinator": "neon", "backfillEfficiency": "neon" },
     "neon-opus": {
       "coordinator": "neon",
-      "execute": "opus",
+      "execute": "sol",
       "reviewPrimary": "opus",
       "reviewRisky": "astra",
       "judge": "opus"
