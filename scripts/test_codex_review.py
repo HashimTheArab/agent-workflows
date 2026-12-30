@@ -632,6 +632,12 @@ function pause(ready, release) {
 }
 if (process.argv.includes('--now')) pause('started', 'attached')
 else if (process.env.ATTACH) {
+  // Simulate waiting longer than --wait for the launch lock, before polling starts.
+  const open = fs.openSync, now = Date.now
+  fs.openSync = (path, ...args) => {
+    if (String(path).endsWith('/lock')) Date.now = () => now() + 600000
+    return open(path, ...args)
+  }
   const schedule = setTimeout
   global.setTimeout = fn => { pause('attached', 'resume'); return schedule(fn, 0) }
 }

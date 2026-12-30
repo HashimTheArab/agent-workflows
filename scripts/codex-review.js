@@ -554,7 +554,7 @@ Return head: the full HEAD SHA you reviewed. findings: severity, file relative t
   process.exit(0)
   })().catch((err) => die(3, err?.message || String(err)))
 } else {
-;(async function collect(until = Date.now() + rawWait * 1000) {
+;(async function collect(until) {
 // Detached, so a long review outlives the calling shell's timeout; a finished run with the same key only prints again.
 const key = `${request} ${JSON.stringify(REVIEW)} ${head} ${base} ${since} ${JSON.stringify(chain.map((m) => [m.id, m.effort, m.label]))}${o.approach ? ` approach-v4 timeout=${approachTimeout}` : ''}${followUp.merged ? ` ${JSON.stringify(followUp.diffs)}` : ''}${allowed.active ? ` allowed=${allowed.canonical}` : ''}${profile.active ? ` profile=${profile.name}` : ''}`
 const alive = () => { try { return process.kill(Number(read(at('pid')) || NaN), 0) } catch (e) { return e.code === 'EPERM' } }
@@ -593,6 +593,8 @@ if (!same || read(at('seen')) || (!read(at('exit')) && !alive())) {
     const previous = acquire(at('readers'), 'tryExclusive')
     if (previous === null) {
       fs.closeSync(lock)
+      // A blocked retry shares one deadline across lock attempts.
+      until ??= Date.now() + rawWait * 1000
       const remaining = until - Date.now()
       if (remaining <= 0) stillRunning()
       await sleep(Math.min(100, remaining))
@@ -619,6 +621,8 @@ if (t3.isAvailable() && worker > 1) {
     })
   }
 }
+// Ordinary callers get their full poll window after launch and settlement.
+until ??= Date.now() + rawWait * 1000
 const pollSteps = [250, 500, 1000, 2000]
 for (let poll = 0; !read(at('exit')); poll++) {
   if (poll > 0) {
