@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Stands in for T3's delegate tools, offering only Claude, so Opus roles run as Opus."""
+import json, os, signal, subprocess, sys, uuid
+from pathlib import Path
+T = Path("/work/t3"); T.mkdir(exist_ok=True)
+tool, p = sys.argv[1], json.loads(sys.stdin.read() or "{}")
+def status(i):
+    d = T / i; m = json.loads((d / "meta.json").read_text())
+    if not (d / "exit").exists(): return dict(taskId=i, status="running", workState="working")
+    try: r = json.loads((d / "out").read_text())
+    except ValueError: r = dict(is_error=True, result=(d / "err").read_text()[-2000:])
+    ok = (d / "exit").read_text().strip() == "0" and not r.get("is_error")
+    return dict(taskId=i, status="completed" if ok else "failed", workState="result_available",
+                summary=str(r.get("result", "")), executedModel=m["model"])
+if tool == "orchestrator_capabilities":
+    ids = ["claude-opus-5-6"]
+    r = dict(providers=[dict(providerInstanceId="claude", driverKind="claudeAgent", canRunChildTask=True,
+             models=[dict(id=i, options=[dict(id="effort", values=["low", "medium", "high"])]) for i in ids])])
+elif tool == "delegate_task":
+    i = uuid.uuid4().hex[:12]; d = T / i; d.mkdir(); t = p["target"]
+    (d / "prompt").write_text(p["task"]); (d / "meta.json").write_text(json.dumps(dict(model=t["model"], title=p.get("title"))))
+    cwd, done = "/work/wt", ""
+    if p.get("isolation") == "worktree":
+        cwd = str(d / "tree"); subprocess.run(["git", "-C", "/work/wt", "worktree", "add", "-q", "--detach", cwd, "HEAD"], check=True)
+        done = f"git -C /work/wt worktree remove --force {cwd};"
+    c = subprocess.Popen(["bash", "-c", f'claude -p --model {t["model"]} --effort {t["options"].get("effort", "high")} --output-format json '
+        f'--no-session-persistence --dangerously-skip-permissions --disallowedTools WebSearch WebFetch < {d}/prompt > {d}/out 2> {d}/err; '
+        f'rc=$?; {done} echo $rc > {d}/exit.tmp; mv {d}/exit.tmp {d}/exit'], cwd=cwd, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (d / "pid").write_text(str(c.pid)); r = status(i)
+elif tool == "task_status": r = status(p["taskId"])
+elif tool == "task_cancel":
+    d = T / p["taskId"]
+    try: os.killpg(int((d / "pid").read_text()), signal.SIGTERM)
+    except ProcessLookupError: pass
+    if not (d / "exit").exists(): (d / "exit").write_text("143")
+    r = dict(cancelled=True)
+else: sys.exit(f"unsupported {tool}")
+print(json.dumps(r))

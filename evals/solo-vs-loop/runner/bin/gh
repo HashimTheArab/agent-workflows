@@ -1,0 +1,23 @@
+#!/bin/bash
+# One open PR (work -> main) on the local remote, with no bots and no checks.
+R="git --git-dir=/work/remote.git"; B=/work/body.md; touch $B
+echo "$*" | head -c 300 | tr '\n' ' ' >> /work/logs/gh.log; echo >> /work/logs/gh.log
+f=""; prev=""; for a in "$@"; do [ "$prev" != --jq ] || f="$a"; prev="$a"; done
+out() { if [ -n "$f" ]; then jq -r "$f"; else cat; fi; }
+case "$1 $2" in
+  "auth git-credential") cat > /dev/null ;;
+  "api -X") jq -j .body > $B.new && mv $B.new $B; jq -n --arg d "$(date -u +%FT%TZ)" '{updated_at: $d}' | out ;;
+  "api graphql") h=$($R rev-parse work)
+    jq -n --arg h "$h" '[{data: {node: {headRefOid: $h, baseRefName: "main",
+      commits: {nodes: [{commit: {oid: $h, statusCheckRollup: {contexts: {pageInfo: {hasNextPage: false}, nodes: []}}}}]},
+      reviewThreads: {pageInfo: {hasNextPage: false}, nodes: []}}}}]' ;;
+  "api repos/"*/compare/*) r="${2##*/compare/}"; r="${r%%\?*}"
+    jq -n --arg m "$($R merge-base "${r%%...*}" "${r##*...}")" '{merge_base_commit: {sha: $m}}' | out ;;
+  "api repos/"*/pulls/*/*|"api repos/"*/commits/*) echo '[]' | out ;;
+  "api repos/"*/pulls/*) jq -n --arg h "$($R rev-parse work)" --arg b "$($R rev-parse main)" --rawfile body $B \
+      '{number: 1, state: "open", html_url: "https://github.com/o/r/pull/1", node_id: "PR_ID", body: $body,
+        base: {ref: "main", sha: $b, repo: {full_name: "o/r", default_branch: "main"}},
+        head: {ref: "work", sha: $h, repo: {full_name: "o/r", node_id: "REPO_ID"}}}' | out ;;
+  "api repos/"*) echo '{"node_id": "REPO_ID", "default_branch": "main"}' | out ;;
+  *) echo "gh stub: unsupported: $*" >&2; exit 1 ;;
+esac
