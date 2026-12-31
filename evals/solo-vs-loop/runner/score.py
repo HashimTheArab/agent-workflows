@@ -1,5 +1,5 @@
-"""Scores finished runs with replay.check and writes results.jsonl, which replay.py can recheck."""
-import json, sys
+"""Scores finished runs with replay.check and writes results.jsonl, which replay.py can recheck. Exits 1 if any expected run is incomplete."""
+import json, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from replay import check
@@ -32,24 +32,43 @@ def tokens(logs):
 
 
 def main():
-    click, out = sys.argv[1], Path(sys.argv[2])
+    click, out, only = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+    incomplete = []
+
+    def scored(row, tests, patch):
+        try:
+            return check(click, row, row["base"], tests, patch)
+        except (SystemExit, subprocess.CalledProcessError) as error:
+            return dict(error=str(error)[-2000:])
+
     archive = Path(__file__).resolve().parents[1] / "results-2026-12-15.jsonl"
     with (out / "results.jsonl").open("w") as results:
         for line in archive.read_text().splitlines():
             old = json.loads(line)
             row = {k: old[k] for k in ("case", "first", "base", "reference", "suites", "request")}
             for arm in ("solo", "loop"):
+                if only and only != f"{row['case']} {arm}":
+                    continue
                 run = out / "runs" / f"{row['case']}-{arm}"
                 if not (run / "result.json").exists():
+                    incomplete.append(f"{run.name}: no result")
                     continue
                 r = json.loads((run / "result.json").read_text())
                 for version in ("draft", "final"):
                     if version in r:
-                        r[version]["checks"] = check(click, row, row["base"], row["reference"], r[version]["patch"])
-                        r[version]["visible"] = check(click, row, row["base"], row["base"], r[version]["patch"] + r[version]["tests"])
+                        r[version]["checks"] = scored(row, row["reference"], r[version]["patch"])
+                        r[version]["visible"] = scored(row, row["base"], r[version]["patch"] + r[version]["tests"])
+                        if "error" in r[version]["checks"] or "error" in r[version]["visible"]:
+                            incomplete.append(f"{run.name}: {version} could not be scored")
+                if "error" in r or "final" not in r:
+                    incomplete.append(f"{run.name}: {r.get('error', 'no final version')[:300]}")
+                elif arm == "loop" and r["review_exit"] not in (0, 1):
+                    incomplete.append(f"{run.name}: review ended with {r['review_exit']}")
                 row[arm] = {k: v for k, v in r.items() if k not in ("case", "arm")} | tokens(run / "logs")
             if "solo" in row or "loop" in row:
                 print(json.dumps(row, ensure_ascii=False), file=results, flush=True)
+    if incomplete:
+        sys.exit("Incomplete runs, kept in the output:\n" + "\n".join(incomplete))
 
 
 if __name__ == "__main__":

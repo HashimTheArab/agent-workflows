@@ -1,7 +1,9 @@
 #!/bin/bash
 # collect.sh <click clone> <empty output dir>: runs all six tasks in both arms, then writes <output dir>/results.jsonl.
-# MODEL_PROXY=host:port is the only address agents can reach. EVAL_HOME holds config.toml (Codex) and settings.json (Claude Code).
-# ONLY="case arm" runs a single one.
+# MODEL_PROXY=host:port is where agents reach their models; host must be a name, not an IP or localhost. EVAL_HOME holds config.toml (Codex) and settings.json (Claude Code).
+# ONLY="case arm" runs a single one. Exits 1 if any expected run is incomplete.
+# Agents get no route to the internet, but can reach each other and may reach this host. Their containers run without seccomp or
+# AppArmor so Codex can nest its own sandbox. Use a disposable host.
 set -euo pipefail
 : "${MODEL_PROXY:?host:port}" "${EVAL_HOME:?directory with config.toml and settings.json}"
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd); click=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd)
@@ -10,7 +12,7 @@ tasks=$repo/evals/solo-vs-loop/results-2026-12-15.jsonl; image=solo-vs-loop net=
 mkdir -p "$out"/{kit/repo,runs,logs}
 cp -r "$here/bin" "$here/driver.py" "$out/kit/"; cp -r "$repo/scripts" "$repo/plugins" "$repo/models.json" "$out/kit/repo/" # no evals: they hold answers
 cleanup() { docker ps -aq --filter "network=$net" | xargs -r docker rm -f; docker network rm "$net"; rm -rf "$out"/runs/*/home; } >/dev/null 2>&1
-trap cleanup EXIT
+trap cleanup EXIT; trap 'exit 130' INT TERM
 docker build -q -t $image "$here" >/dev/null
 docker network create --internal "$net" >/dev/null
 docker run -d --name "$proxy" -e TO="$(getent ahostsv4 "${MODEL_PROXY%:*}" | awk 'NR == 1 { print $1 }')" -e PORT="${MODEL_PROXY##*:}" $image node -e '
@@ -45,4 +47,4 @@ while read -r case arm; do
 done < <(if [ -n "${ONLY:-}" ]; then echo "$ONLY"; else queue; fi)
 wait
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e 'GIT_CONFIG_VALUE_0=*' \
-  -v "$repo/evals/solo-vs-loop:/eval:ro" -v "$click:/click:ro" -v "$out:/out" $image python /eval/runner/score.py /click /out
+  -v "$repo/evals/solo-vs-loop:/eval:ro" -v "$click:/click:ro" -v "$out:/out" $image python /eval/runner/score.py /click /out "${ONLY:-}"
