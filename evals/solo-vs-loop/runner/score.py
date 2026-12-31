@@ -62,11 +62,15 @@ def main():
                             incomplete.append(f"{run.name}: {version} could not be scored")
                 if "error" in r or "final" not in r:
                     incomplete.append(f"{run.name}: {r.get('error', 'no final version')[:300]}")
+                elif arm == "loop" and r["approach_exit"] != 0:
+                    incomplete.append(f"{run.name}: approach check exited {r['approach_exit']}")
                 elif arm == "loop" and r["review_exit"] not in (0, 1):
                     incomplete.append(f"{run.name}: review ended with {r['review_exit']}")
                 row[arm] = {k: v for k, v in r.items() if k not in ("case", "arm")} | tokens(run / "logs")
             if "solo" in row or "loop" in row:
                 print(json.dumps(row, ensure_ascii=False), file=results, flush=True)
+    if not (out / "results.jsonl").stat().st_size:
+        incomplete.append("no runs were scored")
     if incomplete:
         sys.exit("Incomplete runs, kept in the output:\n" + "\n".join(incomplete))
 

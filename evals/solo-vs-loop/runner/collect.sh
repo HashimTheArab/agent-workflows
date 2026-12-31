@@ -9,6 +9,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd); click=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd)
 [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 1; }
 tasks=$repo/evals/solo-vs-loop/results-2026-12-15.jsonl; image=solo-vs-loop net=solo-vs-loop-$$ proxy=solo-vs-loop-proxy-$$
+if [ -n "${ONLY:-}" ]; then
+  read -r case arm extra <<<"$ONLY"
+  { [ -z "$extra" ] && [[ $arm = solo || $arm = loop ]] && jq -e -s --arg c "$case" 'any(.[]; .case == $c)' "$tasks" >/dev/null; } ||
+    { echo "ONLY must be a case and solo or loop, such as \"context loop\"; cases: $(jq -r .case "$tasks" | xargs)" >&2; exit 2; }
+  ONLY="$case $arm"
+fi
 mkdir -p "$out"/{kit/repo,runs,logs}
 cp -r "$here/bin" "$here/driver.py" "$out/kit/"; cp -r "$repo/scripts" "$repo/plugins" "$repo/models.json" "$out/kit/repo/" # no evals: they hold answers
 cleanup() { docker ps -aq --filter "network=$net" | xargs -r docker rm -f; docker network rm "$net"; rm -rf "$out"/runs/*/home; } >/dev/null 2>&1
