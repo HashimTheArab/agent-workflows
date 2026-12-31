@@ -478,6 +478,7 @@ t3.runTaskAsync({{ target: {{}}, prompt: 'check', schema: {{}}, timeoutMs: 1000 
         self.assertEqual(self.t3_cancels(), [{"taskId": "task-1", "reason": "timed out"}])
 
     def test_approach_returns_before_late_launch_cleanup(self) -> None:
+        self.addCleanup(self.wait_for_review_workers, "approach-review")
         (self.fake / "slow-review").write_text("4")
         r = subprocess.run(["node", str(CODEX_REVIEW), self.base, "--approach", "--approach-timeout", "1", "--done", "brief"],
                            cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=4)
@@ -753,17 +754,17 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         cancels = self.t3_cancels()
         self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
 
-    def wait_for_review_workers(self) -> None:
-        # A detached reviewer can still move its checkout after the workflow handles SIGTERM.
+    def wait_for_review_workers(self, review_kind: str) -> None:
+        # A detached reviewer can still move or remove its checkout after the caller returns.
         deadline = time.monotonic() + 10
-        for pid in (self.wt / ".git" / "codex-review").glob("*/pid"):
+        for pid in (self.wt / ".git" / review_kind).glob("*/pid"):
             marker = pid.with_name("exit")
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertTrue(marker.exists(), f"review did not finish before teardown: {pid.parent}")
 
     def interrupt_workflow(self, args: dict, group: bool = False) -> None:
-        self.addCleanup(self.wait_for_review_workers)
+        self.addCleanup(self.wait_for_review_workers, "codex-review")
         proc = subprocess.Popen(
             ["node", str(CONVERGE_PR)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
