@@ -96,7 +96,10 @@ if tool == "task_status":
     tid = payload["taskId"]
     polls_file = fake / f"{tid}.polls"
     polls = int(polls_file.read_text()) + 1
-    polls_file.write_text(str(polls))
+    # A deadline can kill this poll mid-write. Cancellation checks still need a valid count.
+    tmp = fake / f"{tid}.polls.{os.getpid()}"
+    tmp.write_text(str(polls))
+    tmp.replace(polls_file)
     req = json.loads((fake / f"{tid}.req.json").read_text())
     model = req["target"]["model"]
     provider = req["target"]["providerInstanceId"]
@@ -142,7 +145,11 @@ if tool == "task_status":
         if m_wt:
             Path(m_wt.group(1), "stray-closure.txt").write_text("mutated\\n")
     head = subprocess.check_output(["git", "-C", cwd, "rev-parse", "HEAD"], text=True).strip()
-    if (fake / f"answer-{tid}.json").exists():
+    named = fake / "answer-task-titles.json"
+    answers = json.loads(named.read_text()) if named.exists() else {}
+    if req.get("title") in answers:
+        body = json.dumps(answers[req["title"]]).replace("HEAD_SHA", head)
+    elif (fake / f"answer-{tid}.json").exists():
         body = (fake / f"answer-{tid}.json").read_text().replace("HEAD_SHA", head)
     elif req.get("title") == "converge-pr: judge r1":
         ids = list(dict.fromkeys(re.findall(r'"id":"([^"]+)"', req["task"])))
@@ -707,7 +714,8 @@ printf '{"head":"%s","findings":[]}\n' "$(git -C "$PWD" rev-parse HEAD)" > "$2"
         self.assertIn(f"-m {HOST_JUDGE['id']}", (self.fake / "cli-called").read_text())
 
     def test_sigterm_during_primary_review(self) -> None:
-        args = self.prepare_workflow()
+        # Exercise only the primary here. The parallel cancellation test expects both tasks.
+        args = {**self.prepare_workflow(), "deep": False}
         (self.fake / "hang").touch()
         try:
             self.interrupt_workflow(args)
@@ -745,7 +753,17 @@ sed "s/HEAD_SHA/$h/" "$FAKE/answer.json" > "$o"
         cancels = self.t3_cancels()
         self.assertTrue(any(c["taskId"] == "task-1" for c in cancels), cancels)
 
+    def wait_for_review_workers(self) -> None:
+        # A detached reviewer can still move its checkout after the workflow handles SIGTERM.
+        deadline = time.monotonic() + 10
+        for pid in (self.wt / ".git" / "codex-review").glob("*/pid"):
+            marker = pid.with_name("exit")
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), f"review did not finish before teardown: {pid.parent}")
+
     def interrupt_workflow(self, args: dict, group: bool = False) -> None:
+        self.addCleanup(self.wait_for_review_workers)
         proc = subprocess.Popen(
             ["node", str(CONVERGE_PR)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1557,14 +1575,22 @@ t3.runTaskAsync({{
                 {"id": "C1.2", "action": "rejected", "correctness": False, "test": "", "reason": "not real", "causedBy": ""},
             ],
         }))
-        (self.fake / "answer-task-4.json").write_text(json.dumps({
-            "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
-            "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+        # Closure and arbitration start together, so either can be task 4.
+        (self.fake / "answer-task-titles.json").write_text(json.dumps({
+            "converge-pr: closure r1": {
+                "head": "HEAD_SHA", "preserved": True, "evidence": ["checked"],
+                "results": [{"id": "C1.1", "closed": True, "reason": "ok"}],
+            },
+            "converge-pr: arbiter C1.2": {"verdict": "rejection-valid", "reason": "ok"},
         }))
-        (self.fake / "answer-task-5.json").write_text(json.dumps({"verdict": "rejection-valid", "reason": "ok"}))
         r1 = subprocess.run(["node", str(CONVERGE_PR)], input=json.dumps(args), cwd=self.wt, env=self.env, capture_output=True, text=True)
         self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
-        by_title = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in self.t3_calls()}
+        calls = self.t3_calls()
+        self.assertCountEqual(
+            [c["title"] for c in calls[3:]],
+            ["converge-pr: closure r1", "converge-pr: arbiter C1.2"],
+        )
+        by_title = {c["title"]: (c["target"]["providerInstanceId"], c["target"]["model"], c["role"]) for c in calls}
         self.assertEqual(by_title["converge-pr: fixer r1"], ("claudeProxy", RISKY["id"], "implementation"))
         self.assertEqual(by_title["converge-pr: closure r1"], ("claudeProxy", RISKY["id"], "review"))
         self.assertEqual(by_title["converge-pr: arbiter C1.2"], ("claudeProxy", RISKY["id"], "review"))

@@ -586,6 +586,88 @@ echo "$c"'''))
         self.assertEqual(json.loads(r.stdout)["findings"], [])
         self.assertEqual(len(self.calls()), 1)
 
+    def test_completed_review_does_not_wait_again_for_its_exit_file(self) -> None:
+        # Hold the worker until the poll is armed, then check events instead of elapsed time.
+        hook = self.tmp / "watch-exit.js"
+        hook.write_text("""const fs = require('node:fs'), timers = require('node:timers/promises')
+const file = name => process.env.FAKE + '/' + name
+if (process.argv.includes('--now')) {
+  const end = Date.now() + 5000
+  while (!fs.existsSync(file('armed')) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+} else {
+  const sleep = timers.setTimeout, schedule = setTimeout, cancel = clearTimeout
+  timers.setTimeout = (...args) => {
+    if (fs.existsSync(process.env.REVIEW_EXIT)) throw new Error('slept after the exit file arrived')
+    fs.writeFileSync(file('armed'), '')
+    return sleep(...args)
+  }
+  let poll
+  global.setTimeout = fn => {
+    poll = schedule(() => { fs.writeFileSync(file('fired'), ''); fn() }, 5000)
+    fs.writeFileSync(file('armed'), '')
+    return poll
+  }
+  global.clearTimeout = timer => {
+    if (timer === poll) fs.writeFileSync(file('cleared'), '')
+    cancel(timer)
+  }
+}
+""")
+        key = f"{self.git('rev-parse', 'HEAD')[:12]}-{self.base[:12]}"
+        marker = self.wt / ".git" / "codex-review" / key / "exit"
+        self.env.update(NODE_OPTIONS=f"--require {hook}", REVIEW_EXIT=str(marker))
+        r = self.review()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["findings"], [])
+        self.assertTrue((self.fake / "cleared").exists())
+        self.assertFalse((self.fake / "fired").exists())
+
+    def test_retry_preserves_the_failed_result_for_attached_callers(self) -> None:
+        hook = self.tmp / "attach.js"
+        hook.write_text("""const fs = require('node:fs'), file = name => process.env.FAKE + '/' + name
+function pause(ready, release) {
+  fs.writeFileSync(file(ready), '')
+  const end = Date.now() + 10000
+  while (!fs.existsSync(file(release)) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+}
+if (process.argv.includes('--now')) pause('started', 'attached')
+else if (process.env.ATTACH) {
+  // Simulate waiting longer than --wait for the launch lock, before polling starts.
+  const open = fs.openSync, now = Date.now
+  fs.openSync = (path, ...args) => {
+    if (String(path).endsWith('/lock')) Date.now = () => now() + 600000
+    return open(path, ...args)
+  }
+  const schedule = setTimeout
+  global.setTimeout = fn => { pause('attached', 'resume'); return schedule(fn, 0) }
+}
+""")
+        wrong = self.fake / "wrong"
+        wrong.touch()
+        env = {**self.env, "NODE_OPTIONS": f"--require {hook}"}
+        cmd = ["node", str(SCRIPT), self.base]
+        with subprocess.Popen(cmd, cwd=self.wt, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+            deadline = time.monotonic() + 5
+            while not (self.fake / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.fake / "started").exists())
+            with subprocess.Popen(cmd, cwd=self.wt, env={**env, "ATTACH": "1"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as other:
+                try:
+                    first = owner.communicate(timeout=10)
+                    self.assertEqual(owner.returncode, 3, first)
+                    self.assertTrue((self.fake / "attached").exists())
+                    wrong.unlink()
+                    # An immediate retry has no wait budget while the second reader is paused.
+                    retry = subprocess.run([*cmd, "--wait", "0"], cwd=self.wt, env=self.env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(retry.returncode, 75, retry.stderr)
+                finally:
+                    (self.fake / "resume").touch()
+                second = other.communicate(timeout=10)
+                self.assertEqual(other.returncode, 3, second)
+                self.assertEqual(second, first)
+        self.assertEqual(self.review().returncode, 0)
+        self.assertEqual(len(self.calls()), 2)
+
     def test_concurrent_callers_share_one_review(self) -> None:
         (self.fake / "sleep").write_text("1")
         ps = [subprocess.Popen(["node", str(SCRIPT), self.base], cwd=self.wt, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(6)]
