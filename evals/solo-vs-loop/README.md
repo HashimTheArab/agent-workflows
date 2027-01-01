@@ -23,8 +23,8 @@ publishing them, so its final version is its draft.
 | Passing drafts that review broke | | 1 | | 0 |
 | Median active time per task | 2 min 6 s | 20 min 26 s | 2 min 45 s | 9 min 54 s |
 | CLI sessions | 6 | 82 | 6 | 49 |
-| Input tokens including cache reads | 2,834,624 | 30,989,828 | 3,464,070 | 9,400,612 |
-| Output tokens | 23,287 | 328,796 | 28,010 | 226,030 |
+| Input tokens including cache reads | 2,834,624 | 30,989,828 | 3,464,070 | 8,998,870 |
+| Output tokens | 23,287 | 328,796 | 28,010 | 221,207 |
 | Source lines added plus deleted | 247 | 677 | 240 | 328 |
 
 ## What did review add?
@@ -69,7 +69,8 @@ Besides the workflow, three things changed since December 15:
   one PR, no bots and no checks.
 
 So the gain is not all from the workflow. Active time adds design, build and review, excluding queues.
-Token totals combine provider reports and do not measure spend.
+Token totals combine provider reports and do not measure spend. We could not recheck how December's lost
+collector counted resumed sessions.
 
 ## Replay offline
 
@@ -90,7 +91,8 @@ counts for all 18 versions, with each agent's editable tests and with upstream t
 ## Collect fresh runs
 
 [collect.sh](runner/collect.sh) is a portable rewrite of the host-specific script that collected these results.
-The agent steps are the same files. We tested the rewrite end to end on one solo task, so its loop arm and
+The agent steps are the same, except that it now clears unpushed files before recording the final version.
+No published run had any. We tested the rewrite end to end on one solo task, so its loop arm and
 three-worker queue are untested. Try `ONLY="context loop"` before a full run, which starts about 55 paid
 sessions and takes about 30 minutes.
 

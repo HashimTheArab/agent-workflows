@@ -55,6 +55,6 @@ try:
             except subprocess.TimeoutExpired: R["review_exit"] = "timeout"
         R["review_s"] = round(time.monotonic() - t, 1)
         git("fetch", "-q", "origin", "work"); R["unpushed"] = git("rev-parse", "HEAD") != git("rev-parse", "FETCH_HEAD")
-        git("reset", "-q", "--hard", "FETCH_HEAD"); snap("final")
+        git("reset", "-q", "--hard", "FETCH_HEAD"); git("clean", "-qfd"); snap("final") # unpushed leftovers are not the result
 except Exception as e: R["error"] = f"{type(e).__name__}: {e}"[-3000:]
 save()

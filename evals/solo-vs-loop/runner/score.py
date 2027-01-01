@@ -8,15 +8,19 @@ from replay import check
 def tokens(logs):
     """Counts sessions and tokens. Input includes cache reads. A session cut off before reporting usage counts as incomplete."""
     total = dict(codex_sessions=0, claude_sessions=0, incomplete=0, input=0, cached=0, output=0)
-    for log in logs.glob("codex-*.jsonl"):
+    threads = {}  # A resumed thread reports its running total, so only its latest usage counts.
+    for log in sorted(logs.glob("codex-*.jsonl")):
         total["codex_sessions"] += 1
-        usage = [json.loads(line)["usage"] for line in log.open() if line.startswith('{"type":"turn.completed"')]
+        events = [json.loads(line) for line in log.open() if line.startswith(('{"type":"thread.started"', '{"type":"turn.completed"'))]
+        usage = [event["usage"] for event in events if event["type"] == "turn.completed"]
         if not usage:
             total["incomplete"] += 1
             continue
-        total["input"] += usage[-1]["input_tokens"]
-        total["cached"] += usage[-1]["cached_input_tokens"]
-        total["output"] += usage[-1]["output_tokens"]
+        threads[next(event["thread_id"] for event in events if event["type"] == "thread.started")] = usage[-1]
+    for usage in threads.values():
+        total["input"] += usage["input_tokens"]
+        total["cached"] += usage["cached_input_tokens"]
+        total["output"] += usage["output_tokens"]
     for log in logs.glob("claude-*.json"):
         total["claude_sessions"] += 1
         try:
