@@ -1,0 +1,3 @@
+#!/bin/bash
+f="/work/logs/claude-$(date +%s%N)-$$.json"
+/usr/local/bin/claude "$@" | tee "$f"; exit "${PIPESTATUS[0]}"

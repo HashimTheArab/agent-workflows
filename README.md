@@ -77,7 +77,7 @@ Skills stay short and avoid restating what the host already does well.
 
 | Skill | What it does | Evals |
 | --- | --- | --- |
-| [`delivery-loop`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md) | Cut, build, independently review, and verify a code PR against requested outcomes. | [Solo vs loop (6 Click tasks)](evals/solo-vs-loop/README.md), [18 merged PRs](evals/delivery-loop/README.md) (earlier multi-round workflow) |
+| [`delivery-loop`](plugins/engineering-workflows/skills/delivery-loop/SKILL.md) | Cut, build, independently review, and verify a code PR against requested outcomes. | [Solo vs loop (6 Click tasks, 0.18.0)](evals/solo-vs-loop/README.md), [18 merged PRs](evals/delivery-loop/README.md) (earlier multi-round workflow) |
 | [`blast-radius`](plugins/engineering-workflows/skills/blast-radius/SKILL.md) | Map the one safety fact and apply the 5-rung proof ladder before risky edits or reviews. | — |
 | [`advisory-panel`](plugins/engineering-workflows/skills/advisory-panel/SKILL.md) | Consult a read-only 3-model advisory panel before architecture, design, sequencing, or non-obvious coding decisions, with evidence-based coordinator synthesis and blind PR review handoff. | — |
 | [`simplify-diff`](plugins/engineering-workflows/skills/simplify-diff/SKILL.md) | Find the smallest correct version of an overgrown diff on request. | [12 paired Claude Code edits](evals/simplify-diff/README.md) |

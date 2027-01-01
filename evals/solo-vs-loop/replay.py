@@ -42,9 +42,10 @@ def check(repo, task, source, tests, patch=""):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("click", help="Local Click repository containing the pinned commits")
-    repo = parser.parse_args().click
-    archive = Path(__file__).resolve().with_name("results.jsonl")
-    tasks = [json.loads(line) for line in archive.read_text().splitlines()]
+    parser.add_argument("archive", nargs="?", type=Path, default=Path(__file__).resolve().with_name("results.jsonl"))
+    args = parser.parse_args()
+    repo = args.click
+    tasks = [json.loads(line) for line in args.archive.read_text().splitlines()]
     if len(tasks) != 6 or len({task["case"] for task in tasks}) != 6:
         sys.exit("Expected six distinct Click cases")
     versions = (("solo", "final"), ("loop", "draft"), ("loop", "final"))

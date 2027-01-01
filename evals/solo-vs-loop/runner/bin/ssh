@@ -1,0 +1,5 @@
+#!/bin/bash
+# Serves the local bare remote for git, and names the real host for ssh -G.
+last="${!#}"
+if [ "$1" = -G ]; then echo "hostname $last"; exit; fi
+cmd="${last%% *}"; exec git "${cmd#git-}" /work/remote.git
