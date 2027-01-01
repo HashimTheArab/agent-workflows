@@ -105,6 +105,30 @@ class CodexReviewTest(unittest.TestCase):
         self.assertEqual(os.readlink(workflow), "another checkout")
         self.assertFalse(review.is_symlink())
 
+    def test_opencode_install_links_skills_and_uninstalls_only_its_links(self) -> None:
+        install = SCRIPT.parents[1] / "install.sh"
+        directory = self.tmp / "custom bin"
+        directory.mkdir()
+        config = self.tmp / "config"
+        skills = SCRIPT.parents[1] / "plugins" / "engineering-workflows" / "skills"
+        names = sorted(p.name for p in skills.iterdir() if p.is_dir())
+        target = config / "opencode" / "skills"
+        target.mkdir(parents=True)
+        (target / names[0]).write_text("mine")
+        env = {**self.env, "AGENT_WORKFLOWS_BIN": str(directory), "XDG_CONFIG_HOME": str(config)}
+        self.assertNotEqual(subprocess.run([install, "--opencode"], env=env, capture_output=True).returncode, 0)
+        self.assertFalse((directory / "converge-pr").exists())
+        (target / names[0]).unlink()
+        for _ in range(2):
+            subprocess.run([install, "--opencode"], env=env, check=True, capture_output=True)
+        for name in names:
+            self.assertEqual(os.readlink(target / name), str(skills / name))
+        (target / names[0]).unlink()
+        (target / names[0]).symlink_to("another checkout")
+        subprocess.run([install, "--opencode", "--uninstall"], env=env, check=True, capture_output=True)
+        self.assertEqual(os.readlink(target / names[0]), "another checkout")
+        self.assertFalse((target / names[-1]).is_symlink())
+
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.wt), *args], check=True, env=self.env, capture_output=True, text=True).stdout.strip()
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the engineering-workflows plugin for Claude Code and Codex."""
+"""Validate the engineering-workflows plugin for Claude Code, Codex, omp, and OpenCode."""
 
 from __future__ import annotations
 
@@ -71,6 +71,10 @@ def validate_manifests() -> None:
         market = load_json(path)
         if market.get("name") != "hashim-workflows":
             fail(f"{label} marketplace name must be 'hashim-workflows'")
+        owner = market.get("owner")
+        owner_name = owner.get("name") if isinstance(owner, dict) else None
+        if label == "Claude" and not (isinstance(owner_name, str) and owner_name):
+            fail("Claude marketplace must declare owner.name as a nonempty string for omp")
         entry = next((e for e in market.get("plugins", []) if e.get("name") == expected), None)
         if entry is None:
             fail(f"{label} marketplace does not expose {expected}")
