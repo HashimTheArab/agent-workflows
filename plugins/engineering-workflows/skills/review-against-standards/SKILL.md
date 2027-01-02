@@ -67,15 +67,18 @@ Write the checks before building, or before opening the result. Never move a che
   their history, author names, leading filenames, your diagnosis and any working name or motif under review. Pass
   an owner direction as a constraint, never as a view to agree with. Reread the packet and strip any leak.
 - Give alternatives neutral labels in a varied order.
-- Use a two-stage packet for first impressions or naming. Stage 1 sends only the candidate artifact (no task framing,
-  fact sheet, checks or shortlist) to collect the unaided reading (what is this, who is it for, what can I do now)
-  or the judge's own name candidates. Stage 2 sends the full packet. A primed answer is not blind evidence.
-- Each judge does the core task first, then returns under a word cap: met, failed or unknown for every Sourced
-  check, with evidence (screenshot region, URL and selector, file and line, walkthrough step); every claim
-  missing from or contradicting the fact sheet; risk notes on Predicted items; for each failure, what the person
-  hits, the effect and the smallest fix; what it could not verify; Taste notes in a separate, unscored list. Allow
-  no findings or a tie. No numeric scores. A pass without evidence counts as unknown. No edits, posting or further
-  delegation.
+- Use a two-stage packet for first impressions, naming, or **Phase 0 Blind Cold Reads** of live user journeys (such as
+  ad → landing → onboarding). Stage 1 sends only the candidate artifact or live entry assets + captures — with zero
+  analytics, funnel numbers, owner complaints, task framing, or checks — to record unaided comprehension, expectation
+  clashes, and felt friction before confirmation bias sets in. Stage 2 sends the full packet.
+- An optional Taste critic (`roles.taste` in `models.json`, when available) may join Stage 1 or the review pass to
+  return a separate, unscored, word-capped Taste list (copy, voice, hierarchy, felt friction). Taste notes go to the
+  owner and never gate pass/fail.
+- Each judge does the core task first, then returns under a word cap: met, failed or unknown for every Sourced check,
+  with evidence (screenshot region, URL and selector, file and line, walkthrough step); fact-sheet contradictions;
+  Predicted risk notes; for each failure, what breaks, effect and smallest fix; unverified items; Taste notes separately
+  and unscored. Allow no findings or a tie. No numeric scores. A pass without evidence counts as unknown. No edits,
+  posting or further delegation.
 
 ## 4. Decide
 

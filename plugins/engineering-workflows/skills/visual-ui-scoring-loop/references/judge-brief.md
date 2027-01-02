@@ -26,8 +26,8 @@ Facts: {{each with its source, or "none"}}
    count. Return INVALID if you cannot view images.
 3. From the pixels alone, do the user's task in each state. Note where you hesitate, misread or cannot continue.
 4. Read report.json. Judge each waiver and each undecided axe result yourself; a weak reason is a finding.
-5. Check H1-H13 one by one, then score the five categories. Use source only to confirm a cause and to check H5 and
-   H12. For H4, confirm the hits listed above.
+5. Check the hard bans (H1–H3, H6–H13) and style hygiene (H4, H5) one by one, then score the five categories. Use
+   source only to confirm a cause and to check H5 and H12. For H4, confirm the hits listed above.
 6. Repeat step 1. Return INVALID if the head moved.
 
 Score what is there, not the effort behind it. Report no defect you cannot point to, and hide none you can.
@@ -54,7 +54,7 @@ PNGs opened: <n> of <n in manifest>
 | Ban | Result | Evidence |
 | --- | --- | --- |
 | H1 | pass, FAIL (F1) or n/a | PNG or file:line, or the reason for n/a |
-| ... one row each through H13 | | |
+| ... one row each for hard bans (H1–H3, H6–H13); note H4/H5 hygiene hits in Findings | | |
 
 | Finding | Severity | Correctness | Screenshot or File | Concrete Fix |
 | --- | --- | --- | --- | --- |

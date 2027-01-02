@@ -16,7 +16,7 @@ Setup, commands and recipes: [execution](references/execution.md).
 
 Visual acceptance needs all of this on one head SHA:
 
-- **Every** judge returns 0 P0, 0 P1, 0 `H1`–`H13` violations, 0 correctness defects and at least 90/100. Never
+- **Every** judge returns 0 P0, 0 P1, 0 hard-ban violations, 0 correctness defects and at least 90/100. Never
   average: one judge short is a fail, and so is a 95 with an open P1.
 - The browser gate and the repo's own build and tests are green. A native app meets the
   [native rows](references/execution.md#native-apps) instead of the browser gate.
@@ -34,9 +34,14 @@ Spend no judge tokens until this passes.
 - Commit and push, then serve a production build of that commit with synthetic fixtures. Never capture real user data.
 - Cover every state the surface has: default or empty, populated or live, edge (partial or withheld), error or
   failed, and no data. Add open dialogs and menus. Name any state that does not apply and why.
+- Before Round 1, list the surface's key interactive transitions (back/reload, leave-and-return such as legal or OAuth,
+  mode/consent toggles, scrolled sticky headers) and cover each with a gate `act`/`verify` state or state why it does
+  not apply. Missing transitions cause avoidable extra rounds.
 - Add stress states, marked `stress: true`: a 64-character unbroken identifier, names that collide once truncated,
   null, malformed and future timestamps, zero and very large values, a slow refresh, and a refresh that fails after a
   good load. The gate checks them; judges see one only when it needs a person's eye. At least one state stays core.
+- For mobile surfaces opened in short in-app webviews (such as social ads), configure `viewports` (e.g. `390×677`,
+  `402×383`) so the gate checks and captures short folds and height breakpoints alongside `390×844` and `1440×900`.
 - Run `node <this skill>/scripts/ui-gate.mjs <config>`. The header of [the script](scripts/ui-gate.mjs) documents the
   config. Exit 1 is a UI failure to fix; exit 2 means the run itself is invalid. Settle every warning, then open the PNGs
   yourself: a wrong fixture wastes the round.
@@ -44,7 +49,7 @@ Spend no judge tokens until this passes.
 
 | Check | Passes when |
 | --- | --- |
-| Captures | Every state has PNGs at 1440×900 and 390×844: the fold, plus the full page when it is taller than the screen and no menu or modal covers it. Any other width that fails gets one too |
+| Captures | Every state has PNGs at 1440×900, 390×844, and any configured `viewports`: the fold, plus the full page when taller than the screen and no menu or modal covers it. Any other width that fails gets one too |
 | Widths | Every check marked * holds at 320, 390, 640, 768, 1024, 1280, 1440 and both sides of every CSS breakpoint |
 | Accessibility | Zero axe violations, and every result axe could not decide has a written disposition |
 | Overflow * | `scrollWidth <= clientWidth` on the document |
@@ -53,7 +58,7 @@ Spend no judge tokens until this passes.
 | Edge clicks * | `elementFromPoint` near all four corners and edges of each control returns that control |
 | Keyboard * | Real `Tab` and `Shift+Tab` presses reach every control outside arrow-key widgets, never get stuck, show where focus is, and never leave it under a sticky bar |
 | Layout shift * | CLS stays below 0.1 with API responses arriving 400ms late |
-| Above the fold | At 390×844 the primary value is fully visible: no sliced digits, no ellipsis, nothing on top of it |
+| Above the fold | At 390×844 and any configured `viewports`, the primary value is fully visible: no sliced digits, no ellipsis, nothing on top of it |
 | Reduced motion | Nothing keeps moving under `prefers-reduced-motion` |
 | Evidence | The tree stays clean on one commit, every fetch has a fixture, and no image or script is broken |
 
@@ -62,9 +67,12 @@ Breakpoints matter because a layout that starts at 1101px but needs 1258px overl
 
 ## 2. Judge blind
 
-- Use at least three judges from distinct model families that can view images: Opus, Astra and Gemini Neon by default
-  (`roles.panel` in `models.json`), within any model allowlist. Extra seats only add to these. If a family is missing,
-  say so and report the loop incomplete; never substitute silently.
+- Use three gating judges from distinct model families that can view images: Opus, Astra and Gemini Neon by default
+  (`roles.panel` in `models.json`), within any model allowlist. If a family is missing, say so and report the loop
+  incomplete; never substitute silently.
+- An optional Taste critic (`roles.taste` in `models.json`, when enabled on the host) may run once on Round 1 or the
+  final pass with at most five unscored craft/copy notes (region + concrete replacement). It never scores, never joins
+  the pass quorum, and cannot veto or force an extra round; factual defects it flags count only once verified.
 - Give each judge a neutral [packet](references/execution.md#judge-packet) and the filled-in
   [brief](references/judge-brief.md) in a fresh read-only thread, all in parallel. The packet holds the core states,
   the gate report, the [rubric](references/rubric.md) and a source snapshot without Git data. Leave out builder notes,

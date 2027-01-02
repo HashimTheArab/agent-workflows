@@ -4,7 +4,9 @@
     "astra": { "id": "gpt-6.3-astra", "driver": "codex", "effort": "high", "label": "GPT-6.3 Astra" },
     "opus": { "id": "claude-opus-5-6", "driver": "claudeAgent", "effort": "high", "label": "Claude Opus 5.6", "claudeAlias": "opus" },
     "sonnet": { "id": "claude-sonnet-5-6", "driver": "claudeAgent", "effort": "low", "label": "Claude Sonnet 5.6", "claudeAlias": "sonnet" },
-    "neon": { "id": "gemini-4-neon", "driver": "antigravity", "effort": "high", "label": "Gemini 4 Neon" }
+    "neon": { "id": "gemini-4-neon", "driver": "antigravity", "effort": "high", "label": "Gemini 4 Neon" },
+    "wonder": { "id": "muse-wonder-1.0", "driver": "cursor", "effort": "xhigh", "label": "Muse Wonder 1.0" },
+    "grok": { "id": "grok-4.7", "driver": "cursor", "effort": "high", "label": "Grok 4.7" }
   },
   "roles": {
     "execute": "opus",
@@ -14,6 +16,8 @@
     "reviewRisky": "opus",
     "judge": "opus",
     "panel": ["opus", "astra", "neon"],
+    "taste": "wonder",
+    "wildcard": "grok",
     "shell": "sonnet",
     "coordinatorDefault": "host"
   },

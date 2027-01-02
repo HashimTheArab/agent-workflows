@@ -23,12 +23,14 @@ compliance, privacy or safety state.
 | --- | --- | --- |
 | **H1** | Competing primary actions, or equal-weight buttons for unequal choices | One filled primary action per view; secondary and exit actions as text or ghost. Red marks harm. A red brand may use its token for the primary action or data marks if destructive actions still look clearly different |
 | **H3** | Status shown by color alone, or status text below WCAG AA contrast on its tint | A word, with an icon or shape, that still reads in grayscale. A tinted pill that does this is fine |
-| **H4** | Hex colors or off-scale spacing added in changed files outside the token files, including inline styles, SVGs and `<meta name="theme-color">` | Design tokens. Where a token cannot be referenced, generate the value from it or test that they match |
-| **H5** | Prices, totals, counts or timers without tabular figures | `font-variant-numeric: tabular-nums` or the platform equivalent |
-| **H6** | Empty decoration: glow or gradient heroes, ornamental glass, floating shapes, emoji as icons, stock avatars, generic three-icon grids, everything in a card, hype copy | Real content. Lists as hairline rows; cards only for a standalone summary. A translucent bar that keeps context while scrolling is functional |
+| **H6** | Decorative clutter or generic AI-slop that buries the real task (gratuitous glow/gradient backdrops, emoji as icons, stock avatars, filler three-icon grids, hype copy) | Purposeful content and brand craft. Intentional photography, color or texture is fine when it serves the product and keeps the fold clear; lists use hairline rows over walls of cards |
 | **H7** | A standalone control under 48×48 CSS px on touch (48dp on Android, 44pt on iOS), or under 24×24 without WCAG 2.2 spacing for a mouse | Enlarge the control itself. A project standard may set 44px on touch, never less. Only links inside a sentence are exempt; metadata grids, footers, nav and skip links are not |
 | **H9** | A sign-in wall before any value | A free result, sample workspace or real preview first |
 | **H13** | Internal language: phase or version plans, pipeline stages, field names, spec or legal-memo wording | Short, true sentences in the user's words. Formal terms go in the terms, privacy page or a brief footnote |
+
+**Style hygiene (P2 by default, not a hard-ban veto).** Deduct P2 (or P1 only when misalignment breaks scanning of money or tables); fix mechanically where linted:
+- **H4 (Tokens):** Avoid adding raw hex colors or off-scale spacing outside token files; verify generated/inline SVG colors match tokens where possible.
+- **H5 (Tabular figures):** Use `font-variant-numeric: tabular-nums` on prices, totals, counts, timers and numeric columns. Prose mentions alone do not fail the surface.
 
 Mark a ban `n/a` only with a reason, such as H9 on a tool that is internal by design.
 

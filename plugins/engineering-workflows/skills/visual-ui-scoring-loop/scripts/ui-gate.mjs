@@ -30,6 +30,7 @@
 //   // themes: ['light', 'dark'],         // default ['light']
 //   // widths: [905],                     // extra widths to check, e.g. for container queries or JS breakpoints
 //   // captureWidths: [768],              // extra widths to capture, besides 390 and 1440
+//   // viewports: [{ width: 390, height: 677 }], // extra width×height viewports to check and capture (e.g. short webviews)
 //   // minTarget: { mobile: 48, desktop: 24 }, // mobile may go down to 44, desktop never below 24
 //   // waivers: [{ rule: 'overlap', selector: '.map-label', state: 'populated', reason: 'why this is acceptable' }],
 //   // deps: '../ui-gate-deps',           // where playwright and @axe-core/playwright are, relative to this file
@@ -88,6 +89,7 @@ function mediaFeatures(query) {
   return found;
 }
 const widthTerms = (query) => mediaFeatures(query).filter((f) => /\bwidth\b/.test(f)).flatMap((f) => f.split(/[<>]=?|=|:/)).map((t) => t.trim()).filter((t) => t && !/width$/.test(t));
+const heightTerms = (query) => mediaFeatures(query).filter((f) => /\bheight\b/.test(f)).flatMap((f) => f.split(/[<>]=?|=|:/)).map((t) => t.trim()).filter((t) => t && !/height$/.test(t));
 
 // Every width a media query mentions, in px. Both bounds of `(400px <= width <= 800px)` count.
 export function parseMediaWidths(query) {
@@ -96,10 +98,78 @@ export function parseMediaWidths(query) {
 // The widths it mentions that have no fixed value, like `calc(10vw + 500px)`.
 export const unreadableWidths = (query) => widthTerms(query).filter((term) => toPx(term) === null);
 
+// Every height a media query mentions, in px.
+export function parseMediaHeights(query) {
+  return heightTerms(query).map(toPx).filter((px) => px !== null);
+}
+// The heights it mentions that have no fixed value, like `calc(50vh + 40px)`.
+export const unreadableHeights = (query) => heightTerms(query).filter((term) => toPx(term) === null);
+
+// Returns width bounds [min, max] from a single media-query clause, ignoring unreadable width terms.
+function clauseWidthBounds(clause) {
+  let min = 0, max = Infinity;
+  for (const f of mediaFeatures(clause)) {
+    const minM = /^min-width\s*:\s*(.+)$/i.exec(f), maxM = /^max-width\s*:\s*(.+)$/i.exec(f);
+    if (minM) { const px = toPx(minM[1].trim()); if (px !== null) min = Math.max(min, px); continue; }
+    if (maxM) { const px = toPx(maxM[1].trim()); if (px !== null) max = Math.min(max, px); continue; }
+    if (!/\bwidth\b/i.test(f)) continue;
+    const parts = f.split(/(<=|>=|<|>|=)/).map((s) => s.trim()).filter(Boolean);
+    for (let i = 0; i + 2 < parts.length; i += 2) {
+      const [lhs, op, rhs] = [parts[i], parts[i + 1], parts[i + 2]];
+      if (/^width$/i.test(lhs)) {
+        const px = toPx(rhs); if (px === null) continue;
+        if (op === '>=' || op === '>') min = Math.max(min, op === '>' ? px + 1 : px);
+        if (op === '<=' || op === '<') max = Math.min(max, op === '<' ? px - 1 : px);
+        if (op === '=') { min = Math.max(min, px); max = Math.min(max, px); }
+      } else if (/^width$/i.test(rhs)) {
+        const px = toPx(lhs); if (px === null) continue;
+        if (op === '<=' || op === '<') min = Math.max(min, op === '<' ? px + 1 : px);
+        if (op === '>=' || op === '>') max = Math.min(max, op === '>' ? px - 1 : px);
+        if (op === '=') { min = Math.max(min, px); max = Math.min(max, px); }
+      }
+    }
+  }
+  return [min, max];
+}
+
+// Warns when a CSS height breakpoint is not crossed by viewports matching that clause's width bounds.
+export function uncoveredHeightWarnings(queries, viewports) {
+  const out = new Set();
+  for (const query of queries) {
+    for (const clause of query.split(',')) {
+      const heights = parseMediaHeights(clause).filter((h) => h >= 240 && h <= 2000);
+      if (!heights.length) continue;
+      const [minW, maxW] = clauseWidthBounds(clause);
+      const matching = viewports.filter((v) => v.width >= minW && v.width <= maxW);
+      const scope = minW > 0 && maxW < Infinity ? ` (width ${minW}-${maxW}px)` : minW > 0 ? ` (width >= ${minW}px)` : maxW < Infinity ? ` (width <= ${maxW}px)` : '';
+      for (const h of heights) {
+        if (!(matching.some((v) => v.height <= h) && matching.some((v) => v.height > h))) {
+          out.add(`height breakpoint ${h}px${scope} is not crossed by tested viewports; add a { width, height } entry to viewports`);
+        }
+      }
+    }
+  }
+  return [...out].sort();
+}
+
 // min-width flips between b-1 and b, max-width between b and b+1, so check all three.
 export function computeWidths(breakpoints, extra = []) {
   const edges = breakpoints.filter((b) => b > 320 && b <= 2560).flatMap((b) => [b - 1, b, b + 1]);
   return [...new Set([...BASE_WIDTHS, ...extra, ...edges])].sort((a, b) => a - b);
+}
+
+// Combines standard width jobs with optional custom width×height viewports, deduped by exact size.
+export function computeViewports(widths, captureWidths, extraViewports = []) {
+  const out = [], seen = new Set();
+  const add = (width, height, capture, explicit = false) => {
+    const key = `${width}x${height}`;
+    const existing = out.find((v) => v.width === width && v.height === height);
+    if (existing) { existing.capture ||= capture; existing.explicit ||= explicit; return; }
+    if (!seen.has(key)) { seen.add(key); out.push({ width, height, capture, explicit }); }
+  };
+  for (const width of widths) add(width, width < TOUCH_BELOW ? 844 : 900, captureWidths.has(width), false);
+  for (const vp of extraViewports) add(vp.width, vp.height, true, true);
+  return out;
 }
 
 export const safeName = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'state';
@@ -111,12 +181,14 @@ export function validateConfig(cfg) {
   if (!cfg || typeof cfg !== 'object') return ['the config must export a default object'];
   const problems = [], need = (ok, message) => { if (!ok) problems.push(message); };
   const widths = (list) => Array.isArray(list) && list.every((w) => Number.isInteger(w) && w >= 320);
+  const viewports = (list) => Array.isArray(list) && list.every((v) => v && typeof v === 'object' && Number.isInteger(v.width) && v.width >= 320 && Number.isInteger(v.height) && v.height >= 240);
   need(typeof cfg.baseURL === 'string' && /^https?:\/\//.test(cfg.baseURL), 'baseURL must be an http(s) URL');
   need(typeof cfg.out === 'string' && cfg.out.trim(), 'out must name an output directory');
   need(cfg.api === null || (typeof cfg.api === 'string' && cfg.api) || cfg.api instanceof RegExp, 'api must be a glob or RegExp, or null when the page calls no API');
   need(cfg.themes === undefined || (Array.isArray(cfg.themes) && cfg.themes.length && cfg.themes.every((t) => t === 'light' || t === 'dark')), "themes must list 'light', 'dark' or both");
   need(cfg.widths === undefined || widths(cfg.widths), 'widths must be whole numbers of at least 320');
   need(cfg.captureWidths === undefined || widths(cfg.captureWidths), 'captureWidths must be whole numbers of at least 320');
+  need(cfg.viewports === undefined || viewports(cfg.viewports), 'viewports must be { width, height } objects with whole numbers width >= 320 and height >= 240');
   for (const [device, least] of [['mobile', 44], ['desktop', 24]]) need(Number.isFinite(targetSizes(cfg)[device]) && targetSizes(cfg)[device] >= least, `minTarget.${device} must be a number of at least ${least}`);
   const states = Object.entries(cfg.states ?? {});
   need(states.length, 'states must define at least one state');
@@ -143,7 +215,7 @@ export function findWaiver(failure, waivers) {
   return waivers.findIndex((w, i) => w.rule === failure.rule && (!w.state || w.state === failure.state) && (!w.selector || failure.waived?.includes(i)));
 }
 
-// One entry per distinct problem, with the widths it appears at, in a stable order.
+// One entry per distinct problem, with the widths (or width×height labels) it appears at, in a stable order.
 export function mergeByWidth(entries) {
   const merged = new Map();
   for (const { width, waived, ...rest } of entries) {
@@ -151,8 +223,10 @@ export function mergeByWidth(entries) {
     if (!entry.widths.includes(width)) entry.widths.push(width);
     merged.set(key, entry);
   }
+  const parseSize = (v) => (typeof v === 'number' ? [v, Infinity] : v.split('x').map(Number));
+  const cmpSize = (a, b) => { const [aw, ah] = parseSize(a), [bw, bh] = parseSize(b); return aw - bw || ah - bh; };
   const order = (e) => [e.rule, e.state, e.theme, e.detail ?? e.selector].join('\u0000');
-  return [...merged.values()].map((e) => ({ ...e, widths: e.widths.sort((a, b) => a - b) })).sort((a, b) => (order(a) < order(b) ? -1 : 1));
+  return [...merged.values()].map((e) => ({ ...e, widths: e.widths.sort(cmpSize) })).sort((a, b) => (order(a) < order(b) ? -1 : 1));
 }
 
 // CLS as browsers report it: the worst burst of shifts under 1s apart, each burst lasting at most 5s.
@@ -225,11 +299,11 @@ async function runGate({ configPath, allowDirty }) {
   const browser = await chromium.launch();
 
   // Opens one state in a fresh context, waits for its data, then runs its `act`.
-  const open = async ({ name, state, theme, width, reducedMotion = 'no-preference' }) => {
-    const touch = width < TOUCH_BELOW, viewport = { width, height: touch ? 844 : 900 };
+  const open = async ({ name, state, theme, width, height, capture: shouldCapture = captureWidths.has(width), reducedMotion = 'no-preference' }) => {
+    const touch = width < TOUCH_BELOW, viewport = { width, height: height ?? (touch ? 844 : 900) };
     const context = await browser.newContext({
       locale: 'en-US', timezoneId: 'UTC', ...cfg.contextOptions,
-      baseURL: cfg.baseURL, viewport, deviceScaleFactor: touch && captureWidths.has(width) ? 2 : 1, hasTouch: touch, isMobile: touch,
+      baseURL: cfg.baseURL, viewport, deviceScaleFactor: touch && shouldCapture ? 2 : 1, hasTouch: touch, isMobile: touch,
       colorScheme: theme, reducedMotion, bypassCSP: true, serviceWorkers: 'block',
     });
     const view = { context, touch, viewport, scriptErrors: [], unmocked: new Set(), closing: false };
@@ -396,12 +470,14 @@ async function runGate({ configPath, allowDirty }) {
   };
 
   const check = async (job) => {
-    const { name, state, theme, width } = job;
+    const { name, state, theme, width, height, capture: captured = captureWidths.has(width), explicit = false } = job;
     let view, count = 0;
-    const fail = (rule, detail, waived = []) => { count += 1; found.push({ rule, state: name, theme, width, detail, waived }); };
+    const defaultHeight = width < TOUCH_BELOW ? 844 : 900;
+    const sizeLabel = height && height !== defaultHeight ? `${width}x${height}` : width;
+    const fail = (rule, detail, waived = []) => { count += 1; found.push({ rule, state: name, theme, width: sizeLabel, detail, waived }); };
     try {
       view = await open(job);
-      const { page, touch, viewport } = view, min = touch ? minTarget.mobile : minTarget.desktop, captured = captureWidths.has(width);
+      const { page, touch, viewport } = view, min = touch ? minTarget.mobile : minTarget.desktop;
       const cls = sessionCls(view.shifts);
       if (cls >= MAX_CLS) fail('cls', `layout shift is ${cls.toFixed(2)}, must stay below ${MAX_CLS}`);
       try { await state.verify?.({ page }); } catch (error) { fail('verify', oneLine(error)); }
@@ -413,11 +489,11 @@ async function runGate({ configPath, allowDirty }) {
         for (const v of axe.violations) {
           for (const n of v.nodes) fail('axe', `${v.id}: ${n.target.flat().join(' >> ')}`, await page.evaluate((a) => window.__uiGate.waivedBy(a), { waivers, rule: 'axe', target: n.target }));
         }
-        for (const v of axe.incomplete) for (const n of v.nodes) undecided.push({ rule: v.id, state: name, theme, width, selector: n.target.flat().join(' >> '), reason: v.help, disposition: '' });
+        for (const v of axe.incomplete) for (const n of v.nodes) undecided.push({ rule: v.id, state: name, theme, width: sizeLabel, selector: n.target.flat().join(' >> '), reason: v.help, disposition: '' });
       }
       await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; }' });
       await page.evaluate(() => { for (const a of document.getAnimations()) { if (a.effect?.getComputedTiming?.().endTime === Infinity) a.pause(); else a.finish(); } });
-      const primary = width === 390 ? (state.primary === undefined ? cfg.primary : state.primary) : null;
+      const primary = width === 390 || explicit ? (state.primary === undefined ? cfg.primary : state.primary) : null;
       for (const f of await page.evaluate((a) => window.__uiGate.audit(a), { primary, touch, width, minTarget: min, waivers })) fail(f.rule, f.detail, f.waived);
       for (const key of ['Tab', 'Shift+Tab']) {
         const { trap, skipped } = await walk(page, key, min);
@@ -441,23 +517,23 @@ async function runGate({ configPath, allowDirty }) {
         diagnostics.push(file);
       }
       await view.close();
-      if (width === 390 || width === 1440) {
+      if ((width === 390 && viewport.height === 844) || (width === 1440 && viewport.height === 900)) {
         const motion = await motionCheck(job);
         if (motion) fail('motion', motion);
       }
     } catch (error) {
-      errors.push({ state: name, detail: `${theme} ${width}px: ${oneLine(error)}` });
+      errors.push({ state: name, detail: `${theme} ${sizeLabel}px: ${oneLine(error)}` });
     } finally {
       await view?.close();
     }
   };
 
-  let widths = [];
+  let widths = [], checkedViewports = [];
   try {
     const workers = Math.max(2, Math.min(6, Math.floor(availableParallelism() / 2)));
     const pool = (jobs, work) => Promise.all(Array.from({ length: workers }, async () => { for (let job; (job = jobs.shift());) await work(job); }));
-    const states = Object.entries(cfg.states), breakpoints = new Set();
-    const jobsAt = (list) => states.flatMap(([name, state]) => themes.flatMap((theme) => list.map((width) => ({ name, state, theme, width }))));
+    const states = Object.entries(cfg.states), breakpoints = new Set(), mediaQueries = new Set();
+    const jobsAt = (list) => states.flatMap(([name, state]) => themes.flatMap((theme) => list.map((vp) => (typeof vp === 'number' ? { name, state, theme, width: vp } : { name, state, theme, ...vp }))));
     // A phone, a desktop and each theme can all load different stylesheets.
     await pool(jobsAt([390, 1440]), async (job) => {
       const { name } = job;
@@ -466,7 +542,9 @@ async function runGate({ configPath, allowDirty }) {
         view = await open(job);
         const styles = await view.page.evaluate(() => window.__uiGate.styles());
         styles.queries.flatMap(parseMediaWidths).forEach((b) => breakpoints.add(b));
+        styles.queries.forEach((q) => mediaQueries.add(q));
         for (const width of styles.queries.flatMap(unreadableWidths)) warnings.add(`cannot work out the breakpoint ${width}; add its px value to widths`);
+        for (const height of styles.queries.flatMap(unreadableHeights)) warnings.add(`cannot work out the height breakpoint ${height}; add a matching { width, height } to viewports`);
         for (const sheet of styles.unread) warnings.add(`cannot read ${sheet}; add its breakpoints to widths`);
         if (styles.containers) warnings.add(`${name} uses @container rules; add viewport widths that cross them to widths`);
         for (const frame of styles.frames) warnings.add(`${name} embeds ${frame}; only axe looks inside frames`);
@@ -478,7 +556,9 @@ async function runGate({ configPath, allowDirty }) {
     });
     if (!errors.length) {
       widths = computeWidths([...breakpoints], [...(cfg.widths ?? []), ...captureWidths]);
-      await pool(jobsAt(widths), check);
+      checkedViewports = computeViewports(widths, captureWidths, cfg.viewports ?? []);
+      for (const w of uncoveredHeightWarnings([...mediaQueries], checkedViewports)) warnings.add(w);
+      await pool(jobsAt(checkedViewports), check);
     }
   } finally {
     await browser.close();
@@ -504,7 +584,8 @@ async function runGate({ configPath, allowDirty }) {
     result: ['pass', 'fail', 'invalid'][exit], head, errors, failures: mergeByWidth(failures), waivers, waived: mergeByWidth(excused),
     undecided: mergeByWidth(undecided), warnings: [...warnings].sort(),
   };
-  const manifest = { tool: 'ui-gate', head, dirty: changed.length > 0, config: sha256(readFileSync(configPath)), browser: browser.version(), widths };
+  const customViewports = checkedViewports.filter((v) => v.explicit).map(({ width, height }) => `${width}x${height}`);
+  const manifest = { tool: 'ui-gate', head, dirty: changed.length > 0, config: sha256(readFileSync(configPath)), browser: browser.version(), widths, ...(customViewports.length ? { viewports: customViewports } : {}) };
   const save = (file, data) => writeFileSync(path.join(cfg.out, file), `${JSON.stringify(data, null, 2)}\n`);
   save('manifest.json', { ...manifest, files: files.sort((a, b) => (a.file < b.file ? -1 : 1)), diagnostics: diagnostics.sort() });
   save('report.json', report);
