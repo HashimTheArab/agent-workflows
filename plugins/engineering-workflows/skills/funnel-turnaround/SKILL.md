@@ -54,7 +54,7 @@ Produce only the artifacts the task needs:
 - **UI changes or prototype:** implement the redesigned screens and pass the browser gate (including short webview
   `viewports` and interactive state transitions) before spending any judge tokens.
 
-## Phase 3. Standards review of the playbook and offer (3–4 turns)
+## Phase 3. Standards review of the playbook and offer (3–5 turns)
 
 Load `review-against-standards` and run one blind review against the frozen bar and fact sheet (up to 3 core judges +
 optional `roles.taste` if not already used on the copy). Fix all verified `Fix` items in one batch, then verify the

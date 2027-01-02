@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  RULES, classifyExit, computeViewports, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaHeights, parseMediaWidths, safeName, sessionCls, targetSizes, unreadableHeights, unreadableWidths, validateConfig,
+  RULES, classifyExit, computeViewports, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaHeights, parseMediaWidths, safeName, sessionCls, targetSizes, uncoveredHeightWarnings, unreadableHeights, unreadableWidths, validateConfig,
 } from '../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs';
 
 const GATE = fileURLToPath(new URL('../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs', import.meta.url));
@@ -61,6 +61,16 @@ test('combines standard widths with custom short viewports without duplicating s
     { width: 402, height: 383, capture: true, explicit: true },
     { width: 390, height: 677, capture: true, explicit: true },
   ]);
+});
+
+test('scopes height-breakpoint warnings to viewports matching the query width bounds', () => {
+  const mobileOnly = computeViewports([390, 1024, 1440], new Set([390, 1440]), [{ width: 390, height: 677 }]);
+  const queries = ['(min-width: 1024px) and (max-height: 700px)', '(max-width: 639px) and (max-height: 700px)'];
+  const warns = uncoveredHeightWarnings(queries, mobileOnly);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /700px \(width >= 1024px\)/);
+  const withDesktopShort = computeViewports([390, 1024, 1440], new Set([390, 1440]), [{ width: 390, height: 677 }, { width: 1024, height: 680 }]);
+  assert.deepEqual(uncoveredHeightWarnings(queries, withDesktopShort), []);
 });
 
 test('accepts a minimal config and rejects incomplete ones', () => {

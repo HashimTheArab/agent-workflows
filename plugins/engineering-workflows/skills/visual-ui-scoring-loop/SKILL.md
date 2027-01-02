@@ -49,7 +49,7 @@ Spend no judge tokens until this passes.
 
 | Check | Passes when |
 | --- | --- |
-| Captures | Every state has PNGs at 1440×900 and 390×844: the fold, plus the full page when it is taller than the screen and no menu or modal covers it. Any other width that fails gets one too |
+| Captures | Every state has PNGs at 1440×900, 390×844, and any configured `viewports`: the fold, plus the full page when taller than the screen and no menu or modal covers it. Any other width that fails gets one too |
 | Widths | Every check marked * holds at 320, 390, 640, 768, 1024, 1280, 1440 and both sides of every CSS breakpoint |
 | Accessibility | Zero axe violations, and every result axe could not decide has a written disposition |
 | Overflow * | `scrollWidth <= clientWidth` on the document |
@@ -58,7 +58,7 @@ Spend no judge tokens until this passes.
 | Edge clicks * | `elementFromPoint` near all four corners and edges of each control returns that control |
 | Keyboard * | Real `Tab` and `Shift+Tab` presses reach every control outside arrow-key widgets, never get stuck, show where focus is, and never leave it under a sticky bar |
 | Layout shift * | CLS stays below 0.1 with API responses arriving 400ms late |
-| Above the fold | At 390×844 the primary value is fully visible: no sliced digits, no ellipsis, nothing on top of it |
+| Above the fold | At 390×844 and any configured `viewports`, the primary value is fully visible: no sliced digits, no ellipsis, nothing on top of it |
 | Reduced motion | Nothing keeps moving under `prefers-reduced-motion` |
 | Evidence | The tree stays clean on one commit, every fetch has a fixture, and no image or script is broken |
 

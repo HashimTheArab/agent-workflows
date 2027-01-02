@@ -105,6 +105,53 @@ export function parseMediaHeights(query) {
 // The heights it mentions that have no fixed value, like `calc(50vh + 40px)`.
 export const unreadableHeights = (query) => heightTerms(query).filter((term) => toPx(term) === null);
 
+// Returns width bounds [min, max] from a single media-query clause, ignoring unreadable width terms.
+function clauseWidthBounds(clause) {
+  let min = 0, max = Infinity;
+  for (const f of mediaFeatures(clause)) {
+    const minM = /^min-width\s*:\s*(.+)$/i.exec(f), maxM = /^max-width\s*:\s*(.+)$/i.exec(f);
+    if (minM) { const px = toPx(minM[1].trim()); if (px !== null) min = Math.max(min, px); continue; }
+    if (maxM) { const px = toPx(maxM[1].trim()); if (px !== null) max = Math.min(max, px); continue; }
+    if (!/\bwidth\b/i.test(f)) continue;
+    const parts = f.split(/(<=|>=|<|>|=)/).map((s) => s.trim()).filter(Boolean);
+    for (let i = 0; i + 2 < parts.length; i += 2) {
+      const [lhs, op, rhs] = [parts[i], parts[i + 1], parts[i + 2]];
+      if (/^width$/i.test(lhs)) {
+        const px = toPx(rhs); if (px === null) continue;
+        if (op === '>=' || op === '>') min = Math.max(min, op === '>' ? px + 1 : px);
+        if (op === '<=' || op === '<') max = Math.min(max, op === '<' ? px - 1 : px);
+        if (op === '=') { min = Math.max(min, px); max = Math.min(max, px); }
+      } else if (/^width$/i.test(rhs)) {
+        const px = toPx(lhs); if (px === null) continue;
+        if (op === '<=' || op === '<') min = Math.max(min, op === '<' ? px + 1 : px);
+        if (op === '>=' || op === '>') max = Math.min(max, op === '>' ? px - 1 : px);
+        if (op === '=') { min = Math.max(min, px); max = Math.min(max, px); }
+      }
+    }
+  }
+  return [min, max];
+}
+
+// Warns when a CSS height breakpoint is not crossed by viewports matching that clause's width bounds.
+export function uncoveredHeightWarnings(queries, viewports) {
+  const out = new Set();
+  for (const query of queries) {
+    for (const clause of query.split(',')) {
+      const heights = parseMediaHeights(clause).filter((h) => h >= 240 && h <= 2000);
+      if (!heights.length) continue;
+      const [minW, maxW] = clauseWidthBounds(clause);
+      const matching = viewports.filter((v) => v.width >= minW && v.width <= maxW);
+      const scope = minW > 0 && maxW < Infinity ? ` (width ${minW}-${maxW}px)` : minW > 0 ? ` (width >= ${minW}px)` : maxW < Infinity ? ` (width <= ${maxW}px)` : '';
+      for (const h of heights) {
+        if (!(matching.some((v) => v.height <= h) && matching.some((v) => v.height > h))) {
+          out.add(`height breakpoint ${h}px${scope} is not crossed by tested viewports; add a { width, height } entry to viewports`);
+        }
+      }
+    }
+  }
+  return [...out].sort();
+}
+
 // min-width flips between b-1 and b, max-width between b and b+1, so check all three.
 export function computeWidths(breakpoints, extra = []) {
   const edges = breakpoints.filter((b) => b > 320 && b <= 2560).flatMap((b) => [b - 1, b, b + 1]);
@@ -485,7 +532,7 @@ async function runGate({ configPath, allowDirty }) {
   try {
     const workers = Math.max(2, Math.min(6, Math.floor(availableParallelism() / 2)));
     const pool = (jobs, work) => Promise.all(Array.from({ length: workers }, async () => { for (let job; (job = jobs.shift());) await work(job); }));
-    const states = Object.entries(cfg.states), breakpoints = new Set(), heightBreakpoints = new Set();
+    const states = Object.entries(cfg.states), breakpoints = new Set(), mediaQueries = new Set();
     const jobsAt = (list) => states.flatMap(([name, state]) => themes.flatMap((theme) => list.map((vp) => (typeof vp === 'number' ? { name, state, theme, width: vp } : { name, state, theme, ...vp }))));
     // A phone, a desktop and each theme can all load different stylesheets.
     await pool(jobsAt([390, 1440]), async (job) => {
@@ -495,7 +542,7 @@ async function runGate({ configPath, allowDirty }) {
         view = await open(job);
         const styles = await view.page.evaluate(() => window.__uiGate.styles());
         styles.queries.flatMap(parseMediaWidths).forEach((b) => breakpoints.add(b));
-        styles.queries.flatMap(parseMediaHeights).forEach((b) => heightBreakpoints.add(b));
+        styles.queries.forEach((q) => mediaQueries.add(q));
         for (const width of styles.queries.flatMap(unreadableWidths)) warnings.add(`cannot work out the breakpoint ${width}; add its px value to widths`);
         for (const height of styles.queries.flatMap(unreadableHeights)) warnings.add(`cannot work out the height breakpoint ${height}; add a matching { width, height } to viewports`);
         for (const sheet of styles.unread) warnings.add(`cannot read ${sheet}; add its breakpoints to widths`);
@@ -510,12 +557,7 @@ async function runGate({ configPath, allowDirty }) {
     if (!errors.length) {
       widths = computeWidths([...breakpoints], [...(cfg.widths ?? []), ...captureWidths]);
       checkedViewports = computeViewports(widths, captureWidths, cfg.viewports ?? []);
-      const heightsChecked = checkedViewports.map((v) => v.height);
-      for (const h of [...heightBreakpoints].sort((a, b) => a - b)) {
-        if (h >= 240 && h <= 2000 && !(heightsChecked.some((v) => v <= h) && heightsChecked.some((v) => v > h))) {
-          warnings.add(`height breakpoint ${h}px is not crossed by tested viewports; add a { width, height } entry to viewports`);
-        }
-      }
+      for (const w of uncoveredHeightWarnings([...mediaQueries], checkedViewports)) warnings.add(w);
       await pool(jobsAt(checkedViewports), check);
     }
   } finally {
