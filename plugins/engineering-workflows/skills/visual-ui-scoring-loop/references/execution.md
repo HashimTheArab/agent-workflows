@@ -33,6 +33,10 @@ Start from the example at the top of `<skill>/scripts/ui-gate.mjs`. What people 
   that presses Refresh.
 - Set `widths` for container queries, JavaScript breakpoints, and any stylesheet or breakpoint the gate warns it cannot
   read. Those widths are unchecked until you do.
+- Set `viewports` (e.g. `[{ width: 402, height: 383 }, { width: 390, height: 677 }]`) for short in-app webviews or CSS
+  `height` media queries; the gate checks `primary` above the fold and captures PNGs at each listed viewport.
+- Cover interactive state transitions in Round 1 with `act` + `verify` (e.g. back/reload persistence, navigating to a
+  legal/terms page and returning, toggling consent/billing options, scrolling sticky bars past a secondary CTA).
 - A tablet-first product should raise `minTarget.desktop` to 44 or more, since touch is only emulated below 768px.
 - The gate does not look inside iframes (axe does), at images covering text, or at a menu's arrow keys. Check those by
   hand.

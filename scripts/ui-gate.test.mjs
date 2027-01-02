@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  RULES, classifyExit, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaWidths, safeName, sessionCls, targetSizes, unreadableWidths, validateConfig,
+  RULES, classifyExit, computeViewports, computeWidths, dependencyDirs, dirtyFiles, findWaiver, loadDependency, mergeByWidth, parseMediaHeights, parseMediaWidths, safeName, sessionCls, targetSizes, unreadableHeights, unreadableWidths, validateConfig,
 } from '../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs';
 
 const GATE = fileURLToPath(new URL('../plugins/engineering-workflows/skills/visual-ui-scoring-loop/scripts/ui-gate.mjs', import.meta.url));
@@ -46,6 +46,23 @@ test('checks both sides of every breakpoint, once each and in order', () => {
   assert.deepEqual(widths, [...new Set(widths)].sort((a, b) => a - b));
 });
 
+test('reads height queries and reports unreadable ones', () => {
+  assert.deepEqual(parseMediaHeights('(max-height: 450px) and (max-width: 639px)'), [450]);
+  assert.deepEqual(parseMediaHeights('(380px <= height <= 700px)'), [380, 700]);
+  assert.deepEqual(unreadableHeights('(min-height: 50vh) and (max-height: 450px)'), ['50vh']);
+  assert.deepEqual(parseMediaHeights('(min-width: 600px)'), []);
+});
+
+test('combines standard widths with custom short viewports without duplicating sizes', () => {
+  const vps = computeViewports([390, 1440], new Set([390, 1440]), [{ width: 402, height: 383 }, { width: 390, height: 844 }, { width: 390, height: 677 }]);
+  assert.deepEqual(vps, [
+    { width: 390, height: 844, capture: true, explicit: true },
+    { width: 1440, height: 900, capture: true, explicit: false },
+    { width: 402, height: 383, capture: true, explicit: true },
+    { width: 390, height: 677, capture: true, explicit: true },
+  ]);
+});
+
 test('accepts a minimal config and rejects incomplete ones', () => {
   assert.deepEqual(validateConfig(valid()), []);
   assert.deepEqual(validateConfig(undefined), ['the config must export a default object']);
@@ -63,6 +80,10 @@ test('accepts a minimal config and rejects incomplete ones', () => {
   assert.deepEqual(validateConfig(valid({ allowUnmockedApi: ['**/i18n/*.json'] })), []);
   rejects({ minTarget: { mobile: 40 } }, /minTarget\.mobile must be a number of at least 44/);
   rejects({ minTarget: { desktop: 20 } }, /minTarget\.desktop must be a number of at least 24/);
+  assert.deepEqual(validateConfig(valid({ viewports: [{ width: 402, height: 383 }, { width: 390, height: 677 }] })), []);
+  rejects({ viewports: [{ width: 300, height: 400 }] }, /viewports must be/);
+  rejects({ viewports: [{ width: 390, height: 200 }] }, /viewports must be/);
+  rejects({ viewports: '390x677' }, /viewports must be/);
 });
 
 test('an unset target size keeps its default', () => {
@@ -91,8 +112,8 @@ test('a waiver covers only what it names', () => {
 
 test('merges one problem across widths in a stable order', () => {
   const f = (rule, detail, width) => ({ rule, state: 's', theme: 'light', detail, width, waived: [] });
-  const merged = mergeByWidth([f('hit', 'b', 768), f('hit', 'a', 390), f('hit', 'b', 390), f('axe', 'z', 390)]);
-  assert.deepEqual(merged.map((m) => [m.rule, m.detail, m.widths]), [['axe', 'z', [390]], ['hit', 'a', [390]], ['hit', 'b', [390, 768]]]);
+  const merged = mergeByWidth([f('hit', 'b', 768), f('hit', 'b', '390x677'), f('hit', 'a', 390), f('hit', 'b', 390), f('axe', 'z', 390)]);
+  assert.deepEqual(merged.map((m) => [m.rule, m.detail, m.widths]), [['axe', 'z', [390]], ['hit', 'a', [390]], ['hit', 'b', ['390x677', 390, 768]]]);
 });
 
 test('layout shift is the worst session window, not the sum', () => {
@@ -137,7 +158,7 @@ test('the example config in the script header is valid', async () => {
   const load = async (name, text) => { const file = path.join(tmp, name); writeFileSync(file, text); return (await import(pathToFileURL(file))).default; };
   assert.deepEqual(validateConfig(await load('example.mjs', example.join('\n'))), []);
   // The commented-out options must hold up too.
-  const full = await load('full.mjs', example.map((l) => l.replace(/^(\s*)\/\/ (?=(themes|widths|captureWidths|minTarget|waivers|deps|contextOptions|setup|allowUnmockedApi):)/, '$1')).join('\n'));
+  const full = await load('full.mjs', example.map((l) => l.replace(/^(\s*)\/\/ (?=(themes|widths|captureWidths|viewports|minTarget|waivers|deps|contextOptions|setup|allowUnmockedApi):)/, '$1')).join('\n'));
   assert.equal(full.waivers.length, 1);
   assert.ok(RULES.includes(full.waivers[0].rule));
   assert.deepEqual(validateConfig(full), []);
